@@ -477,8 +477,6 @@ ${reportClean}`,
         updateInspectorScores(licenseNo, SB, SK).catch(console.error);
       }
 
-      track("report_analyzed", { userId, role: profile && profile.role, props: { source: "analyze", saved: !!reportId } });
-
       // ── Notify parties: actually email the AI-written summaries via Resend ──
       const notified = [];
       const partyTargets = [
@@ -976,6 +974,3 @@ function normalizeDate(v) {
   if (m) { const mo = months[m[1].toLowerCase()]; if (mo) return `${m[3]}-${mo}-${m[2].padStart(2,"0")}`; }
   return "";
 }
-
-// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
-const { track } = require("../server/events");
