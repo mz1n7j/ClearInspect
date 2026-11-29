@@ -2,7 +2,6 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const { LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS } = require("../server/privacy/allowlist");
-const { flushEvents } = require("../server/events");
 
 process.env.SUPABASE_URL = process.env.SUPABASE_URL || "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "svc";
@@ -87,7 +86,6 @@ async function call(mod, body, headers = {}, method = "POST") {
     delete require.cache[require.resolve(mod)];
     const res = mkRes();
     await require(mod)({ method, body, headers }, res);
-    await flushEvents();
     return res;
   } finally { global.fetch = orig; }
 }
