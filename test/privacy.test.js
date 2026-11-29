@@ -25,8 +25,8 @@ test("report serializer drops every non-allowlisted field", () => {
 });
 
 test("inspector serializer hides contact fields; analysis hides party emails", () => {
-  const i = toPublicInspector({ public_id: "insp_x", license_no: "123", display_name: "Sample Inspector A", company_name: "c", city: "c", email: "a@example.test", phone: "5550100", bio: "b", stripe_session_id: "cs_1", avg_grade: "B" });
-  assert.deepStrictEqual(Object.keys(i).sort(), ["avg_grade", "public_id"]);
+  const i = toPublicInspector({ public_id: "insp_x", license_no: "123", display_name: "Sample Inspector A", company_name: "c", city: "c", email: "a@example.test", phone: "5550100", bio: "b", stripe_session_id: "cs_1", avg_grade: "B", avg_trust_score: 91, report_count: 4 });
+  assert.strictEqual(i, null);
   const a = toPublicAnalysis({ trustScore: 70, emailBuyer: "text", emailSeller: "t", emailRealtor: "t" });
   assert.deepStrictEqual(Object.keys(a), ["trustScore"]);
   assert.deepStrictEqual(scanDeep({ a }), []);
@@ -72,6 +72,7 @@ test("toLegacyReportView drops forbidden keys and coarsens address", () => {
     report_photos: [{ path: "x" }],
     submitted_by: "user-1",
     report_year: 2026,
+    year_built: 1994,
     trust_score: 91,
     inspector_grade: "A",
     analysis_data: {
@@ -82,10 +83,13 @@ test("toLegacyReportView drops forbidden keys and coarsens address", () => {
   };
   const out = toLegacyReportView(row);
   assert.strictEqual(out.state, "TX");
-  assert.strictEqual(out.city, "Testville");
-  assert.strictEqual(out.zip3, "000");
+  // Fail closed: no city/ZIP3 without k>=10 and population > 20,000.
+  assert.ok(!("city" in out) && !("zip3" in out));
   assert.strictEqual(out.inspection_year, 2026);
   assert.strictEqual(out.trust_score, 91);
+  assert.strictEqual(out.year_built_decade, "1990s");
+  assert.ok(!("inspector_public_id" in out));
+  assert.ok(!("year_built" in out));
   assert.ok(!("property_address" in out) && !String(JSON.stringify(out)).includes("Example St"));
   assert.ok(!JSON.stringify(out).includes("Real Name"));
   assert.ok(!JSON.stringify(out).includes("example.test"));
@@ -114,4 +118,58 @@ test("email redaction is linear-time on long adversarial input (B4)", () => {
     assert.ok(ms < 250, `adversarial input took ${ms.toFixed(1)}ms (limit 250)`);
   }
   assert.ok(redact("contact jane@example.test today").includes("[EMAIL REMOVED]"));
+});
+
+test("coarsenLocation emits city or ZIP3 only when k >= 10 and population is more than 20,000", () => {
+  const { coarsenLocation, LOCATION_K_MIN, LOCATION_POP_MIN } = require("../server/privacy/allowlist");
+  assert.strictEqual(LOCATION_K_MIN, 10);
+  assert.strictEqual(LOCATION_POP_MIN, 20000);
+  const base = { state: "TX", city: "Testville", zip3: "000", county: "Example County" };
+
+  // No opts / no population: fail closed to state only (no county without k either).
+  const closed = coarsenLocation(base, {});
+  assert.deepStrictEqual(closed, { state: "TX" });
+  assert.ok(!("zip5" in closed));
+
+  // k met but population missing => still no city/ZIP3
+  const noPop = coarsenLocation(base, { groupSize: 10, countyGroupSize: 10 });
+  assert.strictEqual(noPop.state, "TX");
+  assert.strictEqual(noPop.county, "Example County");
+  assert.ok(!("city" in noPop) && !("zip3" in noPop));
+
+  // population exactly 20,000 is not "more than" 20,000
+  const eqPop = coarsenLocation(base, { groupSize: 10, cityPopulation: 20000, zip3Population: 20000 });
+  assert.ok(!("city" in eqPop) && !("zip3" in eqPop));
+
+  // k too small even with large population
+  const smallK = coarsenLocation(base, { groupSize: 9, cityPopulation: 50000, zip3Population: 50000 });
+  assert.ok(!("city" in smallK) && !("zip3" in smallK));
+
+  const open = coarsenLocation(base, { groupSize: 10, cityPopulation: 20001, zip3Population: 20001 });
+  assert.strictEqual(open.city, "Testville");
+  assert.strictEqual(open.zip3, "000");
+  assert.strictEqual(open.state, "TX");
+
+  // never ZIP5 even if provided
+  const z5 = coarsenLocation({ ...base, zip5: "00000", zip: "00000" }, { groupSize: 100, cityPopulation: 999999, zip3Population: 999999 });
+  assert.ok(!("zip5" in z5) && !("zip" in z5));
+});
+
+test("toLegacyReportView emits city/ZIP3 when thresholds are passed and never inspector identity", () => {
+  const { toLegacyReportView } = require("../server/privacy/allowlist");
+  const row = {
+    inspector_name: "Sample Inspector A", license_no: "SEED-INSP-0001", inspector_public_id: "insp_x",
+    property_address: "100 Example St, Testville, TX 00000", report_year: 2026, year_built: 1994, trust_score: 80,
+  };
+  const open = toLegacyReportView(row, { groupSize: 12, cityPopulation: 50000, zip3Population: 50000 });
+  assert.strictEqual(open.city, "Testville");
+  assert.strictEqual(open.zip3, "000");
+  assert.strictEqual(open.year_built_decade, "1990s");
+  assert.ok(!("year_built" in open) && !("inspector_public_id" in open));
+  assert.ok(!JSON.stringify(open).includes("Sample Inspector"));
+});
+
+test("toPublicReportList is empty (no per-report public pages at launch)", () => {
+  const { toPublicReportList } = require("../server/privacy/allowlist");
+  assert.deepStrictEqual(toPublicReportList([{ public_id: "rpt_x", state: "TX" }]), []);
 });

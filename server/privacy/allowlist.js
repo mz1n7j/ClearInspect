@@ -1,31 +1,89 @@
 // Allowlist serializers: the ONLY way a DB row may leave the server.
 // Rule: never `select=*` and never spread a row. Unknown fields are dropped by construction.
-// Usage: res.json({ report: toPublicReport(row) })
+// Aligns with InspectLegal Document 1 (Report Anonymization Standard, v0.1 draft) and Document 4
+// (no inspector-level scores/grades/rankings until counsel conditions are met).
+// Founder rule: inspector names stay hidden from everyone.
 
 const pick = (obj, keys) =>
   Object.fromEntries(keys.filter((k) => obj && obj[k] !== undefined).map((k) => [k, obj[k]]));
 
-// Fields on published_reports (already redacted at ingestion). Address is coarse only.
-const PUBLIC_REPORT_FIELDS = [
-  "public_id", "inspector_public_id", "state", "county", "city", "zip3", "inspection_year",
-  "year_built", "property_type", "sqft_band", "trust_score", "balance_score",
+// Document 1 §6: k = 10. Document 1 §4.2: city/ZIP3 only if the area has *more than* 20,000 residents
+// (not >=). State (and metro/county when their own k is met) are the default public location.
+const LOCATION_K_MIN = 10;
+const LOCATION_POP_MIN = 20000; // threshold is exclusive: population must be > this
+
+// TODO: wire a population dataset (Census Gazetteer or ACS) keyed by (city, state) and by ZIP3.
+// lookupPopulation must return a number or null. null / missing => fail closed (no city, no ZIP3).
+function lookupPopulation(_kind, _key) {
+  return null;
+}
+
+// Policy coarsener for Public and Subscriber views (same location rules — Document 1 §5).
+// Never emits ZIP5. City or ZIP3 only when groupSize >= k AND population > 20,000.
+// If population data is unavailable, fail closed to state (and metro/county only if their k is met).
+function coarsenLocation(input = {}, opts = {}) {
+  const out = {};
+  const state = input.state ? String(input.state).toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) : "";
+  if (state.length === 2) out.state = state;
+
+  const k = Number(opts.groupSize);
+  const metK = Number.isFinite(k) && k >= LOCATION_K_MIN;
+  const popOf = (kind, key, explicit) => {
+    if (explicit != null && explicit !== "") return Number(explicit);
+    const fn = opts.lookupPopulation || lookupPopulation;
+    const v = fn(kind, key, input);
+    return v == null || v === "" ? null : Number(v);
+  };
+
+  // Metro/county are default-safe labels only when their group size meets k; otherwise drop to state.
+  const metroK = opts.metroGroupSize != null ? Number(opts.metroGroupSize) : k;
+  if (input.metro && Number.isFinite(metroK) && metroK >= LOCATION_K_MIN) out.metro = String(input.metro);
+  const countyK = opts.countyGroupSize != null ? Number(opts.countyGroupSize) : k;
+  if (input.county && Number.isFinite(countyK) && countyK >= LOCATION_K_MIN) out.county = String(input.county);
+
+  if (metK && input.city) {
+    const cityPop = popOf("city", input.city, opts.cityPopulation);
+    if (cityPop != null && Number.isFinite(cityPop) && cityPop > LOCATION_POP_MIN) out.city = String(input.city);
+  }
+  if (metK && input.zip3) {
+    const zip3 = String(input.zip3).replace(/\D/g, "").slice(0, 3);
+    const zPop = popOf("zip3", zip3, opts.zip3Population);
+    if (zip3.length === 3 && zPop != null && Number.isFinite(zPop) && zPop > LOCATION_POP_MIN) out.zip3 = zip3;
+  }
+  return out;
+}
+
+function decadeLabel(year) {
+  const n = Number(year);
+  if (!Number.isFinite(n) || n < 1000) return undefined;
+  return `${Math.floor(n / 10) * 10}s`;
+}
+
+// Subscriber de-identified record (Document 1 §5). Public View has no per-report pages at launch —
+// callers must not use this serializer for unauthenticated responses.
+const SUBSCRIBER_REPORT_FIELDS = [
+  "public_id", "state", "metro", "county", "city", "zip3", "inspection_year",
+  "year_built_decade", "property_type", "sqft_band", "trust_score", "balance_score",
   "completeness_score", "technical_score", "objectivity_score", "inspector_grade",
   "fraud_risk", "summary", "findings", "published_at", "methodology_version",
 ];
+// inspector_public_id and exact year_built are intentionally absent (identity + quasi-identifier).
 
-// Analysis blobs are rebuilt from a fixed shape; free-text is run through the scanner by the caller.
+const PUBLIC_REPORT_FIELDS = SUBSCRIBER_REPORT_FIELDS; // location rules are the same; public still must not list rows
+
 const ANALYSIS_FIELDS = [
   "trustScore", "fraudRisk", "balanceScore", "inspectorGrade", "completenessScore",
   "technicalScore", "objectivityScore", "homeAgeContext", "summary", "dealBreakers",
   "notableIssues", "minorObservations", "strengths", "concerns", "biasIndicators",
   "redFlags", "recommendation",
-]; // NOTE: emailBuyer/emailSeller/emailRealtor deliberately excluded.
+]; // emailBuyer/emailSeller/emailRealtor deliberately excluded.
 
 const FINDING_FIELDS = ["item", "severity", "recommendation", "isCosmeticOverreach", "ageAppropriate"];
 
-function toPublicReport(row) {
+function toPublicReport(row, opts) {
+  // Alias of the subscriber allowlist. Do not ship this to logged-out clients (no per-report public pages).
   if (!row) return null;
-  const out = pick(row, PUBLIC_REPORT_FIELDS);
+  const out = pick(row, SUBSCRIBER_REPORT_FIELDS);
   if (Array.isArray(out.findings)) out.findings = out.findings.map((f) => pick(f, FINDING_FIELDS));
   return out;
 }
@@ -38,24 +96,21 @@ function toPublicAnalysis(a) {
   return out;
 }
 
-// Inspectors (v2, owner directive): identity is PRIVATE. Public output is pseudonymous: no name, company, license number,
-// city, contact info or bio. Only a stable pseudonymous ID, state, and aggregate scores. Unmasking = separate authorized,
-// audited admin flow (never a public/unauthenticated route).
-const PUBLIC_INSPECTOR_FIELDS = [
-  "public_id", "state", "avg_trust_score", "avg_balance_score", "avg_completeness_score",
-  "avg_objectivity_score", "avg_grade", "report_count",
-];
-const toPublicInspector = (row) => (row ? pick(row, PUBLIC_INSPECTOR_FIELDS) : null);
+// Inspector directory / per-inspector aggregates are not published (Document 1 §5 identity: none;
+// Document 4: NO-GO for inspector-level scores, grades, rankings, or labels). Always returns null.
+const PUBLIC_INSPECTOR_FIELDS = [];
+const toPublicInspector = (_row) => null;
 
-// Buyer-facing search result row (teaser; paid unlock returns toPublicReport).
-const TEASER_FIELDS = ["public_id", "state", "county", "zip3", "inspection_year", "inspector_grade", "trust_score"];
-const toTeaser = (row) => (row ? pick(row, TEASER_FIELDS) : null);
+const TEASER_FIELDS = ["public_id", "state", "metro", "county", "city", "zip3", "inspection_year", "inspector_grade", "trust_score"];
+function toTeaser(row, opts) {
+  if (!row) return null;
+  const view = toLegacyReportView(row, opts);
+  return view ? pick(view, TEASER_FIELDS) : null;
+}
 
-
-// Coarse geography from a legacy property_address. Never returns the street (the
-// segment before the city/state/zip). If the parse is uncertain, only state/zip3
-// are emitted when those tokens are found at the end; otherwise {}.
-function coarseLocation(address) {
+// Parse a legacy property_address into candidate tokens. Never returns the street.
+// ZIP5 may be present on the input; only ZIP3 is extracted, and coarsenLocation decides whether to emit it.
+function parseCoarseLocation(address) {
   const s = String(address || "").trim();
   if (!s) return {};
   let m = s.match(/,\s*([^,]+),\s*([A-Za-z]{2})\s+(\d{5})(?:-\d{4})?\s*$/);
@@ -72,24 +127,31 @@ function coarseLocation(address) {
   return {};
 }
 
-// Keys that must never appear on a serialized legacy report (used by tests and docs).
 const LEGACY_REPORT_FORBIDDEN_KEYS = [
   "id", "buyer_email", "seller_email", "realtor_email", "property_address",
   "inspector_name", "company_name", "license_no", "report_text_excerpt",
   "report_photos", "submitted_by", "analysis_data", "emailBuyer", "emailSeller",
-  "emailRealtor", "street", "address",
+  "emailRealtor", "street", "address", "zip5", "zip", "inspector_public_id",
+  "year_built",
 ];
 
 const INSPECTOR_FORBIDDEN_KEYS = [
   "id", "name", "company_name", "license_no", "city", "email", "phone", "bio",
   "stripe_session_id", "conflict_flag", "registered_at", "subscription_expires_at",
+  "public_id", "avg_trust_score", "avg_balance_score", "avg_completeness_score",
+  "avg_objectivity_score", "avg_grade", "report_count", "display_name",
 ];
 
-// Map a legacy inspection_reports row to the same allowlisted shape as toPublicReport,
-// plus an `analysis` object filtered by toPublicAnalysis. Does not invent identity.
-function toLegacyReportView(row) {
+function toLegacyReportView(row, opts = {}) {
   if (!row) return null;
-  const loc = coarseLocation(row.property_address || row.address);
+  const parsed = parseCoarseLocation(row.property_address || row.address);
+  const loc = coarsenLocation({
+    state: row.state || parsed.state,
+    metro: row.metro,
+    county: row.county,
+    city: row.city || parsed.city,
+    zip3: row.zip3 || parsed.zip3,
+  }, opts);
   const analysis = toPublicAnalysis(row.analysis_data || row.analysis || {});
   const findings = [];
   for (const k of ["dealBreakers", "notableIssues", "minorObservations"]) {
@@ -98,13 +160,9 @@ function toLegacyReportView(row) {
   const yearRaw = row.inspection_year || row.report_year || (row.inspection_date && String(row.inspection_date).slice(0, 4));
   const mapped = {
     public_id: row.public_id,
-    inspector_public_id: row.inspector_public_id,
-    state: row.state || loc.state,
-    county: row.county,
-    city: row.city || loc.city,
-    zip3: row.zip3 || loc.zip3,
-    inspection_year: yearRaw ? Number(yearRaw) : undefined,
-    year_built: row.year_built,
+    ...loc,
+    inspection_year: yearRaw ? Number(String(yearRaw).slice(0, 4)) : undefined,
+    year_built_decade: row.year_built_decade || decadeLabel(row.year_built),
     property_type: row.property_type,
     sqft_band: row.sqft_band,
     trust_score: row.trust_score,
@@ -119,21 +177,22 @@ function toLegacyReportView(row) {
     published_at: row.published_at || row.completed_at,
     methodology_version: row.methodology_version,
   };
-  const out = toPublicReport(mapped) || {};
+  const out = toPublicReport(mapped, opts) || {};
   if (analysis && Object.keys(analysis).length) out.analysis = analysis;
   return out;
 }
 
-module.exports.toLegacyReportView = toLegacyReportView;
-module.exports.coarseLocation = coarseLocation;
-module.exports.LEGACY_REPORT_FORBIDDEN_KEYS = LEGACY_REPORT_FORBIDDEN_KEYS;
-module.exports.INSPECTOR_FORBIDDEN_KEYS = INSPECTOR_FORBIDDEN_KEYS;
-module.exports.TEASER_FIELDS = TEASER_FIELDS;
+// Public View (logged-out): no per-report pages at launch (Document 1 §5). Always [].
+const toPublicReportList = (_rows) => [];
 
-module.exports.toPublicReport = toPublicReport;
-module.exports.toPublicAnalysis = toPublicAnalysis;
-module.exports.toPublicInspector = toPublicInspector;
-module.exports.toTeaser = toTeaser;
-module.exports.PUBLIC_REPORT_FIELDS = PUBLIC_REPORT_FIELDS;
-module.exports.PUBLIC_INSPECTOR_FIELDS = PUBLIC_INSPECTOR_FIELDS;
-module.exports.ANALYSIS_FIELDS = ANALYSIS_FIELDS;
+module.exports = {
+  toPublicReport, toPublicAnalysis, toPublicInspector, toTeaser,
+  toLegacyReportView, toPublicReportList,
+  coarsenLocation, parseCoarseLocation, lookupPopulation, decadeLabel,
+  LOCATION_K_MIN, LOCATION_POP_MIN,
+  LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS,
+  TEASER_FIELDS, PUBLIC_REPORT_FIELDS, SUBSCRIBER_REPORT_FIELDS,
+  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS,
+};
+// Back-compat alias used by older tests / comments
+module.exports.coarseLocation = parseCoarseLocation;
