@@ -289,17 +289,18 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
 }
 
 // ── REPORTS DASHBOARD ────────────────────────────────────────
-// ── LOCKED TEASER (blurred fake preview for logged-out visitors) ──
-// All data here is fake placeholder content — no real report data is ever
-// rendered for logged-out users, so the blur can't be defeated to leak anything.
+// ── LOCKED TEASER (blurred fictional preview for logged-out visitors) ──
+// All records below are obviously fake sample data (not real inspectors, licenses,
+// or addresses). Do not put real report or identity data in the client bundle.
+// Blur is a UX hint only and is not a privacy control.
 function LockedTeaser({onUnlock,title,subtitle}) {
   const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
   const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
   const fake=[
-    {name:"Marcus Reilly",company:"Summit Home Inspections",lic:"TREC #21847",addr:"1429 Oak Hollow Dr, Austin, TX",date:"Apr 12, 2026",trust:91,balance:50,grade:"A",risk:"Low",summary:"Thorough inspection covering all major systems. Issues flagged proportionately with no exaggeration."},
-    {name:"Danielle Pham",company:"Lone Star Property Inspect",lic:"TREC #19302",addr:"88 Cypress Bend, Round Rock, TX",date:"Apr 9, 2026",trust:64,balance:27,grade:"C",risk:"Moderate",summary:"Heavy emphasis on cosmetic items; several minor observations framed as urgent concerns."},
-    {name:"Greg Halvorsen",company:"Independent",lic:"HI-44120",addr:"305 Meadowlark Ln, Cedar Park, TX",date:"Apr 3, 2026",trust:37,balance:84,grade:"F",risk:"High",summary:"Sparse documentation. Major systems barely addressed; reads closer to a rubber-stamp than a real inspection."},
-    {name:"Aisha Bello",company:"Capital Inspect Group",lic:"TREC #25588",addr:"7720 Riata Trace, Austin, TX",date:"Mar 28, 2026",trust:83,balance:57,grade:"B",risk:"Low",summary:"Strong, professional report with a slight lean toward buyer concerns on a few line items."},
+    {name:"Sample Inspector A",company:"Example Inspections LLC",lic:"TX-00000",addr:"Example City, TX",date:"Jan 15, 2026",trust:91,balance:50,grade:"A",risk:"Low",summary:"Sample data only. Thorough inspection covering all major systems. Issues flagged proportionately with no exaggeration."},
+    {name:"Sample Inspector B",company:"Demo Property Inspect",lic:"TX-00000",addr:"Sample Town, TX",date:"Jan 9, 2026",trust:64,balance:27,grade:"C",risk:"Moderate",summary:"Sample data only. Heavy emphasis on cosmetic items; several minor observations framed as urgent concerns."},
+    {name:"Sample Inspector C",company:"Example Home Checks",lic:"TX-00000",addr:"Demo City, TX",date:"Jan 3, 2026",trust:37,balance:84,grade:"F",risk:"High",summary:"Sample data only. Sparse documentation. Major systems barely addressed; this is fictional teaser content, not a real inspection."},
+    {name:"Sample Inspector D",company:"Sample Inspect Group",lic:"TX-00000",addr:"Placeholder City, TX",date:"Dec 28, 2025",trust:83,balance:57,grade:"B",risk:"Low",summary:"Sample data only. Strong, professional report with a slight lean toward buyer concerns on a few line items."},
   ];
   return (
     <div style={{position:"relative"}}>
