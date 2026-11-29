@@ -79,6 +79,6 @@ module.exports = async function handler(req, res) {
   } catch (e) {
     console.error("webhook error:", e.message);
     // 200 so Stripe doesn't retry-storm on our bug; the error is logged.
-    return res.status(200).json({ received: true });
+    return res.status(200).json({ received: true, error: e.message });
   }
 };

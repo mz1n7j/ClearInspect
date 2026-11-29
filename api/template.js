@@ -1,5 +1,3 @@
-const { safeLog } = require("../server/privacy/log");
-const { sendError } = require("../server/http");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
 //   get          -> returns the caller's saved template (or null)
@@ -133,8 +131,8 @@ module.exports = async function handler(req, res) {
 
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
-    safeLog("error", "template route error", { route: "/api/template", code: "SERVER_ERROR" });
-    return sendError(res, 500, "SERVER_ERROR");
+    console.error("template route error:", err.message);
+    return res.status(500).json({ error: "Server error: " + err.message });
   }
 };
 
