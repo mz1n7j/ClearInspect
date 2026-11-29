@@ -48,6 +48,8 @@ global.fetch = async (url, opts = {}) => {
     if (/review_status=eq\.pending/.test(u)) rows = rows.filter((r) => r.review_status === "pending");
     const or = u.match(/or=\(submitted_by\.eq\.([^,]+),review_status\.eq\.approved\)/);
     if (or) rows = rows.filter((r) => r.submitted_by === or[1] || r.review_status === "approved");
+    const bySub = u.match(/[?&]submitted_by=eq\.([^&]+)/);
+    if (bySub) rows = rows.filter((r) => r.submitted_by === decodeURIComponent(bySub[1]));
     return ok(rows.map((r) => ({ ...r })));
   }
   return ok([]);
@@ -219,7 +221,7 @@ function approvedRow(i, extra = {}) {
       dealBreakers: [{ item: "Roof", severity: "critical" }], notableIssues: [{ item: "GFCI", severity: "moderate" }, { item: "Grading", severity: "moderate" }], minorObservations: [] }, ...extra };
 }
 
-test("k-gate: groups of 9 are suppressed for other subscribers; at 10 they appear with neutral completeness flags", async () => {
+test("individual report list is own-reports-only: other users' approved records never appear, even at k >= 10; staff see all", async () => {
   db.reports = Array.from({ length: 9 }, (_, i) => approvedRow(i + 1));
   let res = await call("../api/analyze", { mode: "get_reports" }, bear("t-buyer"));
   assert.strictEqual(res.code, 200);
@@ -228,16 +230,20 @@ test("k-gate: groups of 9 are suppressed for other subscribers; at 10 they appea
   db.reports.push(approvedRow(10));
   for (const t of ["t-buyer", "t-insp", "t-realtor"]) {
     res = await call("../api/analyze", { mode: "get_reports" }, bear(t));
-    assert.strictEqual(res.body.reports.length, 10, t);
-    const r = res.body.reports[0];
-    assert.deepStrictEqual(r.completeness_flags, { deal_breakers: 1, notable_issues: 2, minor_observations: 0 });
-    assert.strictEqual(r.state, "TX");
-    assert.ok(!("city" in r) && !("zip3" in r), "no population dataset => no city/ZIP3");
+    assert.strictEqual(res.code, 200, t);
+    assert.deepStrictEqual(res.body.reports, [], t + " must not see other users' reports in the individual list");
     const blob = JSON.stringify(res.body);
-    assert.ok(!/fraud|inspector_?grade|inspectorGrade|redFlags|"High"|"F"/i.test(blob), t + " sees staff-only fields: " + blob.slice(0, 300));
-    assert.ok(!/Sample Inspector|Example St|00000/.test(blob), "identity scrubbed from approved text");
+    assert.ok(!/fraud|inspector_?grade|inspectorGrade|redFlags|"High"|"F"/i.test(blob), t + " sees staff-only fields");
+    assert.ok(!/Sample Inspector|Example St|00000/.test(blob), "no identity");
   }
+  // k-gated aggregate view is unchanged: at k >= 10 a non-owner view carries neutral completeness flags only.
+  const { buildGroupIndex } = require("../server/privacy/kgate");
+  const { toReportView } = require("../server/privacy/views");
+  const gated = toReportView(db.reports[0], { staff: false, isOwner: false, index: buildGroupIndex(db.reports) });
+  assert.deepStrictEqual(gated.completeness_flags, { deal_breakers: 1, notable_issues: 2, minor_observations: 0 });
+  assert.strictEqual(toReportView(db.reports[0], { staff: false, isOwner: false, index: buildGroupIndex(db.reports.slice(0, 9)) }), null, "k=9 suppressed");
   res = await call("../api/analyze", { mode: "get_reports" }, bear("t-admin"));
+  assert.strictEqual(res.body.reports.length, 10, "staff see all records");
   assert.ok(/inspector_grade/.test(JSON.stringify(res.body)) && /fraud_risk/.test(JSON.stringify(res.body)), "staff still get them");
 });
 

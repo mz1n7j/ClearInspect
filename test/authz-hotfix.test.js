@@ -105,8 +105,8 @@ test("non-admin get_reports: only own reports, allowlisted, no fraud/grade", asy
   const keys = deepKeys(res.body.reports);
   for (const k of [...FORBIDDEN_USER_REPORT_KEYS, ...STAFF_ONLY, "emailBuyer"]) assert.ok(!keys.has(k), `leaked ${k}`);
   const q = calls.find(c => c.url.includes("inspection_reports"));
-  // Pipeline hardening: non-staff see their own reports plus staff-approved, k-gated published records only.
-  assert.match(q.url, /or=\(submitted_by\.eq\.u-owner,review_status\.eq\.approved\)/);
+  assert.match(q.url, /submitted_by=eq\.u-owner/);
+  assert.doesNotMatch(q.url, /review_status\.eq|or=\(/, "individual list is own-reports-only");
   assert.doesNotMatch(q.url, /fraud_risk/, "non-admins cannot filter by fraud risk");
   assert.equal(res.body.reports[0].state, "TX");
   assert.equal(res.body.reports[0].can_flag, true);

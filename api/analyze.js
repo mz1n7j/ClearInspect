@@ -427,12 +427,15 @@ ${clean}`, 3000, true);
       let query = `inspection_reports?select=${cols}&order=created_at.desc&limit=100`;
       if (/^\d{4}$/.test(String(filterYear || ""))) query += `&report_year=eq.${filterYear}`;
       if (v.staff && /^(Low|Moderate|High)$/.test(String(filterRisk || ""))) query += `&fraud_risk=eq.${filterRisk}`; // staff-only filter
-      if (!v.staff) query += `&or=(submitted_by.eq.${encodeURIComponent(v.user.id)},review_status.eq.approved)`;
+      // Individual report list: non-staff see ONLY their own reports (matches main/#1). Other users' reports,
+      // even staff-approved ones, never appear here; k-gated aggregates are served separately.
+      if (!v.staff) query += `&submitted_by=eq.${encodeURIComponent(v.user.id)}`;
       const rows = await sbGet(query);
       const index = v.staff ? null : await fetchGroupIndex(sbGet);
       let reports = [];
       for (const r of rows) {
         const isOwner = r.submitted_by === v.user.id;
+        if (!v.staff && !isOwner) continue; // defense in depth: own reports only
         const out = toReportView(r, { staff: v.staff, isOwner, index });
         if (!out) continue;
         out.can_flag = v.role === "admin" || (v.role === "realtor" && isOwner);
