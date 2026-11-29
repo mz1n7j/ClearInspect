@@ -346,10 +346,10 @@ test("errors never include details, upstream text or err.message", async () => {
 test("redact recall: narrative names, companies, 7-digit phones, at/dot emails, PO boxes, ZIP5, GPS, parcel IDs", () => {
   const { redact, scan } = require("../server/privacy/redact");
   const samples = {
-    "inspected by Pat Narrator on site": /Pat|Narrator/, "Prepared by Canaryco Sample Inspections LLC": /Canaryco/, "call 555-0142 anytime": /0142/,
+    "inspected by Zed Fictitious on site": /Zed|Fictitious/, "Prepared by Canaryco Sample Inspections LLC": /Canaryco/, "call 555-0142 anytime": /0142/,
     "mail me at jane at example dot com": /jane|example/, "PO Box 123, Austin": /Box 123/, "located in 78701": /78701/, "30.2672, -97.7431": /30\.2672/,
-    "Parcel ID 01-2345-6789": /2345/, "on April 12, 2026": /April 12/, "CLIENT NAME: JANE Q PUBLIC": /JANE/, "1429 Oak Hollow": /1429/,
-    "License 99999": /99999/, "Signed Pat Narrator": /Narrator/, "Thanks, Mrs. Example for access": /Example/,
+    "Parcel ID 01-2345-6789": /2345/, "on April 12, 2026": /April 12/, "CLIENT NAME: JANE Q PUBLIC": /JANE/, "9876 Sampleton Hollow": /9876/,
+    "License 99999": /99999/, "Signed Zed Fictitious": /Fictitious/, "Thanks, Mrs. Example for access": /Example/,
   };
   for (const [s, rx] of Object.entries(samples)) { const out = redact(s); assert.ok(!rx.test(out), `${s} -> ${out}`); assert.deepStrictEqual(scan(out), [], s); }
   for (const clean of ["Roof shows normal wear for age.", "The 1987 home has 2,400 sq ft; contact a licensed roofer.", "Call HVAC tech to service the unit.", "Water heater is 12 years old (40 gallon)."]) {
