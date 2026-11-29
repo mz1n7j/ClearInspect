@@ -1,6 +1,19 @@
 const crypto = require("crypto");
 const { requireUser, getRole, isAdminRole, toUserReport, stripStaffOnly } = require("../server/authz");
 
+// Ops kill switch: AI analysis is OFF unless AI_ANALYSIS_ENABLED is exactly "true".
+// While off, no report text is sent to the model provider and nothing is stored or returned.
+const aiAnalysisEnabled = () => process.env.AI_ANALYSIS_ENABLED === "true";
+const AI_DISABLED_BODY = {
+  status: "paused",
+  aiAnalysis: "disabled",
+  stored: false,
+  code: "AI_ANALYSIS_DISABLED",
+  error: "AI analysis is paused during beta while reports go through manual privacy review. Your report was not uploaded or stored.",
+  message: "AI analysis is paused during beta while reports go through manual privacy review. Your report was not uploaded or stored.",
+};
+const EMPTY_PARSED = { inspectorName: "", companyName: "", licenseNo: "", street: "", city: "", state: "", zip: "", buyerEmail: "", sellerEmail: "", realtorEmail: "", inspectionDate: "" };
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -14,7 +27,7 @@ module.exports = async function handler(req, res) {
   const ATTOM = process.env.ATTOM_API_KEY;
   const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
 
-  if (!AK) return res.status(500).json({ error: "Anthropic API key not configured." });
+  if (!AK && aiAnalysisEnabled()) return res.status(500).json({ error: "Server error." });
 
   // FIX: yearBuilt, homeAge, propertyType, and sqft are now destructured from
   // req.body. They were referenced in the analyze block below but never declared,
@@ -113,6 +126,8 @@ module.exports = async function handler(req, res) {
     if (mode === "parse") {
       const user = await requireUser(req, res, { SB, SK });
       if (!user) return;
+      // AI off: no model call; empty fields so the live form simply stays blank for manual entry.
+      if (!aiAnalysisEnabled()) return res.status(200).json({ parsed: { ...EMPTY_PARSED }, ...AI_DISABLED_BODY });
       if (!reportText || reportText.trim().length < 10) {
         return res.status(400).json({ error: "Report text too short." });
       }
@@ -163,6 +178,10 @@ let parsed;
     if (mode === "analyze") {
       const userData = await requireUser(req, res, { SB, SK });
       if (!userData) return;
+      // AI off: reject BEFORE any DB insert, ATTOM lookup, model call or party email.
+      // 503 (not 2xx) on purpose: the live frontend renders a 2xx without `analysis` into
+      // ReportView, which dereferences analysis.inspectorGrade and crashes; on non-2xx it shows data.error as a toast.
+      if (!aiAnalysisEnabled()) return res.status(503).json(AI_DISABLED_BODY);
       const userId = userData.id;
 
       const profiles = await sbGet(`profiles?id=eq.${userId}&select=*`);
