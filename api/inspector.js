@@ -1,12 +1,11 @@
+const { safeLog } = require("../server/privacy/log");
+const { cors, sendError } = require("../server/http");
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
 const { billingEnabled, sendFreeBeta } = require("../server/billing");
 const { requireUser, requireRole } = require("../server/auth");
 
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  if (cors(req, res, { methods: "POST, GET, OPTIONS" })) return;
 
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -25,10 +24,10 @@ module.exports = async function handler(req, res) {
     try {
       const r = await fetch(`${SUPABASE_URL}/rest/v1/${pathAndQuery}`, { headers: SB_HEADERS });
       const text = await r.text();
-      if (!r.ok) { console.error(`sbGet ${pathAndQuery} FAILED ${r.status}: ${text}`); return []; }
+      if (!r.ok) { safeLog("error", "sbGet failed", { route: "/api/inspector", status: r.status }); return []; }
       const d = text ? JSON.parse(text) : [];
       return Array.isArray(d) ? d : [];
-    } catch (e) { console.error(`sbGet ${pathAndQuery} threw: ${e.message}`); return []; }
+    } catch (e) { safeLog("error", "sbGet threw", { route: "/api/inspector" }); return []; }
   }
 
   const { action } = req.body || {};
@@ -121,18 +120,17 @@ module.exports = async function handler(req, res) {
 
       const insertText = await insertRes.text();
       if (!insertRes.ok) {
-        console.error(`inspector_profiles INSERT FAILED ${insertRes.status}: ${insertText}`);
+        safeLog("error", "inspector_profiles insert failed", { route: "/api/inspector", status: insertRes.status });
         // The customer paid, so this must NOT look like a success. Surface it.
         return res.status(500).json({
           error: "Payment succeeded but saving your directory profile failed. Our team has been notified.",
-          detail: insertText,
         });
       }
 
       let inserted = [];
       try { inserted = insertText ? JSON.parse(insertText) : []; } catch {}
       if (!Array.isArray(inserted) || inserted.length === 0) {
-        console.error(`inspector_profiles INSERT returned no row. Body: ${insertText}`);
+        safeLog("error", "inspector_profiles insert returned no row", { route: "/api/inspector" });
       }
 
       return res.status(200).json({ success: true, hasConflict, saved: Array.isArray(inserted) && inserted.length > 0 });
@@ -189,11 +187,11 @@ module.exports = async function handler(req, res) {
       });
       const patchText = await patchRes.text();
       if (!patchRes.ok) {
-        console.error(`update_scores PATCH FAILED ${patchRes.status}: ${patchText}`);
-        return res.status(500).json({ error: "Failed to update scores.", detail: patchText });
+        safeLog("error", "update_scores patch failed", { route: "/api/inspector", status: patchRes.status });
+        return sendError(res, 500, "UPDATE_SCORES_FAILED");
       }
       if (patchText === "[]") {
-        console.error(`update_scores PATCH matched 0 rows for license ${licenseNo} — no inspector_profiles row exists yet.`);
+        safeLog("error", "update_scores matched 0 rows", { route: "/api/inspector" });
       }
 
       return res.status(200).json({ updated: true, reportCount: validReports.length });
@@ -220,7 +218,7 @@ module.exports = async function handler(req, res) {
 
       if (!deleteRes.ok) {
         const t = await deleteRes.text();
-        console.error(`delete_inspector FAILED ${deleteRes.status}: ${t}`);
+        safeLog("error", "delete_inspector failed", { route: "/api/inspector", status: deleteRes.status });
         return res.status(500).json({ error: "Failed to delete inspector profile." });
       }
 
@@ -229,7 +227,7 @@ module.exports = async function handler(req, res) {
 
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
-    console.error("inspector error:", err.message);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    safeLog("error", "inspector error", { route: "/api/inspector", code: "SERVER_ERROR" });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
