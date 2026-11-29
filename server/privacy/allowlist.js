@@ -92,6 +92,29 @@ const STAFF_ONLY_ANALYSIS_FIELDS = ["inspectorGrade", "fraudRisk", "redFlags"];
 const STAFF_ANALYSIS_FIELDS = [...ANALYSIS_FIELDS, ...STAFF_ONLY_ANALYSIS_FIELDS];
 
 const FINDING_FIELDS = ["item", "severity", "recommendation", "isCosmeticOverreach", "ageAppropriate"];
+// Nested-key allowlist WITH types: findings are flat objects of short strings / booleans. Anything else
+// (nested objects, arrays, extra keys, non-object items) is dropped, so model output can't smuggle fields.
+const SEVERITIES = new Set(["critical", "major", "moderate", "minor"]);
+const MAX_FINDINGS = 100;
+const shortText = (v, max = 500) => (typeof v === "string" ? v.slice(0, max) : typeof v === "number" ? String(v) : undefined);
+function sanitizeFinding(f) {
+  if (!f || typeof f !== "object" || Array.isArray(f)) return null;
+  const out = {};
+  const item = shortText(f.item, 300);
+  if (!item) return null;
+  out.item = item;
+  const sev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
+  if (SEVERITIES.has(sev)) out.severity = sev;
+  const rec = shortText(f.recommendation, 500);
+  if (rec) out.recommendation = rec;
+  for (const b of ["isCosmeticOverreach", "ageAppropriate"]) if (typeof f[b] === "boolean") out[b] = f[b];
+  return out;
+}
+const sanitizeFindings = (list) => (Array.isArray(list) ? list.slice(0, MAX_FINDINGS).map(sanitizeFinding).filter(Boolean) : undefined);
+const sanitizeStrings = (list, max = 300) => (Array.isArray(list) ? list.slice(0, MAX_FINDINGS).filter((x) => typeof x === "string").map((x) => x.slice(0, max)) : undefined);
+const SCORE_KEYS = ["trustScore", "balanceScore", "completenessScore", "technicalScore", "objectivityScore"];
+const STRING_LIST_KEYS = ["strengths", "concerns", "biasIndicators", "redFlags"];
+const TEXT_KEYS = ["homeAgeContext", "summary", "recommendation", "inspectorGrade", "fraudRisk", "emailBuyer", "emailSeller", "emailRealtor"];
 
 // Neutral report completeness flags (Document 4 §4.2): counts per finding category only. No letter grade,
 // no ranking, no "High"/"Low" label. Only emitted on records whose group meets k (see kMet).
@@ -109,14 +132,18 @@ function toPublicReport(row, opts) {
   if (!row || kSuppressed(opts)) return null;
   const out = pick(row, opts && opts.staff ? STAFF_REPORT_FIELDS : SUBSCRIBER_REPORT_FIELDS);
   if (!kMet(opts)) delete out.completeness_flags;
-  if (Array.isArray(out.findings)) out.findings = out.findings.map((f) => pick(f, FINDING_FIELDS));
+  if (out.findings !== undefined) out.findings = sanitizeFindings(out.findings) || [];
   return out;
 }
 
 function toPublicAnalysis(a, opts = {}) {
-  const out = pick(a || {}, opts.staff ? STAFF_ANALYSIS_FIELDS : ANALYSIS_FIELDS);
-  for (const k of ["dealBreakers", "notableIssues", "minorObservations"]) {
-    if (Array.isArray(out[k])) out[k] = out[k].map((f) => pick(f, FINDING_FIELDS));
+  const src = a && typeof a === "object" && !Array.isArray(a) ? a : {};
+  const out = pick(src, opts.staff ? STAFF_ANALYSIS_FIELDS : ANALYSIS_FIELDS);
+  for (const k of Object.keys(out)) {
+    if (k === "dealBreakers" || k === "notableIssues" || k === "minorObservations") out[k] = sanitizeFindings(out[k]) || [];
+    else if (STRING_LIST_KEYS.includes(k)) out[k] = sanitizeStrings(out[k]) || [];
+    else if (SCORE_KEYS.includes(k)) { const n = Number(out[k]); if (Number.isFinite(n) && out[k] !== "" && out[k] !== null) out[k] = Math.max(0, Math.min(100, Math.round(n))); else delete out[k]; }
+    else if (TEXT_KEYS.includes(k)) { const t = shortText(out[k], 2000); if (t === undefined) delete out[k]; else out[k] = t; }
   }
   return out;
 }
@@ -189,7 +216,7 @@ function toLegacyReportView(row, opts = {}) {
   const analysis = toPublicAnalysis(row.analysis_data || row.analysis || {}, { staff: !!opts.staff });
   const findings = [];
   for (const k of ["dealBreakers", "notableIssues", "minorObservations"]) {
-    if (Array.isArray(analysis[k])) findings.push(...analysis[k].map((f) => pick(f, FINDING_FIELDS)));
+    if (Array.isArray(analysis[k])) findings.push(...analysis[k]); // already sanitized by toPublicAnalysis
   }
   const yearRaw = row.inspection_year || row.report_year || (row.inspection_date && String(row.inspection_date).slice(0, 4));
   const mapped = {
@@ -229,7 +256,7 @@ module.exports = {
   LOCATION_K_MIN, LOCATION_POP_MIN,
   LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS,
   TEASER_FIELDS, PUBLIC_REPORT_FIELDS, SUBSCRIBER_REPORT_FIELDS,
-  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS,
+  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS, FINDING_FIELDS, sanitizeFinding,
 };
 // Back-compat alias used by older tests / comments
 module.exports.coarseLocation = parseCoarseLocation;

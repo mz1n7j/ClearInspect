@@ -153,7 +153,15 @@ function redactDeep(value, known = []) {
 
 // True if any known identity value (case-insensitive) appears anywhere in the payload.
 function containsKnown(value, known = []) {
-  const blob = JSON.stringify(value == null ? "" : value).toLowerCase();
+  // Values only: object KEYS (e.g. "emailBuyer") are schema, not content, and must not trip the gate.
+  const vals = [];
+  (function walk(v) {
+    if (typeof v === "string") vals.push(v);
+    else if (typeof v === "number") vals.push(String(v));
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  })(value);
+  const blob = vals.join("\n").toLowerCase();
   return known.some((v) => { const t = String(v || "").trim().toLowerCase(); return t.length >= 3 && blob.includes(t); });
 }
 
