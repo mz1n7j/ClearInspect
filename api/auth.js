@@ -1,3 +1,5 @@
+const { safeSignupRole } = require("../server/authz");
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -10,10 +12,10 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ error: "Server configuration error." });
   }
   const { action, email, password, name, role, licenseNumber } = req.body;
-  const VALID_ROLES = ["buyer", "seller", "realtor", "inspector", "admin"];
   try {
     if (action === "signup") {
-      const safeRole = VALID_ROLES.includes(role) ? role : "buyer";
+      // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
+      const safeRole = safeSignupRole(role);
       // Realtors and inspectors are licensed professionals — require a license number.
       if ((safeRole === "realtor" || safeRole === "inspector") && !licenseNumber) {
         return res.status(400).json({ error: "Realtors and inspectors must provide a license number." });
@@ -166,6 +168,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
