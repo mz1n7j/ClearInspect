@@ -179,6 +179,7 @@ module.exports = async function handler(req, res) {
       const report = reports[0] || null;
       if (!report) return res.status(404).json({ error: "Report not found." });
 
+      // Invited subscriber view only (not a public per-report page). Location fail-closes to state without k/pop data.
       return res.status(200).json({ success: true, report: toLegacyReportView(report) });
     }
 

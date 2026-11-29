@@ -1,7 +1,6 @@
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
 const { billingEnabled, sendFreeBeta } = require("../server/billing");
 const { requireUser, requireRole } = require("../server/auth");
-const { toPublicInspector, toLegacyReportView } = require("../server/privacy/allowlist");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -143,31 +142,16 @@ module.exports = async function handler(req, res) {
     if (action === "search" || req.method === "GET") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      const { state } = req.body || {};
-      // Never select=*. Identity and contact columns stay on the server.
-      let query = `inspector_profiles?active=eq.true&select=state,avg_trust_score,avg_balance_score,avg_completeness_score,avg_objectivity_score,avg_grade,report_count,verified`;
-      if (state) query += `&state=eq.${encodeURIComponent(state)}`;
-      query += "&order=avg_trust_score.desc.nullslast";
-
-      const inspectors = await sbGet(query);
-      return res.status(200).json({ inspectors: inspectors.map(toPublicInspector) });
+      // Document 1 §5 / Document 4: no public or subscriber inspector directory, scores, grades or rankings.
+      return res.status(403).json({ error: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
     }
 
     // ── GET PROFILE + REPORT HISTORY ────────────────────────────
     if (action === "profile") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      const { licenseNo } = req.body;
-      if (!licenseNo) return res.status(400).json({ error: "License number required." });
-
-      const INSPECTOR_COLS = "state,avg_trust_score,avg_balance_score,avg_completeness_score,avg_objectivity_score,avg_grade,report_count,verified";
-      const profiles = await sbGet(`inspector_profiles?license_no=eq.${encodeURIComponent(licenseNo)}&select=${INSPECTOR_COLS}`);
-      const profile = profiles[0] ? toPublicInspector(profiles[0]) : null;
-
-      const REPORT_COLS = "property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,completed_at,year_built,property_type";
-      const reports = (await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&select=${REPORT_COLS}&order=created_at.desc`)).map(toLegacyReportView);
-
-      return res.status(200).json({ profile, reports });
+      // No per-inspector pages or aggregates (including those keyed only by public_id).
+      return res.status(403).json({ error: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
     }
 
     // ── UPDATE AGGREGATE SCORES ──────────────────────────────────
