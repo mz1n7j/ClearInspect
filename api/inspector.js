@@ -1,4 +1,5 @@
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
+const { requireUser, getRole, isAdminRole } = require("../server/authz");
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
@@ -70,7 +71,10 @@ module.exports = async function handler(req, res) {
 
     // ── CONFIRM REGISTRATION (after Stripe payment) ──────────────
     if (action === "confirm") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
       const { sessionId } = req.body;
+      if (!sessionId || !/^cs_[A-Za-z0-9_]+$/.test(String(sessionId))) return res.status(400).json({ error: "Invalid session." });
       const sessionRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
         headers: { "Authorization": `Bearer ${STRIPE_KEY}` },
       });
@@ -116,7 +120,6 @@ module.exports = async function handler(req, res) {
         // The customer paid, so this must NOT look like a success. Surface it.
         return res.status(500).json({
           error: "Payment succeeded but saving your directory profile failed. Our team has been notified.",
-          detail: insertText,
         });
       }
 
@@ -131,6 +134,13 @@ module.exports = async function handler(req, res) {
 
     // ── SEARCH DIRECTORY ─────────────────────────────────────────
     if (action === "search" || req.method === "GET") {
+      // CR-03 + legal ruling: no public/subscriber inspector directory, scores, grades or rankings.
+      // Staff view only (DB-verified admin).
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
+        return res.status(403).json({ error: "The inspector directory is not available.", code: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
+      }
       const { name, state, city } = req.body || {};
       let query = `inspector_profiles?active=eq.true&select=*`;
       if (state) query += `&state=eq.${encodeURIComponent(state)}`;
@@ -144,6 +154,11 @@ module.exports = async function handler(req, res) {
 
     // ── GET PROFILE + REPORT HISTORY ────────────────────────────
     if (action === "profile") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
+        return res.status(403).json({ error: "Inspector profiles are not available.", code: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
+      }
       const { licenseNo } = req.body;
       if (!licenseNo) return res.status(400).json({ error: "License number required." });
 
@@ -164,6 +179,11 @@ module.exports = async function handler(req, res) {
 
     // ── UPDATE AGGREGATE SCORES ──────────────────────────────────
     if (action === "update_scores") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
+        return res.status(403).json({ error: "Forbidden. Admin access required.", code: "FORBIDDEN" });
+      }
       const { licenseNo } = req.body;
       if (!licenseNo) return res.status(400).json({ error: "License number required." });
 
@@ -193,7 +213,7 @@ module.exports = async function handler(req, res) {
       const patchText = await patchRes.text();
       if (!patchRes.ok) {
         console.error(`update_scores PATCH FAILED ${patchRes.status}: ${patchText}`);
-        return res.status(500).json({ error: "Failed to update scores.", detail: patchText });
+        return res.status(500).json({ error: "Failed to update scores." });
       }
       if (patchText === "[]") {
         console.error(`update_scores PATCH matched 0 rows for license ${licenseNo} — no inspector_profiles row exists yet.`);
@@ -204,16 +224,14 @@ module.exports = async function handler(req, res) {
 
     // ── DELETE INSPECTOR (admin only) ────────────────────────────
     if (action === "delete_inspector") {
-      const { licenseNo, adminUserId } = req.body;
-      if (!licenseNo || !adminUserId) {
-        return res.status(400).json({ error: "License number and admin user ID are required." });
-      }
-
-      // Verify the requesting user is an admin
-      const adminData = await sbGet(`profiles?id=eq.${encodeURIComponent(adminUserId)}&select=role`);
-      if (adminData.length === 0 || adminData[0].role !== "admin") {
+      // CR-10: admin identity comes from the verified token + profiles, never body.adminUserId.
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
         return res.status(403).json({ error: "Forbidden. Admin access required." });
       }
+      const { licenseNo } = req.body;
+      if (!licenseNo) return res.status(400).json({ error: "License number is required." });
 
       // Delete the inspector profile
       const deleteRes = await fetch(
@@ -233,6 +251,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("inspector error:", err.message);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
