@@ -1,5 +1,6 @@
 // api/share.js — handles emailing report links and token verification
 const crypto = require("crypto");
+const { requireUser, getRole, isAdminRole, toUserReport, escHtml } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -36,8 +37,17 @@ module.exports = async function handler(req, res) {
   try {
     // — SEND SHARE EMAIL ————————————————————————
     if (action === "send") {
+      // CR-06: only the report's submitter (or a DB-verified admin) may share it.
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
       const { reportId, recipientEmail, senderName, inspectorName, propertyAddress } = req.body;
       if (!reportId || !recipientEmail) return res.status(400).json({ error: "Report ID and recipient email required." });
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(recipientEmail).trim())) return res.status(400).json({ error: "Enter a valid email address." });
+      const owned = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(reportId)}&select=id,submitted_by`);
+      if (!owned[0]) return res.status(404).json({ error: "Report not found." });
+      if (owned[0].submitted_by !== user.id && !isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
+        return res.status(403).json({ error: "You can only share reports you submitted.", code: "FORBIDDEN" });
+      }
       if (!RESEND_API_KEY) { console.error("share: RESEND_API_KEY is missing"); return res.status(500).json({ error: "Email is not configured." }); }
 
       // Generate a secure token
@@ -61,7 +71,7 @@ module.exports = async function handler(req, res) {
       if (!storeRes.ok) {
         const storeErr = await storeRes.text();
         console.error(`report_shares INSERT FAILED ${storeRes.status}: ${storeErr}`);
-        return res.status(500).json({ error: "Could not create the share link.", details: storeErr });
+        return res.status(500).json({ error: "Could not create the share link." });
       }
 
       const shareLink = `${SITE_URL}?shared=${token}`;
@@ -73,12 +83,12 @@ module.exports = async function handler(req, res) {
         body: JSON.stringify({
           from: EMAIL_FROM,
           to: recipientEmail,
-          subject: `${senderName || inspectorName || "Someone"} shared an inspection report with you`,
+          subject: `${String(senderName || inspectorName || "Someone").replace(/[\r\n]+/g, " ").slice(0, 80)} shared an inspection report with you`,
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
               <h2 style="color: #1a1a1a;">Inspection Report Shared With You</h2>
               <p>Hi,</p>
-              <p><strong>${senderName || inspectorName || "An inspector"}</strong> has shared an inspection report with you${propertyAddress ? ` for <strong>${propertyAddress}</strong>` : ""}.</p>
+              <p><strong>${escHtml(senderName || inspectorName || "An inspector")}</strong> has shared an inspection report with you${propertyAddress ? ` for <strong>${escHtml(propertyAddress)}</strong>` : ""}.</p>
               <p style="margin: 24px 0;">
                 <a href="${shareLink}"
                    style="background-color: #2563eb; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; display: inline-block;">
@@ -95,7 +105,7 @@ module.exports = async function handler(req, res) {
       if (!emailRes.ok) {
         const emailError = await emailRes.text();
         console.error(`Resend send FAILED ${emailRes.status}: ${emailError}`);
-        return res.status(500).json({ error: "Failed to send email.", details: emailError });
+        return res.status(500).json({ error: "Failed to send email." });
       }
 
       return res.status(200).json({
@@ -116,20 +126,9 @@ module.exports = async function handler(req, res) {
 
       // 1) Require a logged-in user. The frontend must send the signed-in
       //    user's Supabase access token as the Authorization Bearer header.
-      const authToken = (req.headers.authorization || "").replace("Bearer ", "").trim();
-      if (!authToken) {
-        return res.status(401).json({ error: "Please sign in or create an account to view this report.", code: "AUTH_REQUIRED" });
-      }
-
-      // 2) Validate that session against Supabase Auth. A random or expired
-      //    token is rejected here — it cannot be faked with an arbitrary string.
-      const userRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-        headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${authToken}` },
-      });
-      const user = await userRes.json();
-      if (!userRes.ok || !user?.id) {
-        return res.status(401).json({ error: "Your session is invalid or expired. Please sign in again.", code: "SESSION_EXPIRED" });
-      }
+      // 2) Validate that session against Supabase Auth (random/expired tokens -> 401).
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
 
       // 3) Look up the share token.
       const shares = await sbGet(`report_shares?token=eq.${encodeURIComponent(token)}&select=*`);
@@ -146,9 +145,10 @@ module.exports = async function handler(req, res) {
       //    Set this to true to lock a link to the address it was sent to, so a
       //    forwarded link is useless to anyone else (recommended for sensitive
       //    reports). Left false here = any signed-in account with the link.
-      const REQUIRE_EMAIL_MATCH = false;
-      if (REQUIRE_EMAIL_MATCH && share.recipient_email &&
-          user.email?.toLowerCase() !== String(share.recipient_email).toLowerCase()) {
+      // CR-07: the link is bound to the invited email (DB-verified admins excepted).
+      const invited = String(share.recipient_email || "").trim().toLowerCase();
+      const viewerIsAdmin = isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id));
+      if (!viewerIsAdmin && (!invited || String(user.email || "").trim().toLowerCase() !== invited)) {
         return res.status(403).json({ error: "This report was shared with a different email address.", code: "EMAIL_MISMATCH" });
       }
 
@@ -165,13 +165,14 @@ module.exports = async function handler(req, res) {
       const report = reports[0] || null;
       if (!report) return res.status(404).json({ error: "Report not found." });
 
-      return res.status(200).json({ success: true, reportId: share.report_id, report });
+      // Non-staff recipients get the allowlisted view (no inspector identity, address, emails, fraud risk or grade).
+      return res.status(200).json({ success: true, reportId: share.report_id, report: viewerIsAdmin ? report : (({ submitted_by, ...v }) => v)(toUserReport(report)) });
     }
 
     return res.status(400).json({ error: "Invalid action." });
 
   } catch (err) {
-    console.error("share.js error:", err);
-    return res.status(500).json({ error: "Internal server error.", details: err.message });
+    console.error("share.js error:", err && err.message);
+    return res.status(500).json({ error: "Internal server error." });
   }
 };

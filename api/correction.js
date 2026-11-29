@@ -100,7 +100,7 @@ module.exports = async function handler(req, res) {
     // ── GET PENDING CORRECTIONS (admin only) ─────────────────────
     if (action === "list") {
       const adminKey = req.headers["x-admin-key"];
-      if (adminKey !== process.env.ADMIN_SECRET_KEY) {
+      if (!process.env.ADMIN_SECRET_KEY || adminKey !== process.env.ADMIN_SECRET_KEY) {
         return res.status(403).json({ error: "Unauthorized" });
       }
 
@@ -114,7 +114,7 @@ module.exports = async function handler(req, res) {
     // ── APPROVE CORRECTION (admin only) ─────────────────────────
     if (action === "approve") {
       const adminKey = req.headers["x-admin-key"];
-      if (adminKey !== process.env.ADMIN_SECRET_KEY) {
+      if (!process.env.ADMIN_SECRET_KEY || adminKey !== process.env.ADMIN_SECRET_KEY) {
         return res.status(403).json({ error: "Unauthorized" });
       }
 
@@ -152,6 +152,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action" });
   } catch (err) {
     console.error("correction error:", err.message);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
