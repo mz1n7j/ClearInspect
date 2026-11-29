@@ -1733,7 +1733,7 @@ zip:p.zip||"",
       </main>}
 
       {/* UPLOAD */}
-      {view==="upload"&&<main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
+      {view==="upload"&&(session?<main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
         <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:6}}>Submit Inspection Report</h2>
         <p style={{color:C.dim,fontSize:14,marginBottom:20}}>{uploadStep===0?"Drop your report — AI extracts everything automatically.":uploadStep===1?"Fill in anything we couldn't find in the report.":"Analyzing — this takes 20–40 seconds..."}</p>
         {PAYMENTS_ENABLED&&session?.profile?.subscription_status==="trial"&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:18,fontSize:13}}><span>🕐</span><span style={{color:C.gold}}>Trial — {trialDays} days remaining.</span><button onClick={()=>navTo("account")} style={{marginLeft:"auto",background:"none",border:"none",color:C.gold,fontSize:12,cursor:"pointer",textDecoration:"underline",fontFamily:"inherit"}}>Manage →</button></div>}
@@ -1773,7 +1773,7 @@ zip:p.zip||"",
             {/* Property data banner */}
             {lookingUp&&<div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.15)",borderRadius:8,fontSize:12,color:C.gold,marginTop:4}}><Spinner/> Looking up property data...</div>}
             {propertyData&&<div style={{background:"rgba(52,152,219,0.06)",border:"1px solid rgba(52,152,219,0.2)",borderRadius:8,padding:"10px 14px",marginTop:4}}>
-              <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><span style={{fontSize:14}}>🏠</span><span style={{color:"#7fb3d3",fontWeight:700,fontSize:13}}>Property Found via ATTOM</span><span style={{...tag(C.green),fontSize:10}}>Verified</span></div>
+              <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><span style={{fontSize:14}}>🏠</span><span style={{color:"#7fb3d3",fontWeight:700,fontSize:13}}>Property data from ATTOM</span></div>
               <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(120px,1fr))",gap:8}}>
                 {[
                   ["Year Built",propertyData.yearBuilt||"—"],
@@ -1812,7 +1812,18 @@ zip:p.zip||"",
           <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Scoring balance and completeness. Categorizing deal breakers vs minor observations.</p>
           <p style={{color:"#333",fontSize:11}}>Typically 20–40 seconds for full reports</p>
         </div>}
-      </main>}
+      </main>:(
+        <main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
+          <div style={{...card,maxWidth:480,margin:"40px auto 0",textAlign:"center"}}>
+            <h2 style={{fontSize:22,fontWeight:800,color:"#fff",letterSpacing:"-0.02em",marginBottom:10}}>Sign in to analyze a report</h2>
+            <p style={{color:C.dim,fontSize:14,lineHeight:1.7,marginBottom:20}}>Sign in is required to analyze a report. It is free during early access — no charges.</p>
+            <div style={{display:"flex",gap:10,justifyContent:"center",flexWrap:"wrap"}}>
+              <button style={bGold} onClick={()=>{setAuthIntent({mode:"signin"});setShowAuth(true);}}>Sign In →</button>
+              <button style={bOut} onClick={()=>{setAuthIntent({mode:"signup"});setShowAuth(true);}}>Create account →</button>
+            </div>
+          </div>
+        </main>
+      ))}
 
       {/* REPORT VIEW */}
       {view==="report"&&analysisResult&&((publicCatalog||analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id)
