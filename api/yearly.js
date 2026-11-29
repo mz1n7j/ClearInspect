@@ -1,3 +1,5 @@
+const { safeLog } = require("../server/privacy/log");
+const { sendError } = require("../server/http");
 // api/yearly.js — Run via Vercel Cron on Jan 1st each year
 // Add to vercel.json: {"crons":[{"path":"/api/yearly","schedule":"0 0 1 1 *"}]}
 module.exports = async function handler(req, res) {
@@ -19,7 +21,7 @@ module.exports = async function handler(req, res) {
   try {
     // Get all completed reports for the year
     const r = await fetch(
-      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&select=license_no,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
+      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&review_status=eq.approved&select=license_no,license_hash,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
       { headers: { "apikey": SK, "Authorization": `Bearer ${SK}` } }
     );
     const reports = await r.json();
@@ -30,7 +32,7 @@ module.exports = async function handler(req, res) {
     // Group by license number
     const byLicense = {};
     for (const rpt of reports) {
-      const key = rpt.license_no || "unknown";
+      const key = rpt.license_hash || rpt.license_no || "unknown"; // new rows carry only the blind index
       if (!byLicense[key]) byLicense[key] = [];
       byLicense[key].push(rpt);
     }
@@ -111,7 +113,7 @@ module.exports = async function handler(req, res) {
     });
 
   } catch (err) {
-    console.error("yearly error:", err.message);
-    return res.status(500).json({ error: err.message });
+    safeLog("error", "yearly error", { route: "/api/yearly", code: "SERVER_ERROR" });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
