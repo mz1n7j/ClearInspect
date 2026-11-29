@@ -1,4 +1,4 @@
-// InspectQA low-severity follow-ups. Synthetic data only; all network stubbed.
+// InspectQA low-severity follow-ups + /api/auth "me". Synthetic data only; all network stubbed.
 const test = require("node:test");
 const assert = require("node:assert");
 const crypto = require("crypto");
@@ -151,3 +151,25 @@ test("disputes active: staff see all (public ids + grades); owners only their ow
   assert.strictEqual(r.code, 401);
 });
 
+// /api/auth me
+test("auth me: role from profiles.role (never the request), pseudonymous user id, email from verified token", async () => {
+  let r = await call("../api/auth", { action: "me" });
+  assert.strictEqual(r.code, 401);
+  r = await call("../api/auth", { action: "me" }, bear("bogus"));
+  assert.strictEqual(r.code, 401);
+  r = await call("../api/auth", { action: "me", role: "admin" }, bear("t-buyer"));
+  assert.strictEqual(r.code, 200);
+  assert.deepStrictEqual(Object.keys(r.body).sort(), ["email", "public_user_id", "role"]);
+  assert.strictEqual(r.body.role, "buyer");
+  assert.strictEqual(r.body.email, "buyer.test@example.test");
+  assert.match(r.body.public_user_id, /^usr_[A-Za-z0-9_-]{22}$/);
+  assert.ok(!JSON.stringify(r.body).includes("u-buyer"), "no internal user id");
+  assert.strictEqual(r.headers["Cache-Control"], "no-store");
+  r = await call("../api/auth", { action: "me" }, bear("t-admin"));
+  assert.strictEqual(r.body.role, "admin");
+  r = await call("../api/auth", { action: "me" }, bear("t-noprof"));
+  assert.strictEqual(r.body.role, null);
+  delete process.env.PUBLIC_ID_HMAC_KEY_B64;
+  r = await call("../api/auth", { action: "me" }, bear("t-buyer"));
+  assert.strictEqual(r.body.public_user_id, null, "fails closed without the HMAC key");
+});

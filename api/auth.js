@@ -1,5 +1,7 @@
 const { cors, sendError } = require("../server/http");
 const { billingEnabled } = require("../server/billing");
+const { requireUser } = require("../server/auth");
+const { publicId } = require("../server/privacy/crypto");
 
 module.exports = async function handler(req, res) {
   if (cors(req, res, { methods: "POST, OPTIONS" })) return;
@@ -9,10 +11,32 @@ module.exports = async function handler(req, res) {
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     return res.status(500).json({ error: "Server configuration error." });
   }
-  const { action, email, password, name, role, licenseNumber } = req.body;
+  const { action, email, password, name, role, licenseNumber } = req.body || {};
   // SECURITY: privileged roles (admin, dispute_analyst) are NEVER self-assignable at public signup.
   const VALID_ROLES = ["buyer", "seller", "realtor", "inspector"];
   try {
+    // ── ME: server-truthful profile for gating UI (role comes from profiles.role, never the client) ──
+    if (action === "me") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      let role = null;
+      try {
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=role`, {
+          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` },
+        });
+        const row = r.ok ? (await r.json())[0] : null;
+        if (row && typeof row.role === "string") role = row.role;
+      } catch (_) {}
+      let publicUserId = null; // HMAC pseudonym; null (fail closed) if the key isn't configured
+      if (process.env.PUBLIC_ID_HMAC_KEY_B64) { try { publicUserId = publicId("usr", user.id); } catch (_) {} }
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({
+        role,
+        public_user_id: publicUserId,
+        email: user.email || null,
+      });
+    }
+
     if (action === "signup") {
       const safeRole = VALID_ROLES.includes(role) ? role : "buyer";
       // Realtors and inspectors are licensed professionals — require a license number.
