@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { DisputeButton, DisputesQueue } from "./DisputeComponents";
-import { PAYMENTS_ENABLED } from "./config";
+import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED } from "./config";
 
 const genId = () => Math.random().toString(36).slice(2,10);
 const getSession = () => { try { return JSON.parse(localStorage.getItem("it_s")||"null"); } catch { return null; } };
@@ -337,43 +337,30 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
 }
 
 // ── REPORTS DASHBOARD ────────────────────────────────────────
-// ── LOCKED TEASER (blurred fictional preview for logged-out visitors) ──
-// All records below are obviously fake sample data (not real inspectors, licenses,
-// or addresses). Do not put real report or identity data in the client bundle.
-// Blur is a UX hint only and is not a privacy control.
+// ── LOCKED TEASER (fictional aggregate preview for logged-out visitors) ──
+// Sample / preview only. Do not put real report or identity data in the client bundle.
+// Public location is state or metro by default (Legal anonymization standard).
+function ComingSoonInsights({onSignIn}){
+  return (
+    <div style={{textAlign:"center",padding:"60px 16px"}}>
+      <div style={{...card,maxWidth:480,margin:"0 auto"}}>
+        <p style={{color:"#fff",fontWeight:700,fontSize:18,marginBottom:8}}>Coming soon: aggregate area insights</p>
+        <p style={{color:C.dim,fontSize:14,lineHeight:1.6,marginBottom:onSignIn?18:0}}>Public pages will show state or metro totals only — not individual inspectors or reports.</p>
+        {onSignIn&&<button style={bGold} onClick={onSignIn}>Sign In →</button>}
+      </div>
+    </div>
+  );
+}
+
 function LockedTeaser({onUnlock,title,subtitle}) {
-  const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
-  const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
-  const fake=[
-    {name:"Sample Inspector A",company:"Example Inspections LLC",lic:"TX-00000",addr:"Example City, TX",date:"Jan 15, 2026",trust:91,balance:50,grade:"A",risk:"Low",summary:"Sample data only. Thorough inspection covering all major systems. Issues flagged proportionately with no exaggeration."},
-    {name:"Sample Inspector B",company:"Demo Property Inspect",lic:"TX-00000",addr:"Sample Town, TX",date:"Jan 9, 2026",trust:64,balance:27,grade:"C",risk:"Moderate",summary:"Sample data only. Heavy emphasis on cosmetic items; several minor observations framed as urgent concerns."},
-    {name:"Sample Inspector C",company:"Example Home Checks",lic:"TX-00000",addr:"Demo City, TX",date:"Jan 3, 2026",trust:37,balance:84,grade:"F",risk:"High",summary:"Sample data only. Sparse documentation. Major systems barely addressed; this is fictional teaser content, not a real inspection."},
-    {name:"Sample Inspector D",company:"Sample Inspect Group",lic:"TX-00000",addr:"Placeholder City, TX",date:"Dec 28, 2025",trust:83,balance:57,grade:"B",risk:"Low",summary:"Sample data only. Strong, professional report with a slight lean toward buyer concerns on a few line items."},
-  ];
   return (
     <div style={{position:"relative"}}>
-      <div aria-hidden="true" style={{filter:"blur(6px)",pointerEvents:"none",userSelect:"none",opacity:0.7,display:"flex",flexDirection:"column",gap:10}}>
-        {fake.map((r,i)=>(
-          <div key={i} style={card}>
-            <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
-              <div style={{flex:1,minWidth:0}}>
-                <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4}}>
-                  <span style={{fontWeight:700,fontSize:15,color:"#fff"}}>{r.name}</span>
-                  <span style={{...tag(C.blue),fontSize:10}}>2026</span>
-                </div>
-                <div style={{color:C.dim,fontSize:12,marginBottom:3}}>{r.company} · {r.lic}</div>
-                <div style={{color:C.dim,fontSize:12}}>📍 {r.addr} · {r.date}</div>
-              </div>
-              <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-                <ScoreBadge score={r.trust}/>
-                <span style={tag(riskColor(r.risk))}>{r.risk} Risk</span>
-                <span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(r.grade)}}>{r.grade}</span>
-              </div>
-            </div>
-            <div style={{marginTop:10}}><BalanceBar score={r.balance}/></div>
-            <p style={{color:"#666",fontSize:12,marginTop:10,lineHeight:1.6}}>{r.summary}</p>
-          </div>
-        ))}
+      <div aria-hidden="true" style={{filter:"blur(5px)",pointerEvents:"none",userSelect:"none",opacity:0.7}}>
+        <div style={card}>
+          <div style={cTitle}>Sample / preview</div>
+          <p style={{color:"#fff",fontWeight:700,fontSize:16,marginBottom:6}}>Aggregate area insights</p>
+          <p style={{color:C.dim,fontSize:13,lineHeight:1.6}}>Texas · sample data only. Public views show state or metro totals, not individual inspectors, grades, or reports.</p>
+        </div>
       </div>
       <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
         <div style={{...card,maxWidth:400,textAlign:"center",background:"rgba(17,17,17,0.94)"}}>
@@ -461,7 +448,7 @@ function ReportsDashboard({session,showToast}) {
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
               {a.trustScore&&<ScoreBadge score={a.trustScore}/>}
               {a.inspectorGrade&&<span style={{fontSize:22,fontFamily:"monospace",fontWeight:800,color:gradeColor(a.inspectorGrade)}}>{a.inspectorGrade}</span>}
-              <span style={{...tag(riskColor(selected.fraud_risk)),fontSize:11}}>{selected.fraud_risk} Risk</span>
+              <span style={{...tag(riskColor(selected.fraud_risk)),fontSize:11}}>{selected.fraud_risk} flag</span>
             </div>
           </div>
           {a.balanceScore!==undefined&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
@@ -558,7 +545,7 @@ function ReportsDashboard({session,showToast}) {
           </select>
         </div>
         <div>
-          <label style={lbl}>Risk</label>
+          <label style={lbl}>Completeness flags</label>
           <select style={{...inp,width:"auto"}} value={filterRisk} onChange={e=>setFilterRisk(e.target.value)}>
             <option value="">All</option>
             <option value="Low">Low</option>
@@ -573,7 +560,7 @@ function ReportsDashboard({session,showToast}) {
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:20}}>
         {[
           {n:reports.length,l:"Total Reports",k:null},
-          {n:reports.filter(r=>r.fraud_risk==="High").length,l:"High Risk",c:C.red,k:"high"},
+          {n:reports.filter(r=>r.fraud_risk==="High").length,l:"High flags",c:C.red,k:"high"},
           {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Buyer-Biased",c:C.gold,k:"buyer"},
           {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Seller-Biased",c:C.purple,k:"seller"},
           {n:reports.filter(r=>r.status!=="complete").length,l:"Analyzing",c:C.blue,k:"analyzing"},
@@ -631,7 +618,7 @@ function ReportsDashboard({session,showToast}) {
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                     {r.trust_score&&<ScoreBadge score={r.trust_score}/>}
-                    {r.fraud_risk&&<span style={tag(riskColor(r.fraud_risk))}>{r.fraud_risk} Risk</span>}
+                    {r.fraud_risk&&<span style={tag(riskColor(r.fraud_risk))}>{r.fraud_risk} flag</span>}
                     {r.inspector_grade&&<span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(r.inspector_grade)}}>{r.inspector_grade}</span>}
                     <span style={{color:r.status==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.status==="complete"?"✓ Complete":"⋯ Analyzing"}</span>
                   </div>
@@ -806,7 +793,7 @@ function Disclaimer() {
           <a href={`mailto:${CONTACT_EMAIL}`} style={{color:"#6a6a6a",fontSize:12,textDecoration:"none"}}>Questions or feedback? {CONTACT_EMAIL}</a>
         </div>
         <p style={{color:"#2a2a2a",fontSize:10,fontFamily:"monospace",lineHeight:1.8}}>
-          <span style={{color:"#3a3a3a",fontWeight:700}}>AI-GENERATED ANALYSIS DISCLOSURE:</span>{" "}All inspector scores, Balance Scores, fraud risk ratings, and summaries are generated by artificial intelligence based solely on submitted inspection report content. These assessments represent automated, opinion-based analysis and do not constitute verified facts, legal findings, background check results, or official determinations by any licensing board or regulatory authority. Users should independently verify all information before making real estate or financial decisions. Buyer/seller email addresses are not publicly exposed — they are gated behind login per CAN-SPAM and privacy guidelines. © {new Date().getFullYear()} InspectorTrust. <a href="?view=terms" style={{color:"#5a5a5a",textDecoration:"underline"}}>Terms &amp; Conditions</a>
+          <span style={{color:"#3a3a3a",fontWeight:700}}>AI-GENERATED ANALYSIS DISCLOSURE:</span>{" "}All inspector scores, Balance Scores, report completeness flags, and summaries are generated by artificial intelligence based solely on submitted inspection report content. These assessments represent automated, opinion-based analysis and do not constitute verified facts, legal findings, background check results, or official determinations by any licensing board or regulatory authority. Users should independently verify all information before making real estate or financial decisions. Buyer/seller email addresses are not publicly exposed — they are gated behind login per CAN-SPAM and privacy guidelines. © {new Date().getFullYear()} InspectorTrust. <a href="?view=terms" style={{color:"#5a5a5a",textDecoration:"underline"}}>Terms &amp; Conditions</a>
         </p>
       </div>
     </div>
@@ -817,7 +804,7 @@ function Disclaimer() {
 function TermsPage() {
   const sections=[
     ["1. Acceptance of Terms","By accessing or using InspectorTrust (the \"Service\"), creating an account, or submitting any content, you agree to these Terms & Conditions and the disclaimers below. If you do not agree, do not use the Service."],
-    ["2. Nature of the Service; AI-Generated Opinions","InspectorTrust uses automated artificial-intelligence systems to analyze inspection-report content submitted by users and to generate scores, Balance Scores, letter grades, fraud-risk ratings, rankings, and written summaries. All such outputs are automated, algorithmically generated opinions and commentary. They are NOT statements of fact, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board, government authority, or the operator of the Service. The operator does not personally review, author, endorse, or vouch for any individual rating and makes no human determination about any inspector or report."],
+    ["2. Nature of the Service; AI-Generated Opinions","InspectorTrust uses automated artificial-intelligence systems to analyze inspection-report content submitted by users and to generate scores, Balance Scores, letter grades, report completeness flags, rankings, and written summaries. All such outputs are automated, algorithmically generated opinions and commentary. They are NOT statements of fact, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board, government authority, or the operator of the Service. The operator does not personally review, author, endorse, or vouch for any individual rating and makes no human determination about any inspector or report."],
     ["3. No Professional Advice","The Service does not provide legal, financial, real-estate, engineering, or professional home-inspection advice. All outputs are informational only. You must independently verify all information and consult qualified professionals before making any decision. Any reliance on the Service or its outputs is at your sole risk."],
     ["4. Disclaimer of Warranties","THE SERVICE AND ALL CONTENT ARE PROVIDED \"AS IS\" AND \"AS AVAILABLE,\" WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, RELIABILITY, AND NON-INFRINGEMENT. THE OPERATOR DOES NOT WARRANT THAT OUTPUTS ARE CORRECT OR COMPLETE OR THAT THE SERVICE WILL BE UNINTERRUPTED OR ERROR-FREE."],
     ["5. Limitation of Liability","TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE OPERATOR AND ITS OWNERS, MEMBERS, OFFICERS, EMPLOYEES, CONTRACTORS, AND AFFILIATES SHALL NOT BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, OR PUNITIVE DAMAGES, OR FOR ANY LOSS OF PROFITS, DATA, GOODWILL, OR REPUTATION, ARISING OUT OF OR RELATED TO THE SERVICE OR ANY AI-GENERATED OUTPUT, WHETHER BASED IN CONTRACT, TORT (INCLUDING NEGLIGENCE), DEFAMATION, OR ANY OTHER THEORY, EVEN IF ADVISED OF THE POSSIBILITY. THE OPERATOR'S TOTAL AGGREGATE LIABILITY FOR ALL CLAIMS SHALL NOT EXCEED THE GREATER OF (A) THE TOTAL FEES YOU PAID IN THE TWELVE (12) MONTHS PRECEDING THE CLAIM, OR (B) ONE HUNDRED U.S. DOLLARS ($100)."],
@@ -1445,6 +1432,7 @@ export default function App() {
   };
 
   const parseReport=async(text,fileName)=>{
+    if(!session?.token){setShowAuth(true);setParsing(false);return;}
     setParsing(true);
     try{
       const headers={"Content-Type":"application/json"};
@@ -1501,7 +1489,9 @@ zip:p.zip||"",
   };
 
   const handleFile=async(file)=>{
-    if(!file)return;setParsing(true);
+    if(!file)return;
+    if(!session?.token){setShowAuth(true);return;}
+    setParsing(true);
     try{
       let text="";
       if(file.type==="application/pdf"||file.name.endsWith(".pdf"))text=await extractPdfText(file);
@@ -1563,16 +1553,19 @@ zip:p.zip||"",
   const role=(isAdmin&&session?.profile?.viewAs)?session.profile.viewAs:realRole;
 const isInspector=role==="inspector";
   const isAnalyst=role==="dispute_analyst";
+  const publicCatalog=!!session||PUBLIC_REGISTRY_ENABLED;
   const navLinks=[
     ...((isAdmin||isAnalyst)?[["disputes","Disputes"]]:[]),
     ["upload","Upload"],
     ...(session?[["outreach","Outreach"]]:[]),
     ...(isAdmin&&!session?.profile?.viewAs?[["metrics","Insights"]]:[]),
     ...(isInspector?[["template","Template"]]:[]),
-    ["database",`Registry (${reports.length})`],
-    ["reports","Reports"],
-    isInspector?["myinspections","My Inspections"]:["directory","Find Inspectors"],
-    ["rankings","Rankings"],
+    ...(publicCatalog?[
+      ["database",`Registry (${reports.length})`],
+      ["reports","Reports"],
+      isInspector?["myinspections","My Inspections"]:["directory","Find Inspectors"],
+      ["rankings","Rankings"],
+    ]:[]),
   ];
 
   return (
@@ -1642,10 +1635,10 @@ const isInspector=role==="inspector";
           </div>
           <div style={pill}>AI-Powered · Real Estate Transparency</div>
           <h1 style={{fontSize:"clamp(28px,6vw,52px)",fontWeight:800,letterSpacing:"-0.03em",color:"#fff",margin:"14px 0 12px",lineHeight:1.1}}>Know Who's Really<br/><span style={{color:C.gold}}>Inspecting Your Home.</span></h1>
-          <p style={{fontSize:"clamp(13px,2vw,15px)",color:"#666",maxWidth:500,margin:"0 auto 22px",lineHeight:1.7}}>The first transparent inspection platform scoring every inspector on fairness, balance, and accuracy — separating real defects from negotiation tactics.</p>
+          <p style={{fontSize:"clamp(13px,2vw,15px)",color:"#666",maxWidth:500,margin:"0 auto 22px",lineHeight:1.7}}>Know what your inspection really covered. Inspector Trust reviews reports for completeness and balance so buyers can ask better questions.</p>
           <div style={{display:"flex",gap:12,justifyContent:"center",flexWrap:"wrap"}}>
             <button style={bGold} onClick={()=>session?navTo("upload"):setShowAuth(true)}>{session?"Analyze a Report →":"Get Started →"}</button>
-            <button style={bOut} onClick={()=>navTo("reports")}>View Reports Dashboard</button>
+            {publicCatalog&&<button style={bOut} onClick={()=>navTo("reports")}>View Reports Dashboard</button>}
           </div>
         </div>
 
@@ -1658,7 +1651,7 @@ const isInspector=role==="inspector";
         </div>
 
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10,marginBottom:32}}>
-          {(PAYMENTS_ENABLED?[{n:"1 in 4",l:"inspectors flagged"},{n:"$5/yr",l:"buyers & sellers"},{n:"Free",l:"realtors & inspectors · thru 2026"},{n:"10 yrs",l:"data retention"}]:[{n:"Private",l:"no personal data shown"},{n:"Free",l:"during early access"},{n:"Anonymized",l:"community data"},{n:"10 yrs",l:"data retention"}]).map(s=>(
+          {(PAYMENTS_ENABLED?[{n:"$5/yr",l:"buyers & sellers"},{n:"Free",l:"realtors & inspectors · thru 2026"},{n:"10 yrs",l:"data retention"}]:[{n:"Private",l:"no personal data shown"},{n:"Free",l:"during early access"},{n:"Anonymized",l:"community data"},{n:"10 yrs",l:"data retention"}]).map(s=>(
             <div key={s.l} style={{...cardSm,textAlign:"center"}}><div style={{fontSize:"clamp(18px,3vw,24px)",fontWeight:800,color:C.gold,fontFamily:"monospace",marginBottom:3}}>{s.n}</div><div style={{fontSize:11,color:C.dim}}>{s.l}</div></div>
           ))}
         </div>
@@ -1667,7 +1660,7 @@ const isInspector=role==="inspector";
         <p style={{color:C.dim,fontSize:14,marginBottom:18}}>{PAYMENTS_ENABLED?"For buyers, sellers, realtors, and inspectors.":"All roles are free while we build the community and collect anonymized inspection data. Pricing will return once there are enough inspections."}</p>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(220px,1fr))",gap:14,marginBottom:40}}>
                     {(PAYMENTS_ENABLED?[
-            {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","View inspector Balance Scores","Search reports by property address","$5 per year"],btn:"green",lbl:"Sign Up →"},
+            {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","View inspector Balance Scores","Search by city, region, or ZIP3","$5 per year"],btn:"green",lbl:"Sign Up →"},
             {title:"Realtor",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report","Auto email buyer, seller & agent","PDF export · 10-year storage","Free for the rest of 2026"],btn:"gold",lbl:"Sign Up →"},
             {title:"Inspector",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.blue,features:["Listed in verified inspector directory","Verified badge on your profile","Aggregate scores from all your reports","Realtors & buyers can find you","Yearly performance rankings","Free for the rest of 2026"],btn:"blue",lbl:"Sign Up →"},
           ]:[
@@ -1777,7 +1770,7 @@ const isInspector=role==="inspector";
         {uploadStep===2&&<div style={{textAlign:"center",padding:"60px 0",animation:"fadeIn 0.2s ease"}}>
           <span style={{display:"block",width:44,height:44,margin:"0 auto 22px",border:"3px solid rgba(200,168,75,0.2)",borderTopColor:C.gold,borderRadius:"50%",animation:"spin 0.8s linear infinite"}}/>
           <p style={{color:C.gold,fontFamily:"monospace",fontSize:15,marginBottom:10}}>Analyzing report with AI...</p>
-          <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Scoring balance, completeness, and fraud risk. Categorizing deal breakers vs minor observations.</p>
+          <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Scoring balance and completeness. Categorizing deal breakers vs minor observations.</p>
           <p style={{color:"#333",fontSize:11}}>Typically 20–40 seconds for full reports</p>
         </div>}
       </main>}
@@ -1786,7 +1779,9 @@ const isInspector=role==="inspector";
       {view==="report"&&analysisResult&&<ReportView report={analysisResult} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo("database")} token={session?.token}/>}
 
       {/* REGISTRY */}
-      {(view==="database"||view==="myinspections")&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+      {(view==="database"||view==="myinspections")&&(!session&&!PUBLIC_REGISTRY_ENABLED
+        ?<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={()=>setShowAuth(true)}/></main>
+        :<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16,flexWrap:"wrap",gap:10}}>
           <div>
             <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>{view==="myinspections"?"My Inspections":"Inspector Registry"}</h2>
@@ -1879,7 +1874,7 @@ const isInspector=role==="inspector";
                           ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{a.summary.slice(0,120)}…</p>:null)
                           : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the grade appears once it finishes.</p>}
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",alignItems:"center",gap:8,marginTop:4}}>
-                          {analyzed&&a.fraudRisk&&a.fraudRisk!=="Unknown"&&<span style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),whiteSpace:"nowrap"}}>{a.fraudRisk} Risk</span>}
+                          {analyzed&&a.fraudRisk&&a.fraudRisk!=="Unknown"&&<span style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),whiteSpace:"nowrap"}}>{a.fraudRisk} flag</span>}
                           <DisputeButton report={r} session={session} role={role} disputing={disputingIds.has(String(r.id))} onFiled={()=>loadDisputes(session?.token)} showToast={showToast}/>
                           <ShareToEmailButton report={r} session={session} showToast={showToast}/>
                           <button style={{background:"none",border:"none",color:C.gold,fontSize:13,cursor:"pointer",fontWeight:600,fontFamily:"inherit",whiteSpace:"nowrap",padding:"5px 4px"}} onClick={()=>viewReport(r)}>Full Review →</button>
@@ -1924,15 +1919,17 @@ const isInspector=role==="inspector";
             </div>
           );
         })()}
-      </main>}
+      </main>)}
 
       {/* REPORTS DASHBOARD */}
-      {view==="reports"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><ReportsDashboard session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:16}}>Reports Dashboard</h2><LockedTeaser onUnlock={()=>setShowAuth(true)} title="Sign in to unlock the reports dashboard" subtitle="See every inspector's Trust Score, Balance Score, letter grade, and fraud-risk rating across all analyzed reports."/></main>)}
+      {view==="reports"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><ReportsDashboard session={session} showToast={showToast}/></main>:!PUBLIC_REGISTRY_ENABLED?<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={()=>setShowAuth(true)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:16}}>Reports Dashboard</h2><LockedTeaser onUnlock={()=>setShowAuth(true)} title="Sign in to continue" subtitle="Public pages show state or metro totals only, not individual inspectors or reports."/></main>)}
 
       {/* SHARED REPORT (account-gated open) */}
       {view==="shared"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         {!session?(
-          <div style={{textAlign:"center",padding:"60px 16px"}}>
+          !PUBLIC_REGISTRY_ENABLED
+            ?<ComingSoonInsights onSignIn={()=>setShowAuth(true)}/>
+            :<div style={{textAlign:"center",padding:"60px 16px"}}>
             <div style={{fontSize:48,marginBottom:14}}>🔒</div>
             <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:8}}>Sign in to view this report</h2>
             <p style={{color:C.dim,fontSize:14,marginBottom:20}}>This report was shared with you securely. Sign in or create an account to open it.</p>
@@ -1963,7 +1960,7 @@ const isInspector=role==="inspector";
       {/* RANKINGS */}
       {view==="template"&&(session?<main style={{maxWidth:860,margin:"0 auto",padding:"24px 16px 80px"}}><InspectionTemplateView session={session} showToast={showToast} onAnalyzed={onTemplateAnalyzed}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to use the inspection template.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
 
-      {view==="rankings"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><YearlyRankings session={session} reports={reports} onRefresh={()=>loadRegistryReports(session?.token)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to view inspector rankings.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
+      {view==="rankings"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><YearlyRankings session={session} reports={reports} onRefresh={()=>loadRegistryReports(session?.token)}/></main>:!PUBLIC_REGISTRY_ENABLED?<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={()=>setShowAuth(true)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to view inspector rankings.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
 
       {/* ACCOUNT */}
       {view==="terms"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><TermsPage/></main>}
@@ -1972,7 +1969,9 @@ const isInspector=role==="inspector";
       {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} onStatusChange={(s)=>{const ns={...session,profile:{...session.profile,subscription_status:s}};saveSession(ns);setSession(ns);}} onViewAsChange={(r)=>{const ns={...session,profile:{...session.profile,viewAs:r||null}};saveSession(ns);setSession(ns);showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
 
       {/* DIRECTORY */}
-      {view==="directory"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+      {view==="directory"&&(!session&&!PUBLIC_REGISTRY_ENABLED
+        ?<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={()=>setShowAuth(true)}/></main>
+        :<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20,flexWrap:"wrap",gap:12}}>
           <div><h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Directory</h2><p style={{color:C.dim,fontSize:14}}>Find verified, rated inspectors in your area.</p></div>
           <button style={bGold} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register as Inspector — Free during early access →</button>
@@ -1983,7 +1982,7 @@ const isInspector=role==="inspector";
           <p style={{color:"#444",fontSize:13}}>Be the first to register.</p>
           <button style={{...bGold,marginTop:18}} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register Now →</button>
         </div>
-      </main>}
+      </main>)}
 
       <Disclaimer/>
     </div>
@@ -2631,7 +2630,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token}) {
             </div>
           ))}
         </div>
-        <div style={card}><div style={cTitle}>Fraud Risk</div><div style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),fontSize:16,padding:"10px 20px",display:"inline-block"}}>{a.fraudRisk?.toUpperCase()} RISK</div></div>
+        <div style={card}><div style={cTitle}>Report completeness flags</div><div style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),fontSize:16,padding:"10px 20px",display:"inline-block"}}>{a.fraudRisk}</div></div>
       </div>}
 
       {tab==="emails"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
