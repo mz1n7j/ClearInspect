@@ -1,4 +1,4 @@
-const { billingEnabled } = require("../server/billing");
+const { safeSignupRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -12,11 +12,10 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ error: "Server configuration error." });
   }
   const { action, email, password, name, role, licenseNumber } = req.body;
-  // SECURITY: privileged roles (admin, dispute_analyst) are NEVER self-assignable at public signup.
-  const VALID_ROLES = ["buyer", "seller", "realtor", "inspector"];
   try {
     if (action === "signup") {
-      const safeRole = VALID_ROLES.includes(role) ? role : "buyer";
+      // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
+      const safeRole = safeSignupRole(role);
       // Realtors and inspectors are licensed professionals — require a license number.
       if ((safeRole === "realtor" || safeRole === "inspector") && !licenseNumber) {
         return res.status(400).json({ error: "Realtors and inspectors must provide a license number." });
@@ -37,7 +36,7 @@ module.exports = async function handler(req, res) {
       const signupData = await signupRes.json();
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
-      // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
+      // Everyone subscribes at signup (checkout runs first), so the account is active.
       await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
@@ -54,7 +53,7 @@ module.exports = async function handler(req, res) {
           license_number: licenseNumber || null,
           trial_started_at: null,
           inspection_count: 0,
-          subscription_status: billingEnabled() ? "active" : "free_beta",
+          subscription_status: "active",
         }),
       });
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
@@ -169,6 +168,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
