@@ -1,5 +1,5 @@
 const { billingEnabled } = require("../server/billing");
-const { track } = require("../server/events");
+const { safeSignupRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -13,11 +13,10 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ error: "Server configuration error." });
   }
   const { action, email, password, name, role, licenseNumber } = req.body;
-  // SECURITY: privileged roles (admin, dispute_analyst) are NEVER self-assignable at public signup.
-  const VALID_ROLES = ["buyer", "seller", "realtor", "inspector"];
   try {
     if (action === "signup") {
-      const safeRole = VALID_ROLES.includes(role) ? role : "buyer";
+      // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
+      const safeRole = safeSignupRole(role);
       // Realtors and inspectors are licensed professionals — require a license number.
       if ((safeRole === "realtor" || safeRole === "inspector") && !licenseNumber) {
         return res.status(400).json({ error: "Realtors and inspectors must provide a license number." });
@@ -66,8 +65,6 @@ module.exports = async function handler(req, res) {
           body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.0" }),
         });
       } catch (_) {}
-      track("signup_completed", { userId, role: safeRole });
-      track("terms_accepted", { userId, role: safeRole, props: { terms_version: "1.0", source: "signup" } });
       return res.status(200).json({ success: true });
     }
     if (action === "signin") {
@@ -113,7 +110,6 @@ module.exports = async function handler(req, res) {
         body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.0" }),
       });
       if (!up.ok) { console.error(`accept_terms PATCH ${up.status}: ${await up.text()}`); return res.status(500).json({ error: "Could not record acceptance. Please try again." }); }
-      track("terms_accepted", { userId: u.id, props: { terms_version: "1.0", source: "accept_terms" } });
       return res.status(200).json({ success: true });
     }
     if (action === "request_password_reset") {
@@ -173,6 +169,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
