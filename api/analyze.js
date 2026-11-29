@@ -1,7 +1,6 @@
 const crypto = require("crypto");
 const { billingEnabled, hasAccess } = require("../server/billing");
 const { toLegacyReportView } = require("../server/privacy/allowlist");
-const { track } = require("../server/events");
 const { requireUser, getRole, isAdminRole, stripStaffOnly } = require("../server/authz");
 
 // Ops kill switch: AI analysis is OFF unless AI_ANALYSIS_ENABLED is exactly "true".
@@ -977,3 +976,6 @@ function normalizeDate(v) {
   if (m) { const mo = months[m[1].toLowerCase()]; if (mo) return `${m[3]}-${mo}-${m[2].padStart(2,"0")}`; }
   return "";
 }
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+const { track } = require("../server/events");
