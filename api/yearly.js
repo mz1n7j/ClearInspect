@@ -1,27 +1,24 @@
-const { safeLog } = require("../server/privacy/log");
-const { sendError } = require("../server/http");
 // api/yearly.js — Run via Vercel Cron on Jan 1st each year
 // Add to vercel.json: {"crons":[{"path":"/api/yearly","schedule":"0 0 1 1 *"}]}
 module.exports = async function handler(req, res) {
-
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   const CRON_SECRET = process.env.CRON_SECRET;
 
-  // Secure the endpoint: every method must present CRON_SECRET; fail closed if it is not configured.
+  // Every method must present CRON_SECRET (Vercel Cron sends it as a Bearer token).
+  // Fail closed: if CRON_SECRET is not configured, nobody can run this.
   if (!CRON_SECRET || req.headers.authorization !== `Bearer ${CRON_SECRET}`) {
     return res.status(401).json({ error: "Unauthorized" });
   }
-  res.removeHeader("Access-Control-Allow-Origin");
 
-  if (!SB || !SK) return res.status(500).json({ error: "DB not configured" });
+  if (!SB || !SK) return res.status(500).json({ error: "Server error." });
 
   const year = req.body?.year || (new Date().getFullYear() - 1);
 
   try {
     // Get all completed reports for the year
     const r = await fetch(
-      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&review_status=eq.approved&select=license_no,license_hash,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
+      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&select=*`,
       { headers: { "apikey": SK, "Authorization": `Bearer ${SK}` } }
     );
     const reports = await r.json();
@@ -32,7 +29,7 @@ module.exports = async function handler(req, res) {
     // Group by license number
     const byLicense = {};
     for (const rpt of reports) {
-      const key = rpt.license_hash || rpt.license_no || "unknown"; // new rows carry only the blind index
+      const key = rpt.license_no || `unknown_${rpt.inspector_name}`;
       if (!byLicense[key]) byLicense[key] = [];
       byLicense[key].push(rpt);
     }
@@ -57,10 +54,13 @@ module.exports = async function handler(req, res) {
 
       const grades = rpts.map(r=>r.inspector_grade||"C");
       const avgGrade = grades.sort((a,b)=>grades.filter(v=>v===b).length-grades.filter(v=>v===a).length)[0];
-      allAvgScores.push({ licenseNo, avgTrust });
+      const inspName = rpts[0]?.inspector_name || "Unknown";
+
+      allAvgScores.push({ licenseNo, avgTrust, inspName });
 
       summaries.push({
         license_no: licenseNo,
+        inspector_name: inspName,
         year: Number(year),
         total_inspections: count,
         avg_trust_score: avgTrust,
@@ -113,7 +113,7 @@ module.exports = async function handler(req, res) {
     });
 
   } catch (err) {
-    safeLog("error", "yearly error", { route: "/api/yearly", code: "SERVER_ERROR" });
-    return sendError(res, 500, "SERVER_ERROR");
+    console.error("yearly error:", err.message);
+    return res.status(500).json({ error: "Server error." });
   }
 };
