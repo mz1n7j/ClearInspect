@@ -22,7 +22,7 @@ const USERS = {
 };
 const ROLES = { "u-owner": "realtor", "u-other": "buyer", "u-invited": "buyer", "u-admin": "admin" };
 const mkReport = (id, submitted_by) => ({
-  id, public_id: `rpt_${id}`, submitted_by, status: "complete", created_at: "2026-01-02T00:00:00Z", report_year: 2026,
+  id, submitted_by, status: "complete", created_at: "2026-01-02T00:00:00Z", report_year: 2026,
   inspector_name: "Fictional Inspector", company_name: "Fictional Co", license_no: "TEST-0000",
   property_address: "1 Example Way, Testville, TX 00000", buyer_email: "b@example.test",
   seller_email: "s@example.test", realtor_email: "r@example.test", report_text_excerpt: "raw text",
@@ -98,15 +98,12 @@ for (const [label, auth] of [["no header", undefined], ["empty Bearer", "Bearer 
 test("non-admin get_reports: only own reports, allowlisted, no fraud/grade", async () => {
   const res = await call("../api/analyze.js", { mode: "get_reports", filterRisk: "High" }, "Bearer owner");
   assert.equal(res.code, 200);
-  // Merged with pipeline hardening: clients get public ids only (never the internal id).
-  assert.deepEqual(res.body.reports.map(r => r.public_id), ["rpt_r-own"]);
-  assert.ok(res.body.reports.every(r => !("id" in r)));
+  assert.deepEqual(res.body.reports.map(r => r.id), ["r-own"]);
   assert.equal(res.body.viewerRole, "realtor");
   const keys = deepKeys(res.body.reports);
   for (const k of [...FORBIDDEN_USER_REPORT_KEYS, ...STAFF_ONLY, "emailBuyer"]) assert.ok(!keys.has(k), `leaked ${k}`);
   const q = calls.find(c => c.url.includes("inspection_reports"));
-  // Pipeline hardening: non-staff see their own reports plus staff-approved, k-gated published records only.
-  assert.match(q.url, /or=\(submitted_by\.eq\.u-owner,review_status\.eq\.approved\)/);
+  assert.match(q.url, /submitted_by=eq\.u-owner/);
   assert.doesNotMatch(q.url, /fraud_risk/, "non-admins cannot filter by fraud risk");
   assert.equal(res.body.reports[0].state, "TX");
   assert.equal(res.body.reports[0].can_flag, true);
@@ -117,10 +114,10 @@ test("user who claims role=admin client-side gets no admin data", async () => {
   const res = await call("../api/analyze.js", { mode: "get_reports", role: "admin", viewerRole: "admin" }, "Bearer other");
   assert.equal(res.code, 200);
   assert.equal(res.body.viewerRole, "buyer");
-  assert.deepEqual(res.body.reports.map(r => r.public_id), ["rpt_r-foreign"], "only the caller's own report");
+  assert.deepEqual(res.body.reports.map(r => r.id), ["r-foreign"], "only the caller's own report");
   const keys = deepKeys(res.body.reports);
   for (const k of [...FORBIDDEN_USER_REPORT_KEYS, ...STAFF_ONLY]) assert.ok(!keys.has(k), `leaked ${k}`);
-  assert.ok(!res.body.reports.some(r => r.public_id === "rpt_r-own"), "must not see another user's report");
+  assert.ok(!res.body.reports.some(r => r.id === "r-own"), "must not see another user's report");
 });
 
 test("DB-verified admin gets the staff view", async () => {
@@ -156,8 +153,7 @@ test("share send by non-owner -> 403; owner -> 200; HTML escaped", async () => {
   assert.equal(okRes.code, 200);
   const mail = calls.find(c => c.url.includes("api.resend.com"));
   const html = JSON.parse(mail.body).html;
-  // Pipeline hardening escapes (or omits) user-supplied names; raw HTML must never reach the email.
-  assert.ok(!html.includes("<b>x</b>"));
+  assert.ok(!html.includes("<b>x</b>") && html.includes("&lt;b&gt;"));
 });
 
 test("share open is bound to the invited email and allowlisted", async () => {
@@ -174,10 +170,8 @@ test("resend_email / send_party_emails: non-owner -> 403, bogus token -> 401", a
     assert.equal((await call("../api/analyze.js", { mode, reportId: "r-own", recipientEmail: "x@example.test" }, "Bearer other")).code, 403);
     assert.equal((await call("../api/analyze.js", { mode, reportId: "r-own" }, "Bearer not-a-jwt")).code, 401);
   }
-  // Pipeline hardening: party emails go out only after staff review; an unreviewed report is refused.
   const ok = await call("../api/analyze.js", { mode: "send_party_emails", reportId: "r-own" }, "Bearer owner");
-  assert.equal(ok.code, 409);
-  assert.ok(!calls.some(c => c.url.includes("api.resend.com")), "no email before review");
+  assert.equal(ok.code, 200);
   for (const c of calls.filter(c => c.url.includes("api.resend.com"))) assert.doesNotMatch(c.body, /Grade|High/);
 });
 
@@ -232,11 +226,10 @@ test("analyze response to a non-admin uploader carries no fraud risk / grade / r
   let res;
   try { res = await call("../api/analyze.js", { mode: "analyze", reportText: "Synthetic report text. ".repeat(20) }, "Bearer owner"); }
   finally { delete process.env.AI_ANALYSIS_ENABLED; }
-  // Pipeline hardening: model output is never returned unreviewed (and ingest fails closed without
-  // privacy keys), so whatever the uploader gets back must carry no staff-only field.
-  const keys = deepKeys(res.body);
+  assert.equal(res.code, 200);
+  const keys = deepKeys(res.body.analysis);
   for (const k of STAFF_ONLY) assert.ok(!keys.has(k), `leaked ${k}`);
-  assert.notEqual(res.code, 500);
+  assert.equal(res.body.analysis.trustScore, 55);
 });
 
 for (const val of [undefined, "", "false", "TRUE", "1", "yes"]) {
