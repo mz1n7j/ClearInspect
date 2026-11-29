@@ -13,7 +13,7 @@
 //
 // Actions (all POST, body = JSON):
 //   { action:"file",    reportId, reason, requestedGrade, inspectorName?, propertyAddress?, grade? } -> inspector/admin
-//   { action:"active" }  -> any signed-in user; returns { reportIds, modifiedGrades }
+//   { action:"active" }  -> staff: all pending; others: only reports they submitted. { reportIds (rpt_ public ids), modifiedGrades (staff only) }
 //   { action:"list",    status? }                                                     -> dispute_analyst/admin
 //   { action:"resolve", disputeId, decision:"approved"|"rejected", note? }            -> dispute_analyst/admin
 
@@ -30,6 +30,11 @@ const SERVICE_KEY =
   process.env.SUPABASE_SECRET_KEY;
 
 const REST = `${SUPABASE_URL}/rest/v1`;
+// Pseudonymous report id (HMAC); null when the key is not configured (fail closed: no internal ids leave).
+function toPublicReportId(internalId) {
+  if (!internalId || !process.env.PUBLIC_ID_HMAC_KEY_B64) return null;
+  try { return require("../server/privacy/crypto").publicId("rpt", internalId); } catch (_) { return null; }
+}
 const svcHeaders = (extra) => ({
   apikey: SERVICE_KEY,
   Authorization: `Bearer ${SERVICE_KEY}`,
@@ -150,28 +155,32 @@ module.exports = async (req, res) => {
       return;
     }
 
-    // ── ACTIVE: report_ids that currently have a pending dispute ────────────
-    // Any signed-in user may read this so grades can render "Disputing".
+    // ── ACTIVE: reports that currently have a pending dispute ───────────────
+    // Staff (admin / dispute_analyst) see all; anyone else only reports they submitted. IDs are returned as
+    // pseudonymous public_ids (rpt_...), never internal UUIDs. Modified grades are staff-only (Document 4).
     if (action === "active") {
-      // Pending disputes -> report_ids that should render as "Disputing".
-      const r = await fetch(
-        `${REST}/disputes?status=eq.pending&select=report_id`,
-        { headers: svcHeaders() }
-      );
+      const staff = isAdmin || isAnalyst;
+      let owned = null;
+      if (!staff) {
+        const or = await fetch(`${REST}/inspection_reports?submitted_by=eq.${encodeURIComponent(user.id)}&select=id&limit=1000`, { headers: svcHeaders() });
+        owned = new Set(((or.ok ? await or.json() : []) || []).map((x) => String(x.id)));
+        if (!owned.size) { res.status(200).json({ reportIds: [], modifiedGrades: {} }); return; }
+      }
+      const r = await fetch(`${REST}/disputes?status=eq.pending&select=report_id`, { headers: svcHeaders() });
       const rows = r.ok ? await r.json() : [];
-      const reportIds = Array.from(new Set((rows || []).map((x) => String(x.report_id))));
+      const internal = Array.from(new Set((rows || []).map((x) => String(x.report_id)))).filter((id) => staff || owned.has(id));
+      const reportIds = internal.map(toPublicReportId).filter(Boolean);
 
-      // Approved disputes that carry a proposed grade -> per-report "Modified
-      // Grade". The original report grade is never changed; this is an overlay.
-      const ar = await fetch(
-        `${REST}/disputes?status=eq.approved&requested_grade=not.is.null&select=report_id,requested_grade,created_at&order=created_at.desc`,
-        { headers: svcHeaders() }
-      );
-      const arows = ar.ok ? await ar.json() : [];
       const modifiedGrades = {};
-      for (const x of (arows || [])) {
-        const k = String(x.report_id);
-        if (!(k in modifiedGrades) && x.requested_grade) modifiedGrades[k] = x.requested_grade; // first = most recent
+      if (staff) {
+        const ar = await fetch(
+          `${REST}/disputes?status=eq.approved&requested_grade=not.is.null&select=report_id,requested_grade,created_at&order=created_at.desc`,
+          { headers: svcHeaders() }
+        );
+        for (const x of ((ar.ok ? await ar.json() : []) || [])) {
+          const k = toPublicReportId(String(x.report_id));
+          if (k && !(k in modifiedGrades) && x.requested_grade) modifiedGrades[k] = x.requested_grade; // first = most recent
+        }
       }
       res.status(200).json({ reportIds, modifiedGrades });
       return;
