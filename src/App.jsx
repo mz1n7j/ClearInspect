@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { DisputeButton, DisputesQueue } from "./DisputeComponents";
+import { PAYMENTS_ENABLED } from "./config";
 
 const genId = () => Math.random().toString(36).slice(2,10);
 const getSession = () => { try { return JSON.parse(localStorage.getItem("it_s")||"null"); } catch { return null; } };
@@ -131,11 +132,25 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
         onAuth(data.profile,data.session?.access_token);onClose();
         return;
       }
-      // Sign up — route through Stripe subscription checkout first
+      // Sign up — free early access goes straight to /api/auth (no checkout).
+      // When PAYMENTS_ENABLED is true, the Stripe checkout path below is used.
       if(!form.email||!form.password){setError("Email and password are required.");setLoading(false);return;}
       if((form.role==="realtor"||form.role==="inspector")&&!form.licenseNumber){setError("Realtors and inspectors must provide a license number.");setLoading(false);return;}
-      if((form.role==="realtor"||form.role==="inspector")&&!form.interval){setError("Choose a billing plan — monthly or yearly.");setLoading(false);return;}
+      if(PAYMENTS_ENABLED&&(form.role==="realtor"||form.role==="inspector")&&!form.interval){setError("Choose a billing plan — monthly or yearly.");setLoading(false);return;}
       if(!agreed){setError("Please read and agree to the Terms & Conditions to continue.");setLoading(false);return;}
+      if(!PAYMENTS_ENABLED){
+        const res=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signup",email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber})});
+        const data=await res.json();
+        if(!res.ok||!data.success){setError(data.error||"Signup failed.");setLoading(false);return;}
+        const signinRes=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signin",email:form.email,password:form.password})});
+        const signinData=await signinRes.json();
+        if(!signinRes.ok||!signinData.session){setError(signinData.error||"Account created. Please sign in.");setLoading(false);return;}
+        persistPrefs();
+        saveSession({token:signinData.session.access_token,profile:signinData.profile});
+        onAuth(signinData.profile,signinData.session.access_token,true);
+        onClose();
+        return;
+      }
       const res=await fetch("/api/billing",{
         method:"POST",
         headers:{"Content-Type":"application/json"},
@@ -149,9 +164,26 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
         }),
       });
       const data=await res.json();
+      // Compatible with backend-privacy-foundation: billing may return
+      // 200 {freeBeta:true, billing:"disabled"} and no Stripe URL.
+      if(data?.freeBeta===true||data?.billing==="disabled"){
+        const signupRes=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signup",email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber})});
+        const signupData=await signupRes.json();
+        if(!signupRes.ok||!signupData.success){setError(signupData.error||"Signup failed.");setLoading(false);return;}
+        const signinRes=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signin",email:form.email,password:form.password})});
+        const signinData=await signinRes.json();
+        if(!signinRes.ok||!signinData.session){setError(signinData.error||"Account created. Please sign in.");setLoading(false);return;}
+        persistPrefs();
+        saveSession({token:signinData.session.access_token,profile:signinData.profile});
+        onAuth(signinData.profile,signinData.session.access_token,true);
+        onClose();
+        return;
+      }
       if(!res.ok||!data.url){setError(data.error||"Could not start checkout.");setLoading(false);return;}
       persistPrefs();
-      // Store password temporarily in sessionStorage for after payment
+      // Known issue: this paid path stores the password in sessionStorage across
+      // the Stripe redirect (it_pending_signup). Do not re-enable payments until
+      // this handoff is replaced with a safer approach. Never used when payments are off.
       sessionStorage.setItem("it_pending_signup",JSON.stringify({email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber}));
       window.location.href=data.url;
     } catch(e){setError("Network error: "+e.message);}
@@ -189,13 +221,14 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
             </div>
           </div>
           {(form.role==="realtor"||form.role==="inspector")&&<div style={{marginBottom:12}}><label style={lbl}>{form.role==="realtor"?"Realtor":"Inspector"} License # *</label><input style={inp} placeholder="TX-12345678" value={form.licenseNumber} onChange={e=>sf("licenseNumber")(e.target.value)}/></div>}
-          {(form.role==="realtor"||form.role==="inspector")&&<div style={{marginBottom:12}}>
+          {PAYMENTS_ENABLED&&(form.role==="realtor"||form.role==="inspector")&&<div style={{marginBottom:12}}>
             <label style={lbl}>Billing plan *</label>
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:6}}>
               {[["monthly","$5 / month"],["yearly","$50 / year"]].map(([k,txt])=><button key={k} onClick={()=>sf("interval")(k)} style={{padding:"10px",borderRadius:8,border:`1.5px solid ${form.interval===k?C.gold:"#222"}`,background:form.interval===k?"rgba(200,168,75,0.1)":"#0a0a0a",color:form.interval===k?C.gold:C.dim,cursor:"pointer",fontSize:13,fontWeight:600,fontFamily:"inherit"}}>{txt}</button>)}
             </div>
           </div>}
-          {(form.role==="buyer"||form.role==="seller")&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>$5 / year — browse all reports & inspector Balance Scores</p></div>}
+          {!PAYMENTS_ENABLED&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>Free during early access — no charges. Help us build the community and collect anonymized inspection data.</p></div>}
+          {PAYMENTS_ENABLED&&(form.role==="buyer"||form.role==="seller")&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>$5 / year — browse all reports & inspector Balance Scores</p></div>}
         </>}
         {tab==="signup"&&<label style={{display:"flex",alignItems:"flex-start",gap:8,fontSize:12,color:C.dim,marginBottom:12,marginTop:4,cursor:"pointer",lineHeight:1.5}}>
           <input type="checkbox" checked={agreed} onChange={e=>setAgreed(e.target.checked)} style={{accentColor:C.gold,width:15,height:15,cursor:"pointer",marginTop:1,flexShrink:0}}/>
@@ -224,6 +257,7 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
     try {
       const res=await fetch("/api/billing",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${token}`},body:JSON.stringify({action:"checkout",interval:planInterval})});
       const data=await res.json();
+      if(data?.freeBeta===true||data?.billing==="disabled"){showToast("The service is free during early access — no payment needed.");return;}
       if(data.url)window.location.href=data.url;
       else showToast(data.error||"Could not start checkout","error");
     } catch{showToast("Network error","error");}
@@ -266,7 +300,20 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
           {profile?.viewAs&&<p style={{color:C.purple,fontSize:12,marginTop:12,lineHeight:1.5}}>Currently previewing as <strong style={{textTransform:"capitalize"}}>{profile.viewAs}</strong>. Choose “Admin (default)” to restore the admin view.</p>}
         </div>}
         <div style={card}>
-          <div style={cTitle}>Subscription</div>
+          <div style={cTitle}>{PAYMENTS_ENABLED?"Subscription":"Plan"}</div>
+          {!PAYMENTS_ENABLED?<>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:12}}>
+              <span style={{width:10,height:10,borderRadius:"50%",background:C.green,display:"inline-block"}}/>
+              <span style={{color:C.green,fontWeight:700}}>Free during early access</span>
+            </div>
+            <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:12}}>No charges right now. We're focused on building the community and collecting anonymized inspection data. Paid plans will return once there are enough inspections.</p>
+            {(status==="active"||status==="trial"||status==="canceling")&&<>
+              <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:12}}>If you signed up earlier and entered a payment card, Stripe may still charge it — realtor and inspector promo trials convert to paid on January 1, 2027, and buyer/seller plans renew yearly. New early-access accounts are not charged.</p>
+              {status==="canceling"
+                ?<p style={{color:C.dim,fontSize:13,lineHeight:1.6}}>Your existing Stripe subscription is set to cancel at the end of the current billing period.</p>
+                :<button onClick={cancelSub} disabled={loading} style={{...bOut,width:"100%",justifyContent:"center",color:C.red,borderColor:`${C.red}66`,opacity:loading?0.7:1}}>{loading?<><Spinner/> Working...</>:"Cancel existing Stripe subscription (if any)"}</button>}
+            </>}
+          </>:<>
           <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:16}}>
             <span style={{width:10,height:10,borderRadius:"50%",background:statusColor,display:"inline-block"}}/>
             <span style={{color:statusColor,fontWeight:700}}>{statusLabel}</span>
@@ -281,6 +328,7 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
               {[["monthly","$5 / month"],["yearly","$50 / year"]].map(([k,txt])=><button key={k} onClick={()=>setPlanInterval(k)} style={{padding:"10px",borderRadius:8,border:`1.5px solid ${planInterval===k?C.gold:"#222"}`,background:planInterval===k?"rgba(200,168,75,0.1)":"#0a0a0a",color:planInterval===k?C.gold:C.dim,cursor:"pointer",fontSize:13,fontWeight:600,fontFamily:"inherit"}}>{txt}</button>)}
             </div>}
             <button onClick={startCheckout} disabled={loading} style={{...bGold,width:"100%",justifyContent:"center",opacity:loading?0.7:1}}>{loading?<><Spinner/> Loading...</>:"Subscribe →"}</button>
+          </>}
           </>}
         </div>
       </div>
@@ -1137,6 +1185,7 @@ export default function App() {
   const [dragOver,setDragOver]=useState(false);
   const [showAuth,setShowAuth]=useState(false);
   const [authIntent,setAuthIntent]=useState(null);
+  const [communityNudge,setCommunityNudge]=useState(false);
   const [recoveryToken,setRecoveryToken]=useState(()=>{try{const h=new URLSearchParams(window.location.hash.replace(/^#/,""));return h.get("type")==="recovery"?h.get("access_token"):null;}catch{return null;}});
   const [session,setSession]=useState(null);
   const [mobileMenu,setMobileMenu]=useState(false);
@@ -1187,14 +1236,18 @@ export default function App() {
     const s=getSession();
     if(s){setSession(s);loadRegistryReports(s.token);loadDisputes(s.token);}
 
-    // Handle return from Stripe signup checkout
+    // Handle return from Stripe signup checkout (paid path only).
     const params=new URLSearchParams(window.location.search);
     if(params.get("shared")){
       setSharedToken(params.get("shared"));
       sessionStorage.setItem("it_shared_token",params.get("shared"));
       setView("shared");
     }
-    if(params.get("signup_success")==="true"){
+    // Free mode: never complete signup from a stored password, and drop any leftover.
+    if(!PAYMENTS_ENABLED){
+      try{sessionStorage.removeItem("it_pending_signup");}catch{}
+    }
+    if(PAYMENTS_ENABLED&&params.get("signup_success")==="true"){
       const pending=sessionStorage.getItem("it_pending_signup");
       if(pending){
         const {email,password,name,role,licenseNumber}=JSON.parse(pending);
@@ -1358,7 +1411,7 @@ export default function App() {
 
   const showToast=(msg,type="success")=>{setToast({msg,type});setTimeout(()=>setToast(null),4000);};
   const setField=k=>v=>setForm(f=>({...f,[k]:v}));
-  const onAuth=(profile,token)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);loadDisputes(token);};
+  const onAuth=(profile,token,isNewSignup)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);loadDisputes(token);if(isNewSignup){setCommunityNudge(true);showToast("Welcome to Inspector Trust — free during early access.");}};
   const signOut=()=>{clearSession();setSession(null);setView("home");showToast("Signed out.");setMobileMenu(false);};
   const navTo=v=>{setView(v);setMobileMenu(false);if(v==="upload")setUploadStep(0);};
 
@@ -1394,8 +1447,21 @@ export default function App() {
   const parseReport=async(text,fileName)=>{
     setParsing(true);
     try{
-      const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:"parse",reportText:text})});
+      const headers={"Content-Type":"application/json"};
+      // Send the session token when present so parse works after
+      // backend-privacy-foundation (parse will require Authorization).
+      // Before that PR merges, a missing token is still accepted.
+      if(session?.token)headers.Authorization=`Bearer ${session.token}`;
+      const res=await fetch("/api/analyze",{method:"POST",headers,body:JSON.stringify({mode:"parse",reportText:text})});
       const data=await res.json();
+      if(!res.ok){
+        if(res.status===401||data.code==="AUTH_REQUIRED"||data.code==="SESSION_EXPIRED"){
+          setShowAuth(true);
+          showToast(data.error||"Sign in to parse inspection reports.","error");
+          return;
+        }
+        throw new Error(data.error||"Parse failed");
+      }
       const p=data.parsed||{};
       // Pre-fill with extracted values — empty string means not found
       const nf={
@@ -1526,6 +1592,18 @@ const isInspector=role==="inspector";
 
       {toast&&<div style={{position:"fixed",top:16,right:16,zIndex:9999,background:C.surface,border:`1px solid ${toast.type==="error"?C.red:C.gold}`,color:toast.type==="error"?C.red:C.gold,padding:"12px 18px",borderRadius:8,fontSize:12,fontFamily:"monospace",maxWidth:320,animation:"fadeIn 0.3s ease",boxShadow:"0 4px 20px rgba(0,0,0,0.4)"}}>{toast.msg}</div>}
       {showAuth&&<AuthModal onClose={()=>{setShowAuth(false);setAuthIntent(null);}} onAuth={onAuth} initialMode={authIntent?.mode} initialRole={authIntent?.role}/>}
+      {communityNudge&&session&&(
+        <div style={{maxWidth:960,margin:"0 auto",padding:"12px 16px 0"}}>
+          <div style={{display:"flex",alignItems:"flex-start",gap:12,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.25)",borderRadius:10,padding:"12px 14px",flexWrap:"wrap"}}>
+            <div style={{flex:1,minWidth:200}}>
+              <div style={{color:"#fff",fontWeight:700,fontSize:14,marginBottom:4}}>Welcome to Inspector Trust</div>
+              <p style={{color:C.dim,fontSize:13,lineHeight:1.5,margin:0}}>Share an inspection experience (anonymized). Your report helps the community without making personal data public.</p>
+            </div>
+            <button style={{...bGold,flexShrink:0}} onClick={()=>{setCommunityNudge(false);navTo("upload");}}>Share a report →</button>
+            <button onClick={()=>setCommunityNudge(false)} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:16,padding:"4px 6px"}} aria-label="Dismiss">✕</button>
+          </div>
+        </div>
+      )}
       {session&&session.profile&&(!session.profile.terms_accepted_at||session.profile.terms_version!==TERMS_VERSION)&&<TermsGate token={session.token} view={view} showToast={showToast} onSignOut={signOut} onAccepted={()=>{const ns={...session,profile:{...session.profile,terms_accepted_at:new Date().toISOString(),terms_version:TERMS_VERSION}};saveSession(ns);setSession(ns);}}/>}
       {recoveryToken&&<ResetPasswordModal token={recoveryToken} showToast={showToast} onDone={()=>{setRecoveryToken(null);try{window.history.replaceState(null,"",window.location.pathname);}catch{}setShowAuth(true);}}/>}
 
@@ -1580,19 +1658,23 @@ const isInspector=role==="inspector";
         </div>
 
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10,marginBottom:32}}>
-          {[{n:"1 in 4",l:"inspectors flagged"},{n:"$5/yr",l:"buyers & sellers"},{n:"Free",l:"realtors & inspectors · thru 2026"},{n:"10 yrs",l:"data retention"}].map(s=>(
+          {(PAYMENTS_ENABLED?[{n:"1 in 4",l:"inspectors flagged"},{n:"$5/yr",l:"buyers & sellers"},{n:"Free",l:"realtors & inspectors · thru 2026"},{n:"10 yrs",l:"data retention"}]:[{n:"Private",l:"no personal data shown"},{n:"Free",l:"during early access"},{n:"Anonymized",l:"community data"},{n:"10 yrs",l:"data retention"}]).map(s=>(
             <div key={s.l} style={{...cardSm,textAlign:"center"}}><div style={{fontSize:"clamp(18px,3vw,24px)",fontWeight:800,color:C.gold,fontFamily:"monospace",marginBottom:3}}>{s.n}</div><div style={{fontSize:11,color:C.dim}}>{s.l}</div></div>
           ))}
         </div>
 
-        <h2 style={{fontSize:"clamp(18px,3vw,22px)",fontWeight:700,letterSpacing:"-0.02em",marginBottom:6}}>Simple Pricing</h2>
-        <p style={{color:C.dim,fontSize:14,marginBottom:18}}>For buyers, sellers, realtors, and inspectors.</p>
+        <h2 style={{fontSize:"clamp(18px,3vw,22px)",fontWeight:700,letterSpacing:"-0.02em",marginBottom:6}}>{PAYMENTS_ENABLED?"Simple Pricing":"Free during early access"}</h2>
+        <p style={{color:C.dim,fontSize:14,marginBottom:18}}>{PAYMENTS_ENABLED?"For buyers, sellers, realtors, and inspectors.":"All roles are free while we build the community and collect anonymized inspection data. Pricing will return once there are enough inspections."}</p>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(220px,1fr))",gap:14,marginBottom:40}}>
-                    {[
+                    {(PAYMENTS_ENABLED?[
             {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","View inspector Balance Scores","Search reports by property address","$5 per year"],btn:"green",lbl:"Sign Up →"},
             {title:"Realtor",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report","Auto email buyer, seller & agent","PDF export · 10-year storage","Free for the rest of 2026"],btn:"gold",lbl:"Sign Up →"},
             {title:"Inspector",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.blue,features:["Listed in verified inspector directory","Verified badge on your profile","Aggregate scores from all your reports","Realtors & buyers can find you","Yearly performance rankings","Free for the rest of 2026"],btn:"blue",lbl:"Sign Up →"},
-          ].map(p=>(
+          ]:[
+            {title:"Buyer / Seller",price:"Free",sub:"during early access",color:C.green,features:["Browse anonymized inspection reports","View inspector Balance Scores","Look up inspections with privacy-safe fields","Help grow anonymized community data"],btn:"green",lbl:"Sign Up →"},
+            {title:"Realtor",price:"Free",sub:"during early access",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report","Auto email buyer, seller & agent","PDF export · 10-year storage"],btn:"gold",lbl:"Sign Up →"},
+            {title:"Inspector",price:"Free",sub:"during early access",color:C.blue,features:["Listed in verified inspector directory","Verified badge on your profile","Aggregate scores from all your reports","Realtors & buyers can find you","Yearly performance rankings"],btn:"blue",lbl:"Sign Up →"},
+          ]).map(p=>(
             <div key={p.title} style={{...card,borderColor:`${p.color}30`,display:"flex",flexDirection:"column"}}>
               <div style={{color:p.color,fontSize:10,fontFamily:"monospace",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:7}}>{p.title}</div>
               <div style={{fontSize:"clamp(20px,3vw,24px)",fontWeight:800,color:"#fff",marginBottom:p.sub?2:12}}>{p.price}</div>
@@ -1622,7 +1704,7 @@ const isInspector=role==="inspector";
       {view==="upload"&&<main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
         <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:6}}>Submit Inspection Report</h2>
         <p style={{color:C.dim,fontSize:14,marginBottom:20}}>{uploadStep===0?"Drop your report — AI extracts everything automatically.":uploadStep===1?"Fill in anything we couldn't find in the report.":"Analyzing — this takes 20–40 seconds..."}</p>
-        {session?.profile?.subscription_status==="trial"&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:18,fontSize:13}}><span>🕐</span><span style={{color:C.gold}}>Trial — {trialDays} days remaining.</span><button onClick={()=>navTo("account")} style={{marginLeft:"auto",background:"none",border:"none",color:C.gold,fontSize:12,cursor:"pointer",textDecoration:"underline",fontFamily:"inherit"}}>Manage →</button></div>}
+        {PAYMENTS_ENABLED&&session?.profile?.subscription_status==="trial"&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:18,fontSize:13}}><span>🕐</span><span style={{color:C.gold}}>Trial — {trialDays} days remaining.</span><button onClick={()=>navTo("account")} style={{marginLeft:"auto",background:"none",border:"none",color:C.gold,fontSize:12,cursor:"pointer",textDecoration:"underline",fontFamily:"inherit"}}>Manage →</button></div>}
         <StepIndicator step={uploadStep}/>
 
         {uploadStep===0&&<div>
@@ -1893,7 +1975,7 @@ const isInspector=role==="inspector";
       {view==="directory"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20,flexWrap:"wrap",gap:12}}>
           <div><h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Directory</h2><p style={{color:C.dim,fontSize:14}}>Find verified, rated inspectors in your area.</p></div>
-          <button style={bGold} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register as Inspector — Free through 2026 →</button>
+          <button style={bGold} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register as Inspector — Free during early access →</button>
         </div>
         <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
           <div style={{fontSize:48,marginBottom:14}}>🔍</div>
