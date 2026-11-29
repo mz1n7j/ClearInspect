@@ -74,7 +74,7 @@ module.exports = async function handler(req, res) {
         await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "Prefer": "return=minimal" },
-          body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.0" }),
+          body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.1" }),
         });
       } catch (_) {}
       return res.status(200).json({ success: true });
@@ -119,7 +119,7 @@ module.exports = async function handler(req, res) {
       const up = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${u.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "Prefer": "return=minimal" },
-        body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.0" }),
+        body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.1" }),
       });
       if (!up.ok) { console.error(`accept_terms PATCH ${up.status}: ${await up.text()}`); return res.status(500).json({ error: "Could not record acceptance. Please try again." }); }
       return res.status(200).json({ success: true });
