@@ -1,6 +1,7 @@
 // api/share.js — handles emailing report links and token verification
 const crypto = require("crypto");
-const { requireUser, getRole, isAdminRole, toUserReport, escHtml } = require("../server/authz");
+const { requireUser, getRole, isAdminRole, escHtml } = require("../server/authz");
+const { toLegacyReportView } = require("../server/privacy/allowlist");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -145,11 +146,12 @@ module.exports = async function handler(req, res) {
       //    Set this to true to lock a link to the address it was sent to, so a
       //    forwarded link is useless to anyone else (recommended for sensitive
       //    reports). Left false here = any signed-in account with the link.
-      // CR-07: the link is bound to the invited email (DB-verified admins excepted).
-      const invited = String(share.recipient_email || "").trim().toLowerCase();
-      const viewerIsAdmin = isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id));
-      if (!viewerIsAdmin && (!invited || String(user.email || "").trim().toLowerCase() !== invited)) {
-        return res.status(403).json({ error: "This report was shared with a different email address.", code: "EMAIL_MISMATCH" });
+      const REQUIRE_EMAIL_MATCH = true; // CR-07: share open is bound to the invited email of a logged-in user.
+      if (REQUIRE_EMAIL_MATCH) {
+        const invited = String(share.recipient_email || "").toLowerCase();
+        if (!invited || user.email?.toLowerCase() !== invited) {
+          return res.status(403).json({ error: "This report was shared with a different email address.", code: "EMAIL_MISMATCH" });
+        }
       }
 
       // 5) Mark as accessed (best effort — not fatal if it fails).
@@ -161,12 +163,14 @@ module.exports = async function handler(req, res) {
 
       // 6) Only now — after auth + token checks pass — fetch and return the
       //    report. The content never leaves the server for an unauthenticated caller.
-      const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=*`);
+      const REPORT_COLS = "property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,completed_at,year_built,property_type";
+      const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=${REPORT_COLS}`);
       const report = reports[0] || null;
       if (!report) return res.status(404).json({ error: "Report not found." });
 
-      // Non-staff recipients get the allowlisted view (no inspector identity, address, emails, fraud risk or grade).
-      return res.status(200).json({ success: true, reportId: share.report_id, report: viewerIsAdmin ? report : (({ submitted_by, ...v }) => v)(toUserReport(report)) });
+      // Invited subscriber view only (not a public per-report page). Location fail-closes to state without k/pop data.
+      // Allowlisted for every viewer, admins included (no inspector identity, address, emails, fraud risk or grade).
+      return res.status(200).json({ success: true, reportId: share.report_id, report: toLegacyReportView(report) });
     }
 
     return res.status(400).json({ error: "Invalid action." });

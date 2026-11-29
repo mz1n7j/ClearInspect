@@ -36,7 +36,7 @@ module.exports = async function handler(req, res) {
   const list = Array.isArray(emails) ? emails : [];
   const clean = [...new Set(list.map(e => String(e || "").trim().toLowerCase()).filter(e => EMAIL_RE.test(e)))];
   if (!clean.length) return res.status(400).json({ error: "No valid email addresses to send to." });
-  if (clean.length > 50) return res.status(400).json({ error: "Please send to 50 or fewer addresses per batch (email providers rate-limit large bursts)." });
+  if (clean.length > 10) return res.status(400).json({ error: "Please send to 10 or fewer addresses per batch." });
 
   const safe = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const paras = String(bodyText).split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
