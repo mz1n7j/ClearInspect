@@ -1,14 +1,20 @@
+const { safeLog } = require("../server/privacy/log");
+const { cors, sendError } = require("../server/http");
+const { billingEnabled, sendFreeBeta } = require("../server/billing");
+
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
   const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
 
   const { action, role, email, name, licenseNumber, interval } = req.body;
+
+  // BILLING OFF (default): no Stripe session is created, nothing is charged, no subscription state is written.
+  if (!billingEnabled() && ["signup_checkout", "confirm_signup", "checkout", "cancel"].includes(action)) {
+    return sendFreeBeta(res);
+  }
 
   // ── FREE PROMO: realtors & inspectors ride free through the rest of 2026 ──
   // Implemented as a Stripe subscription trial, not a $0 price: the customer
@@ -242,7 +248,7 @@ module.exports = async function handler(req, res) {
 
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
-    console.error("billing error:", err.message);
-    return res.status(500).json({ error: "Server error." });
+    safeLog("error", "billing error", { route: "/api/billing", code: "SERVER_ERROR" });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };

@@ -1,11 +1,10 @@
+const { cors, sendError } = require("../server/http");
+const { billingEnabled } = require("../server/billing");
 const crypto = require("crypto");
 const { safeSignupRole, requireUser, getRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -48,7 +47,7 @@ module.exports = async function handler(req, res) {
       const signupData = await signupRes.json();
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
-      // Everyone subscribes at signup (checkout runs first), so the account is active.
+      // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
       await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
@@ -65,7 +64,7 @@ module.exports = async function handler(req, res) {
           license_number: licenseNumber || null,
           trial_started_at: null,
           inspection_count: 0,
-          subscription_status: "active",
+          subscription_status: billingEnabled() ? "active" : "free_beta",
         }),
       });
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
@@ -180,6 +179,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return res.status(500).json({ error: "Server error." });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
