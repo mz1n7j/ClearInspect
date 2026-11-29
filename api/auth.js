@@ -1,4 +1,5 @@
-const { safeSignupRole } = require("../server/authz");
+const crypto = require("crypto");
+const { safeSignupRole, requireUser, getRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -11,8 +12,19 @@ module.exports = async function handler(req, res) {
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     return res.status(500).json({ error: "Server configuration error." });
   }
-  const { action, email, password, name, role, licenseNumber } = req.body;
+  const { action, email, password, name, role, licenseNumber } = req.body || {};
   try {
+    // ── ME: server-truthful profile for gating UI. Role comes from profiles.role, never the client. ──
+    if (action === "me") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      const userRole = await getRole(SUPABASE_URL, SUPABASE_KEY, user.id); // null on any failure (fail closed)
+      let publicUserId = null; // HMAC pseudonym (same scheme as backend-pipeline-hardening); null if key unset
+      const k = Buffer.from(process.env.PUBLIC_ID_HMAC_KEY_B64 || "", "base64");
+      if (k.length === 32) publicUserId = `usr_${crypto.createHmac("sha256", k).update(String(user.id)).digest("base64url").slice(0, 22)}`;
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({ role: userRole, public_user_id: publicUserId, email: user.email || null });
+    }
     if (action === "signup") {
       // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
       const safeRole = safeSignupRole(role);
