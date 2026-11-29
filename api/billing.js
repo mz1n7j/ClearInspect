@@ -1,3 +1,5 @@
+const { billingEnabled, sendFreeBeta } = require("../server/billing");
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -9,6 +11,11 @@ module.exports = async function handler(req, res) {
   const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
 
   const { action, role, email, name, licenseNumber, interval } = req.body;
+
+  // BILLING OFF (default): no Stripe session is created, nothing is charged, no subscription state is written.
+  if (!billingEnabled() && ["signup_checkout", "confirm_signup", "checkout", "cancel"].includes(action)) {
+    return sendFreeBeta(res);
+  }
 
   // ── FREE PROMO: realtors & inspectors ride free through the rest of 2026 ──
   // Implemented as a Stripe subscription trial, not a $0 price: the customer

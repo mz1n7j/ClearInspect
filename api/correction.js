@@ -1,3 +1,5 @@
+const { billingEnabled, sendFreeBeta } = require("../server/billing");
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -11,6 +13,9 @@ module.exports = async function handler(req, res) {
   const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
 
   const { action } = req.body;
+
+  // BILLING OFF (default): the $20 correction checkout and its payment "webhook" action are disabled.
+  if (!billingEnabled() && (action === "checkout" || action === "webhook")) return sendFreeBeta(res);
 
   try {
     // ── CREATE CORRECTION CHECKOUT ───────────────────────────────
@@ -100,7 +105,7 @@ module.exports = async function handler(req, res) {
     // ── GET PENDING CORRECTIONS (admin only) ─────────────────────
     if (action === "list") {
       const adminKey = req.headers["x-admin-key"];
-      if (adminKey !== process.env.ADMIN_SECRET_KEY) {
+      if (!process.env.ADMIN_SECRET_KEY || adminKey !== process.env.ADMIN_SECRET_KEY) {
         return res.status(403).json({ error: "Unauthorized" });
       }
 
@@ -114,7 +119,7 @@ module.exports = async function handler(req, res) {
     // ── APPROVE CORRECTION (admin only) ─────────────────────────
     if (action === "approve") {
       const adminKey = req.headers["x-admin-key"];
-      if (adminKey !== process.env.ADMIN_SECRET_KEY) {
+      if (!process.env.ADMIN_SECRET_KEY || adminKey !== process.env.ADMIN_SECRET_KEY) {
         return res.status(403).json({ error: "Unauthorized" });
       }
 
