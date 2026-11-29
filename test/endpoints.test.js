@@ -127,7 +127,11 @@ test("CR-02 get_reports with junk token is 401; valid token returns allowlisted 
   assert.ok(!("inspector_public_id" in row));
   assert.ok("can_flag" in row);
   assert.ok(!("viewerId" in res.body));
-  assertNoForbidden(res.body, LEGACY_REPORT_FORBIDDEN_KEYS);
+  // Merged with P0 hotfix: non-admins get ONLY their own reports, and keep their own report id
+  // (needed to share/flag/delete it). Every other legacy-forbidden key stays out.
+  assert.strictEqual(row.id, "r1");
+  assert.ok(calls.some((c) => c.url.includes("inspection_reports") && c.url.includes("submitted_by=eq.")));
+  assertNoForbidden(res.body, LEGACY_REPORT_FORBIDDEN_KEYS.filter((k) => k !== "id"));
   // select must not request *
   assert.ok(calls.some((c) => c.url.includes("inspection_reports") && c.url.includes("select=") && !c.url.includes("select=*")));
 });
