@@ -1,11 +1,13 @@
-const { safeLog } = require("../server/privacy/log");
-const { cors, sendError } = require("../server/http");
-const { requireUser } = require("../server/auth");
+const { requireUser } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
-  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
+  // Paid third-party lookup: signed-in users only.
   const user = await requireUser(req, res, { SB: process.env.SUPABASE_URL, SK: process.env.SUPABASE_SERVICE_KEY });
   if (!user) return;
 
@@ -74,7 +76,7 @@ module.exports = async function handler(req, res) {
     });
 
   } catch (err) {
-    safeLog("error", "property lookup error", { route: "/api/property", code: "LOOKUP_FAILED" });
-    return res.status(200).json({ found: false, reason: "LOOKUP_FAILED" });
+    console.error("property lookup error:", err.message);
+    return res.status(200).json({ found: false, reason: "Lookup failed." });
   }
 };
