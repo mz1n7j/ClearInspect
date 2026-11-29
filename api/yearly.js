@@ -1,3 +1,5 @@
+const { safeLog } = require("../server/privacy/log");
+const { sendError } = require("../server/http");
 // api/yearly.js — Run via Vercel Cron on Jan 1st each year
 // Add to vercel.json: {"crons":[{"path":"/api/yearly","schedule":"0 0 1 1 *"}]}
 module.exports = async function handler(req, res) {
@@ -10,6 +12,7 @@ module.exports = async function handler(req, res) {
   if (!CRON_SECRET || req.headers.authorization !== `Bearer ${CRON_SECRET}`) {
     return res.status(401).json({ error: "Unauthorized" });
   }
+  res.removeHeader("Access-Control-Allow-Origin");
 
   if (!SB || !SK) return res.status(500).json({ error: "Server error." });
 
@@ -18,7 +21,7 @@ module.exports = async function handler(req, res) {
   try {
     // Get all completed reports for the year
     const r = await fetch(
-      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&select=*`,
+      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&review_status=eq.approved&select=license_no,license_hash,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
       { headers: { "apikey": SK, "Authorization": `Bearer ${SK}` } }
     );
     const reports = await r.json();
@@ -29,7 +32,7 @@ module.exports = async function handler(req, res) {
     // Group by license number
     const byLicense = {};
     for (const rpt of reports) {
-      const key = rpt.license_no || `unknown_${rpt.inspector_name}`;
+      const key = rpt.license_hash || rpt.license_no || "unknown"; // new rows carry only the blind index
       if (!byLicense[key]) byLicense[key] = [];
       byLicense[key].push(rpt);
     }
@@ -54,13 +57,10 @@ module.exports = async function handler(req, res) {
 
       const grades = rpts.map(r=>r.inspector_grade||"C");
       const avgGrade = grades.sort((a,b)=>grades.filter(v=>v===b).length-grades.filter(v=>v===a).length)[0];
-      const inspName = rpts[0]?.inspector_name || "Unknown";
-
-      allAvgScores.push({ licenseNo, avgTrust, inspName });
+      allAvgScores.push({ licenseNo, avgTrust });
 
       summaries.push({
         license_no: licenseNo,
-        inspector_name: inspName,
         year: Number(year),
         total_inspections: count,
         avg_trust_score: avgTrust,
@@ -113,7 +113,7 @@ module.exports = async function handler(req, res) {
     });
 
   } catch (err) {
-    console.error("yearly error:", err.message);
-    return res.status(500).json({ error: "Server error." });
+    safeLog("error", "yearly error", { route: "/api/yearly", code: "SERVER_ERROR" });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
