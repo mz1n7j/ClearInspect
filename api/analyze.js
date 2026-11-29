@@ -604,8 +604,7 @@ ${reportClean}`,
           String(r.state||"").toLowerCase().includes(q) ||
           String(r.city||"").toLowerCase().includes(q) ||
           String(r.zip3||"").includes(q) ||
-          String(r.public_id||"").toLowerCase().includes(q) ||
-          String(r.inspector_grade||"").toLowerCase() === q
+          String(r.public_id||"").toLowerCase().includes(q)
         );
       }
 

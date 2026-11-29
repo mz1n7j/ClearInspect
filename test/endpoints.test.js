@@ -30,8 +30,8 @@ const RAW_REPORT = {
   inspector_name: "Should Not Leak", company_name: "Co", license_no: "HI-00000",
   property_address: "100 Example St, Testville, TX 00000",
   buyer_email: "b@example.test", seller_email: "s@example.test", realtor_email: "a@example.test",
-  report_text_excerpt: "raw", report_year: 2026, trust_score: 80, inspector_grade: "B",
-  analysis_data: { trustScore: 80, emailBuyer: "nope", summary: "ok" },
+  report_text_excerpt: "raw", report_year: 2026, trust_score: 80, inspector_grade: "F", fraud_risk: "High",
+  analysis_data: { trustScore: 80, fraudRisk: "High", inspectorGrade: "F", redFlags: ["x"], emailBuyer: "nope", summary: "ok" },
 };
 const RAW_INSPECTOR = {
   name: "Should Not Leak", company_name: "Co", license_no: "HI-00000",

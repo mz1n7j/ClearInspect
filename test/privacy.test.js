@@ -74,9 +74,10 @@ test("toLegacyReportView drops forbidden keys and coarsens address", () => {
     report_year: 2026,
     year_built: 1994,
     trust_score: 91,
-    inspector_grade: "A",
+    inspector_grade: "F",
+    fraud_risk: "High",
     analysis_data: {
-      trustScore: 91, summary: "Synthetic summary.",
+      trustScore: 91, summary: "Synthetic summary.", fraudRisk: "High", inspectorGrade: "F", redFlags: ["synthetic"],
       emailBuyer: "please do not ship", emailSeller: "no", emailRealtor: "no",
       dealBreakers: [{ item: "Roof", severity: "critical", extra: "drop" }],
     },
@@ -172,4 +173,19 @@ test("toLegacyReportView emits city/ZIP3 when thresholds are passed and never in
 test("toPublicReportList is empty (no per-report public pages at launch)", () => {
   const { toPublicReportList } = require("../server/privacy/allowlist");
   assert.deepStrictEqual(toPublicReportList([{ public_id: "rpt_x", state: "TX" }]), []);
+});
+
+test("legal ruling: subscriber/public/teaser views never carry fraud risk, grades or red flags", () => {
+  const { toLegacyReportView, toTeaser, toPublicReport, toPublicAnalysis, SUBSCRIBER_REPORT_FIELDS, TEASER_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS } = require("../server/privacy/allowlist");
+  for (const k of ["fraud_risk", "inspector_grade", "fraudRisk", "inspectorGrade", "redFlags"]) {
+    assert.ok(STAFF_ONLY_KEYS.includes(k), k);
+    assert.ok(!SUBSCRIBER_REPORT_FIELDS.includes(k) && !TEASER_FIELDS.includes(k) && !ANALYSIS_FIELDS.includes(k), k);
+  }
+  const row = { report_year: 2026, property_address: "1 Example Way, Testville, TX 00000", trust_score: 40, inspector_grade: "F", fraud_risk: "High",
+    analysis_data: { trustScore: 40, fraudRisk: "High", inspectorGrade: "F", redFlags: ["synthetic"], summary: "Synthetic." } };
+  for (const out of [toLegacyReportView(row), toTeaser(row), toPublicReport({ ...row, fraud_risk: "High", inspector_grade: "F" }), { analysis: toPublicAnalysis(row.analysis_data) }]) {
+    const json = JSON.stringify(out);
+    for (const k of STAFF_ONLY_KEYS) assert.ok(!json.includes(`"${k}"`), k);
+    assert.ok(!json.includes('"High"') && !json.includes('"F"'));
+  }
 });
