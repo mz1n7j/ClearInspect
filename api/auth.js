@@ -1,4 +1,3 @@
-const { billingEnabled } = require("../server/billing");
 const { safeSignupRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
@@ -37,7 +36,7 @@ module.exports = async function handler(req, res) {
       const signupData = await signupRes.json();
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
-      // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
+      // Everyone subscribes at signup (checkout runs first), so the account is active.
       await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
@@ -54,7 +53,7 @@ module.exports = async function handler(req, res) {
           license_number: licenseNumber || null,
           trial_started_at: null,
           inspection_count: 0,
-          subscription_status: billingEnabled() ? "active" : "free_beta",
+          subscription_status: "active",
         }),
       });
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
