@@ -142,11 +142,14 @@ module.exports = async (req, res) => {
       });
       if (!ins.ok) {
         const t = await ins.text();
-        res.status(500).json({ error: "Could not file dispute.", detail: t });
+        console.error("dispute file failed:", ins.status, t);
+        res.status(500).json({ error: "Could not file dispute." });
         return;
       }
       const created = await ins.json();
-      res.status(200).json({ success: true, dispute: created[0] || null });
+      // Non-staff filers get confirmation only (the row carries grades: staff-only per legal ruling).
+      const d = created[0] || null;
+      res.status(200).json({ success: true, dispute: isAdmin ? d : (d ? { id: d.id, report_id: d.report_id, status: d.status } : null) });
       return;
     }
 
@@ -173,7 +176,8 @@ module.exports = async (req, res) => {
         const k = String(x.report_id);
         if (!(k in modifiedGrades) && x.requested_grade) modifiedGrades[k] = x.requested_grade; // first = most recent
       }
-      res.status(200).json({ reportIds, modifiedGrades });
+      // Grades are staff-only (legal ruling): non-staff get the "Disputing" ids but no grade overlay.
+      res.status(200).json({ reportIds, modifiedGrades: (isAdmin || isAnalyst) ? modifiedGrades : {} });
       return;
     }
 
@@ -191,7 +195,8 @@ module.exports = async (req, res) => {
       );
       if (!r.ok) {
         const t = await r.text();
-        res.status(500).json({ error: "Could not load disputes.", detail: t });
+        console.error("dispute list failed:", r.status, t);
+        res.status(500).json({ error: "Could not load disputes." });
         return;
       }
       const disputes = await r.json();
@@ -226,7 +231,8 @@ module.exports = async (req, res) => {
       });
       if (!upd.ok) {
         const t = await upd.text();
-        res.status(500).json({ error: "Could not update dispute.", detail: t });
+        console.error("dispute update failed:", upd.status, t);
+        res.status(500).json({ error: "Could not update dispute." });
         return;
       }
       const updated = await upd.json();
@@ -240,6 +246,7 @@ module.exports = async (req, res) => {
 
     res.status(400).json({ error: "Unknown action." });
   } catch (e) {
-    res.status(500).json({ error: "Server error.", detail: String(e && e.message || e) });
+    console.error("disputes error:", e && e.message);
+    res.status(500).json({ error: "Server error." });
   }
 };
