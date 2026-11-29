@@ -1,5 +1,7 @@
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
+const { billingEnabled, sendFreeBeta } = require("../server/billing");
 const { requireUser, getRole, isAdminRole } = require("../server/authz");
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
@@ -30,6 +32,9 @@ module.exports = async function handler(req, res) {
   }
 
   const { action } = req.body || {};
+
+  // BILLING OFF (default): paid directory registration checkout is disabled (no Stripe session).
+  if (!billingEnabled() && action === "register_checkout") return sendFreeBeta(res);
 
   try {
     // ── REGISTER / CHECKOUT ──────────────────────────────────────
@@ -73,6 +78,7 @@ module.exports = async function handler(req, res) {
     if (action === "confirm") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
+      if (!billingEnabled()) return sendFreeBeta(res);
       const { sessionId } = req.body;
       if (!sessionId || !/^cs_[A-Za-z0-9_]+$/.test(String(sessionId))) return res.status(400).json({ error: "Invalid session." });
       const sessionRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
@@ -134,47 +140,18 @@ module.exports = async function handler(req, res) {
 
     // ── SEARCH DIRECTORY ─────────────────────────────────────────
     if (action === "search" || req.method === "GET") {
-      // CR-03 + legal ruling: no public/subscriber inspector directory, scores, grades or rankings.
-      // Staff view only (DB-verified admin).
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
-        return res.status(403).json({ error: "The inspector directory is not available.", code: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
-      }
-      const { name, state, city } = req.body || {};
-      let query = `inspector_profiles?active=eq.true&select=*`;
-      if (state) query += `&state=eq.${encodeURIComponent(state)}`;
-      if (city) query += `&city=ilike.${encodeURIComponent("*" + city + "*")}`;
-      if (name) query += `&name=ilike.${encodeURIComponent("*" + name + "*")}`;
-      query += "&order=avg_trust_score.desc.nullslast";
-
-      const inspectors = await sbGet(query);
-      return res.status(200).json({ inspectors });
+      // Document 1 §5 / Document 4: no public or subscriber inspector directory, scores, grades or rankings.
+      return res.status(403).json({ error: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
     }
 
     // ── GET PROFILE + REPORT HISTORY ────────────────────────────
     if (action === "profile") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
-        return res.status(403).json({ error: "Inspector profiles are not available.", code: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
-      }
-      const { licenseNo } = req.body;
-      if (!licenseNo) return res.status(400).json({ error: "License number required." });
-
-      const profiles = await sbGet(`inspector_profiles?license_no=eq.${encodeURIComponent(licenseNo)}&select=*`);
-      const profile = profiles[0] || null;
-
-      const reports = await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&select=*&order=created_at.desc`);
-
-      const conflicts = await sbGet(`profiles?license_number=eq.${encodeURIComponent(licenseNo)}&role=neq.inspector&select=id,role`);
-
-      return res.status(200).json({
-        profile,
-        reports,
-        conflictOfInterest: conflicts.length > 0,
-        conflictDetails: conflicts.length > 0 ? `This license number is also associated with a ${conflicts[0].role} account.` : null,
-      });
+      // No per-inspector pages or aggregates (including those keyed only by public_id).
+      return res.status(403).json({ error: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
     }
 
     // ── UPDATE AGGREGATE SCORES ──────────────────────────────────

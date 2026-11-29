@@ -3,8 +3,13 @@
 // re-fetch the event from Stripe with the secret key, then act on that. This
 // avoids the raw-body requirement of HMAC signature verification on Vercel and
 // is safe because a forged POST can't fabricate a real Stripe event.
+const { billingEnabled } = require("../server/billing");
+
 module.exports = async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
+
+  // BILLING OFF (default): ack and do nothing. No Stripe fetch, no profile/subscription writes, so a webhook can't grant or revoke anything.
+  if (!billingEnabled()) return res.status(200).json({ received: true, ignored: "billing disabled" });
 
   const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
   const SUPABASE_URL = process.env.SUPABASE_URL;
