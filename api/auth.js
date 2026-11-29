@@ -1,3 +1,5 @@
+const { billingEnabled } = require("../server/billing");
+const { track } = require("../server/events");
 const { safeSignupRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
@@ -36,7 +38,7 @@ module.exports = async function handler(req, res) {
       const signupData = await signupRes.json();
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
-      // Everyone subscribes at signup (checkout runs first), so the account is active.
+      // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
       await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
@@ -53,7 +55,7 @@ module.exports = async function handler(req, res) {
           license_number: licenseNumber || null,
           trial_started_at: null,
           inspection_count: 0,
-          subscription_status: "active",
+          subscription_status: billingEnabled() ? "active" : "free_beta",
         }),
       });
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
@@ -64,6 +66,8 @@ module.exports = async function handler(req, res) {
           body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.0" }),
         });
       } catch (_) {}
+      track("signup_completed", { userId, role: safeRole });
+      track("terms_accepted", { userId, role: safeRole, props: { terms_version: "1.0", source: "signup" } });
       return res.status(200).json({ success: true });
     }
     if (action === "signin") {
@@ -109,6 +113,7 @@ module.exports = async function handler(req, res) {
         body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.0" }),
       });
       if (!up.ok) { console.error(`accept_terms PATCH ${up.status}: ${await up.text()}`); return res.status(500).json({ error: "Could not record acceptance. Please try again." }); }
+      track("terms_accepted", { userId: u.id, props: { terms_version: "1.0", source: "accept_terms" } });
       return res.status(200).json({ success: true });
     }
     if (action === "request_password_reset") {
