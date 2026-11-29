@@ -169,9 +169,10 @@ test("CR-06 share send, resend_email, send_party_emails require user + ownership
 
   res = await call("../api/analyze", { mode: "send_party_emails", reportId: "r1" }, {});
   assert.strictEqual(res.code, 401);
+  // Ops review rule: model text (party emails) can't go out until staff approve the report. RAW_REPORT is unreviewed.
   res = await call("../api/analyze", { mode: "send_party_emails", reportId: "r1" }, { authorization: "Bearer valid" });
-  assert.strictEqual(res.code, 200);
-  if (res.body.report) assertNoForbidden(res.body.report, LEGACY_REPORT_FORBIDDEN_KEYS);
+  assert.strictEqual(res.code, 409);
+  assert.strictEqual(res.body.error, "REPORT_PENDING_REVIEW");
 
   res = await call("../api/outreach", { emails: ["a@example.test"], subject: "s", bodyText: "b" }, { authorization: "Bearer valid" });
   assert.strictEqual(res.code, 403);
