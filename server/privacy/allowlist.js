@@ -64,19 +64,25 @@ function decadeLabel(year) {
 const SUBSCRIBER_REPORT_FIELDS = [
   "public_id", "state", "metro", "county", "city", "zip3", "inspection_year",
   "year_built_decade", "property_type", "sqft_band", "trust_score", "balance_score",
-  "completeness_score", "technical_score", "objectivity_score", "inspector_grade",
-  "fraud_risk", "summary", "findings", "published_at", "methodology_version",
+  "completeness_score", "technical_score", "objectivity_score",
+  "summary", "findings", "published_at", "methodology_version",
+];
+// Legal ruling: fraud_risk, inspector_grade and any fraud-related field, inspector-level score,
+// grade or ranking are STAFF ONLY. They are never part of a subscriber, public, teaser or export view.
+const STAFF_ONLY_KEYS = [
+  "fraud_risk", "inspector_grade", "fraudRisk", "inspectorGrade", "redFlags",
+  "avg_grade", "ranking", "percentile",
 ];
 // inspector_public_id and exact year_built are intentionally absent (identity + quasi-identifier).
 
 const PUBLIC_REPORT_FIELDS = SUBSCRIBER_REPORT_FIELDS; // location rules are the same; public still must not list rows
 
 const ANALYSIS_FIELDS = [
-  "trustScore", "fraudRisk", "balanceScore", "inspectorGrade", "completenessScore",
+  "trustScore", "balanceScore", "completenessScore",
   "technicalScore", "objectivityScore", "homeAgeContext", "summary", "dealBreakers",
   "notableIssues", "minorObservations", "strengths", "concerns", "biasIndicators",
-  "redFlags", "recommendation",
-]; // emailBuyer/emailSeller/emailRealtor deliberately excluded.
+  "recommendation",
+]; // emailBuyer/emailSeller/emailRealtor deliberately excluded; fraudRisk/inspectorGrade/redFlags are staff-only.
 
 const FINDING_FIELDS = ["item", "severity", "recommendation", "isCosmeticOverreach", "ageAppropriate"];
 
@@ -101,7 +107,7 @@ function toPublicAnalysis(a) {
 const PUBLIC_INSPECTOR_FIELDS = [];
 const toPublicInspector = (_row) => null;
 
-const TEASER_FIELDS = ["public_id", "state", "metro", "county", "city", "zip3", "inspection_year", "inspector_grade", "trust_score"];
+const TEASER_FIELDS = ["public_id", "state", "metro", "county", "city", "zip3", "inspection_year", "trust_score"];
 function toTeaser(row, opts) {
   if (!row) return null;
   const view = toLegacyReportView(row, opts);
@@ -133,6 +139,7 @@ const LEGACY_REPORT_FORBIDDEN_KEYS = [
   "report_photos", "submitted_by", "analysis_data", "emailBuyer", "emailSeller",
   "emailRealtor", "street", "address", "zip5", "zip", "inspector_public_id",
   "year_built",
+  ...STAFF_ONLY_KEYS,
 ];
 
 const INSPECTOR_FORBIDDEN_KEYS = [
@@ -170,8 +177,6 @@ function toLegacyReportView(row, opts = {}) {
     completeness_score: row.completeness_score,
     technical_score: row.technical_score,
     objectivity_score: row.objectivity_score,
-    inspector_grade: row.inspector_grade,
-    fraud_risk: row.fraud_risk,
     summary: analysis.summary || row.summary,
     findings: findings.length ? findings : undefined,
     published_at: row.published_at || row.completed_at,
@@ -192,7 +197,7 @@ module.exports = {
   LOCATION_K_MIN, LOCATION_POP_MIN,
   LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS,
   TEASER_FIELDS, PUBLIC_REPORT_FIELDS, SUBSCRIBER_REPORT_FIELDS,
-  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS,
+  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS,
 };
 // Back-compat alias used by older tests / comments
 module.exports.coarseLocation = parseCoarseLocation;
