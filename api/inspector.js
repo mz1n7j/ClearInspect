@@ -1,4 +1,8 @@
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
+const { billingEnabled, sendFreeBeta } = require("../server/billing");
+const { requireUser, requireRole } = require("../server/auth");
+const { toPublicInspector, toLegacyReportView } = require("../server/privacy/allowlist");
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
@@ -29,6 +33,9 @@ module.exports = async function handler(req, res) {
   }
 
   const { action } = req.body || {};
+
+  // BILLING OFF (default): paid directory registration checkout is disabled (no Stripe session).
+  if (!billingEnabled() && action === "register_checkout") return sendFreeBeta(res);
 
   try {
     // ── REGISTER / CHECKOUT ──────────────────────────────────────
@@ -70,6 +77,9 @@ module.exports = async function handler(req, res) {
 
     // ── CONFIRM REGISTRATION (after Stripe payment) ──────────────
     if (action === "confirm") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      if (!billingEnabled()) return sendFreeBeta(res);
       const { sessionId } = req.body;
       const sessionRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
         headers: { "Authorization": `Bearer ${STRIPE_KEY}` },
@@ -131,39 +141,42 @@ module.exports = async function handler(req, res) {
 
     // ── SEARCH DIRECTORY ─────────────────────────────────────────
     if (action === "search" || req.method === "GET") {
-      const { name, state, city } = req.body || {};
-      let query = `inspector_profiles?active=eq.true&select=*`;
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      const { state } = req.body || {};
+      // Never select=*. Identity and contact columns stay on the server.
+      let query = `inspector_profiles?active=eq.true&select=state,avg_trust_score,avg_balance_score,avg_completeness_score,avg_objectivity_score,avg_grade,report_count,verified`;
       if (state) query += `&state=eq.${encodeURIComponent(state)}`;
-      if (city) query += `&city=ilike.${encodeURIComponent("*" + city + "*")}`;
-      if (name) query += `&name=ilike.${encodeURIComponent("*" + name + "*")}`;
       query += "&order=avg_trust_score.desc.nullslast";
 
       const inspectors = await sbGet(query);
-      return res.status(200).json({ inspectors });
+      return res.status(200).json({ inspectors: inspectors.map(toPublicInspector) });
     }
 
     // ── GET PROFILE + REPORT HISTORY ────────────────────────────
     if (action === "profile") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
       const { licenseNo } = req.body;
       if (!licenseNo) return res.status(400).json({ error: "License number required." });
 
-      const profiles = await sbGet(`inspector_profiles?license_no=eq.${encodeURIComponent(licenseNo)}&select=*`);
-      const profile = profiles[0] || null;
+      const INSPECTOR_COLS = "state,avg_trust_score,avg_balance_score,avg_completeness_score,avg_objectivity_score,avg_grade,report_count,verified";
+      const profiles = await sbGet(`inspector_profiles?license_no=eq.${encodeURIComponent(licenseNo)}&select=${INSPECTOR_COLS}`);
+      const profile = profiles[0] ? toPublicInspector(profiles[0]) : null;
 
-      const reports = await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&select=*&order=created_at.desc`);
+      const REPORT_COLS = "property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,completed_at,year_built,property_type";
+      const reports = (await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&select=${REPORT_COLS}&order=created_at.desc`)).map(toLegacyReportView);
 
-      const conflicts = await sbGet(`profiles?license_number=eq.${encodeURIComponent(licenseNo)}&role=neq.inspector&select=id,role`);
-
-      return res.status(200).json({
-        profile,
-        reports,
-        conflictOfInterest: conflicts.length > 0,
-        conflictDetails: conflicts.length > 0 ? `This license number is also associated with a ${conflicts[0].role} account.` : null,
-      });
+      return res.status(200).json({ profile, reports });
     }
 
     // ── UPDATE AGGREGATE SCORES ──────────────────────────────────
     if (action === "update_scores") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      if (await requireRole(user, ["admin"], { SB: SUPABASE_URL, SK: SUPABASE_KEY }) !== "admin") {
+        return res.status(403).json({ error: "FORBIDDEN" });
+      }
       const { licenseNo } = req.body;
       if (!licenseNo) return res.status(400).json({ error: "License number required." });
 
@@ -204,15 +217,15 @@ module.exports = async function handler(req, res) {
 
     // ── DELETE INSPECTOR (admin only) ────────────────────────────
     if (action === "delete_inspector") {
-      const { licenseNo, adminUserId } = req.body;
-      if (!licenseNo || !adminUserId) {
-        return res.status(400).json({ error: "License number and admin user ID are required." });
-      }
-
-      // Verify the requesting user is an admin
-      const adminData = await sbGet(`profiles?id=eq.${encodeURIComponent(adminUserId)}&select=role`);
-      if (adminData.length === 0 || adminData[0].role !== "admin") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      // Role comes from the verified token only; body.adminUserId is ignored.
+      if (await requireRole(user, ["admin"], { SB: SUPABASE_URL, SK: SUPABASE_KEY }) !== "admin") {
         return res.status(403).json({ error: "Forbidden. Admin access required." });
+      }
+      const { licenseNo } = req.body;
+      if (!licenseNo) {
+        return res.status(400).json({ error: "License number is required." });
       }
 
       // Delete the inspector profile
