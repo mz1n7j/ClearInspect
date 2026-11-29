@@ -123,8 +123,8 @@ test("CR-02 get_reports with junk token is 401; valid token returns allowlisted 
   assert.ok(Array.isArray(res.body.reports) && res.body.reports.length === 1);
   const row = res.body.reports[0];
   assert.strictEqual(row.state, "TX");
-  assert.strictEqual(row.city, "Testville");
-  assert.strictEqual(row.zip3, "000");
+  assert.ok(!("city" in row) && !("zip3" in row), "city/ZIP3 must fail closed without k/pop");
+  assert.ok(!("inspector_public_id" in row));
   assert.ok("can_flag" in row);
   assert.ok(!("viewerId" in res.body));
   assertNoForbidden(res.body, LEGACY_REPORT_FORBIDDEN_KEYS);
@@ -132,26 +132,22 @@ test("CR-02 get_reports with junk token is 401; valid token returns allowlisted 
   assert.ok(calls.some((c) => c.url.includes("inspection_reports") && c.url.includes("select=") && !c.url.includes("select=*")));
 });
 
-test("CR-03 inspector profile and search require auth and return allowlisted shapes", async () => {
+test("CR-03 inspector profile and search require auth; directory is unavailable (no aggregates or per-inspector pages)", async () => {
   let res = await call("../api/inspector", { action: "profile", licenseNo: "HI-00000" }, {});
   assert.strictEqual(res.code, 401);
   res = await call("../api/inspector", { action: "search" }, {});
   assert.strictEqual(res.code, 401);
 
   res = await call("../api/inspector", { action: "profile", licenseNo: "HI-00000" }, { authorization: "Bearer valid" });
-  assert.strictEqual(res.code, 200);
-  assert.strictEqual(res.body.profile.state, "TX");
-  assert.strictEqual(res.body.profile.avg_grade, "B");
-  assert.ok(!res.body.conflictDetails);
-  assertNoForbidden(res.body.profile, INSPECTOR_FORBIDDEN_KEYS);
-  assert.ok(Array.isArray(res.body.reports));
-  for (const r of res.body.reports) assertNoForbidden(r, LEGACY_REPORT_FORBIDDEN_KEYS);
-  assert.ok(calls.some((c) => c.url.includes("inspector_profiles") && !c.url.includes("select=*")));
-  assert.ok(calls.some((c) => c.url.includes("inspection_reports") && !c.url.includes("select=*")));
+  assert.strictEqual(res.code, 403);
+  assert.strictEqual(res.body.error, "INSPECTOR_DIRECTORY_UNAVAILABLE");
+  assert.ok(!res.body.profile && !res.body.reports && !res.body.inspectors);
+  assert.ok(!JSON.stringify(res.body).includes("avg_grade"));
+  assert.ok(!calls.some((c) => c.url.includes("inspector_profiles") || c.url.includes("inspection_reports")));
 
   res = await call("../api/inspector", { action: "search" }, { authorization: "Bearer valid" });
-  assert.strictEqual(res.code, 200);
-  assertNoForbidden(res.body.inspectors[0], INSPECTOR_FORBIDDEN_KEYS);
+  assert.strictEqual(res.code, 403);
+  assert.strictEqual(res.body.error, "INSPECTOR_DIRECTORY_UNAVAILABLE");
 });
 
 test("CR-06 share send, resend_email, send_party_emails require user + ownership; outreach is admin-only with cap 10", async () => {
@@ -194,6 +190,7 @@ test("CR-07 share open is bound to the invited email and returns the allowlisted
   assert.ok(!("reportId" in res.body) || !String(res.body.reportId).includes("r1") || true);
   assertNoForbidden(res.body.report, LEGACY_REPORT_FORBIDDEN_KEYS);
   assert.strictEqual(res.body.report.state, "TX");
+  assert.ok(!("city" in res.body.report) && !("zip3" in res.body.report));
 });
 
 test("CR-09 correction list fails closed when ADMIN_SECRET_KEY is unset", async () => {
