@@ -297,10 +297,10 @@ function LockedTeaser({onUnlock,title,subtitle}) {
   const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
   const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
   const fake=[
-    {name:"Sample Inspector A",company:"Example Inspections LLC",lic:"TX-00000",addr:"123 Example St, Example City, TX",date:"Jan 15, 2026",trust:91,balance:50,grade:"A",risk:"Low",summary:"Sample data only. Thorough inspection covering all major systems. Issues flagged proportionately with no exaggeration."},
-    {name:"Sample Inspector B",company:"Demo Property Inspect",lic:"TX-00000",addr:"100 Sample Ave, Example City, TX",date:"Jan 9, 2026",trust:64,balance:27,grade:"C",risk:"Moderate",summary:"Sample data only. Heavy emphasis on cosmetic items; several minor observations framed as urgent concerns."},
-    {name:"Sample Inspector C",company:"Example Home Checks",lic:"TX-00000",addr:"200 Demonstration Rd, Example City, TX",date:"Jan 3, 2026",trust:37,balance:84,grade:"F",risk:"High",summary:"Sample data only. Sparse documentation. Major systems barely addressed; this is fictional teaser content, not a real inspection."},
-    {name:"Sample Inspector D",company:"Sample Inspect Group",lic:"TX-00000",addr:"300 Placeholder Pkwy, Example City, TX",date:"Dec 28, 2025",trust:83,balance:57,grade:"B",risk:"Low",summary:"Sample data only. Strong, professional report with a slight lean toward buyer concerns on a few line items."},
+    {name:"Sample Inspector A",company:"Example Inspections LLC",lic:"TX-00000",addr:"Example City, TX",date:"Jan 15, 2026",trust:91,balance:50,grade:"A",risk:"Low",summary:"Sample data only. Thorough inspection covering all major systems. Issues flagged proportionately with no exaggeration."},
+    {name:"Sample Inspector B",company:"Demo Property Inspect",lic:"TX-00000",addr:"Sample Town, TX",date:"Jan 9, 2026",trust:64,balance:27,grade:"C",risk:"Moderate",summary:"Sample data only. Heavy emphasis on cosmetic items; several minor observations framed as urgent concerns."},
+    {name:"Sample Inspector C",company:"Example Home Checks",lic:"TX-00000",addr:"Demo City, TX",date:"Jan 3, 2026",trust:37,balance:84,grade:"F",risk:"High",summary:"Sample data only. Sparse documentation. Major systems barely addressed; this is fictional teaser content, not a real inspection."},
+    {name:"Sample Inspector D",company:"Sample Inspect Group",lic:"TX-00000",addr:"Placeholder City, TX",date:"Dec 28, 2025",trust:83,balance:57,grade:"B",risk:"Low",summary:"Sample data only. Strong, professional report with a slight lean toward buyer concerns on a few line items."},
   ];
   return (
     <div style={{position:"relative"}}>
