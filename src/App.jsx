@@ -1,6 +1,25 @@
-import { useState, useRef, useEffect } from "react";
-import { DisputeButton, DisputesQueue } from "./DisputeComponents";
+import { useState, useRef, useEffect, lazy, Suspense } from "react";
 import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED } from "./config";
+import { formatCityState, locationGroupKey, reportLabel, present, locationLine } from "./privacyDisplay";
+
+// Staff catalog (grades/risk), rankings, and disputes. Loaded only after a
+// server-verified staff check. There is no /api/auth me endpoint today, so
+// isStaff is always false and this chunk is never fetched at runtime.
+const StaffViews = lazy(() => import("./staffViews"));
+
+const ANALYSIS_PAUSED_MSG = "AI analysis is paused while we complete a privacy review";
+function isAnalysisPaused(res, data){
+  data=data&&typeof data==="object"?data:{};
+  return !!(res&&res.status===503 || data.code==="AI_ANALYSIS_DISABLED" || data.status==="paused" || data.aiAnalysis==="disabled");
+}
+function AnalysisPausedNotice(){
+  return (
+    <div style={{background:"#111111",border:"1px solid #1e1e1e",borderRadius:12,padding:"28px 22px",textAlign:"center"}}>
+      <p style={{color:"#e8e8e8",fontSize:18,fontWeight:800,marginBottom:8}}>AI analysis is paused</p>
+      <p style={{color:"#888888",fontSize:14,lineHeight:1.6}}>{ANALYSIS_PAUSED_MSG}</p>
+    </div>
+  );
+}
 
 const genId = () => Math.random().toString(36).slice(2,10);
 const getSession = () => { try { return JSON.parse(localStorage.getItem("it_s")||"null"); } catch { return null; } };
@@ -9,17 +28,31 @@ const clearSession = () => localStorage.removeItem("it_s");
 const fmt = d => new Date(d).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"});
 
 /** City and state only. Never returns a street, house number, or ZIP. */
-function formatCityState(r){
-  if(!r||typeof r!=="object")return "";
-  const city=String(r.city||r.property_city||"").trim();
-  const state=String(r.state||r.property_state||"").trim();
-  if(city&&state)return `${city}, ${state}`;
-  return city||state||"";
-}
-function locationGroupKey(r){
-  return formatCityState(r)||(r.date?`Inspected ${r.date}`:"Date unknown");
-}
 
+
+/** Keep findings and numeric sub-scores. Letter grade and risk keys stay out of the public analysis object. */
+function publicAnalysis(a, r){
+  a=a&&typeof a==="object"?a:{};
+  r=r&&typeof r==="object"?r:{};
+  return {
+    trustScore:a.trustScore??r.trust_score??null,
+    balanceScore:a.balanceScore??r.balance_score??null,
+    completenessScore:a.completenessScore??null,
+    technicalScore:a.technicalScore??null,
+    objectivityScore:a.objectivityScore??null,
+    summary:a.summary||"",
+    dealBreakers:a.dealBreakers||[],
+    notableIssues:a.notableIssues||[],
+    minorObservations:a.minorObservations||[],
+    strengths:a.strengths||[],
+    concerns:a.concerns||[],
+    recommendation:a.recommendation||"",
+    homeAgeContext:a.homeAgeContext||"",
+    emailBuyer:a.emailBuyer||"",
+    emailSeller:a.emailSeller||"",
+    emailRealtor:a.emailRealtor||"",
+  };
+}
 
 const C = {
   gold:"#C8A84B",base:"#0e0e0e",surface:"#111111",surface2:"#161616",border:"#1e1e1e",border2:"#2a2a2a",
@@ -386,7 +419,7 @@ function LockedTeaser({onUnlock,title,subtitle}) {
         <div style={card}>
           <div style={cTitle}>Sample / preview</div>
           <p style={{color:"#fff",fontWeight:700,fontSize:16,marginBottom:6}}>Aggregate area insights</p>
-          <p style={{color:C.dim,fontSize:13,lineHeight:1.6}}>Texas · sample data only. Public views show state or metro totals, not individual inspectors, grades, or reports.</p>
+          <p style={{color:C.dim,fontSize:13,lineHeight:1.6}}>Texas · sample data only. Public views show state or metro totals, not individual inspectors or reports.</p>
         </div>
       </div>
       <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
@@ -406,7 +439,6 @@ function ReportsDashboard({session,showToast}) {
   const [loading,setLoading]=useState(true);
   const [search,setSearch]=useState("");
   const [filterYear,setFilterYear]=useState("");
-  const [filterRisk,setFilterRisk]=useState("");
   const [selected,setSelected]=useState(null);
   const [resending,setResending]=useState(null);
   const [tileFilter,setTileFilter]=useState(null);
@@ -421,7 +453,7 @@ function ReportsDashboard({session,showToast}) {
       const res=await fetch("/api/analyze",{
         method:"POST",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({mode:"get_reports",search,filterYear:filterYear||undefined,filterRisk:filterRisk||undefined}),
+        body:JSON.stringify({mode:"get_reports",filterYear:filterYear||undefined}),
       });
       const data=await res.json();
       setReports(data.reports||[]);
@@ -447,15 +479,20 @@ function ReportsDashboard({session,showToast}) {
     finally{setResending(null);}
   };
 
-  const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
-  const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
-
+  const locMatch=(r,q)=>{
+    if(!q)return true;
+    const loc=formatCityState(r).toLowerCase();
+    const date=r.created_at?fmt(r.created_at).toLowerCase():"";
+    const year=String(r.report_year||(r.created_at?new Date(r.created_at).getFullYear():""));
+    return loc.includes(q)||date.includes(q)||year.includes(q);
+  };
+  const q=(search||"").toLowerCase().trim();
+  const searched=q?reports.filter(r=>locMatch(r,q)):reports;
   const displayedReports =
-    tileFilter==="high" ? reports.filter(r=>r.fraud_risk==="High")
-    : tileFilter==="buyer" ? reports.filter(r=>r.balance_score&&r.balance_score<35)
-    : tileFilter==="seller" ? reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65)
-    : tileFilter==="analyzing" ? reports.filter(r=>r.status!=="complete")
-    : reports;
+    tileFilter==="buyer" ? searched.filter(r=>r.balance_score&&r.balance_score<35)
+    : tileFilter==="seller" ? searched.filter(r=>r.balance_score!==undefined&&r.balance_score>65)
+    : tileFilter==="analyzing" ? searched.filter(r=>r.status!=="complete")
+    : searched;
 
   if(selected){
     const a=selected.analysis_data||{};
@@ -467,14 +504,11 @@ function ReportsDashboard({session,showToast}) {
         <div style={{...card,marginBottom:14}}>
           <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",gap:14}}>
             <div>
-              <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:4}}>{selected.inspector_name}</h2>
-              <p style={{color:C.gold,fontSize:14}}>{selected.company_name||"Independent"} · License {selected.license_no||"N/A"}</p>
-              <p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {selected.property_address} · {fmt(selected.created_at)}</p>
+              <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:4}}>{reportLabel(selected)}</h2>
+              {locationLine(selected,selected.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,selected.created_at,"Location withheld")}</p>}
             </div>
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
               {a.trustScore&&<ScoreBadge score={a.trustScore}/>}
-              {a.inspectorGrade&&<span style={{fontSize:22,fontFamily:"monospace",fontWeight:800,color:gradeColor(a.inspectorGrade)}}>{a.inspectorGrade}</span>}
-              <span style={{...tag(riskColor(selected.fraud_risk)),fontSize:11}}>{selected.fraud_risk} flag</span>
             </div>
           </div>
           {a.balanceScore!==undefined&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
@@ -507,8 +541,8 @@ function ReportsDashboard({session,showToast}) {
                       reportId={selected.id}
                       partyLabel={p.label}
                       defaultEmail={email}
-                      inspectorName={selected.inspector_name}
-                      propertyAddress={selected.property_address}
+                      inspectorName=""
+                      propertyAddress={formatCityState(selected)||""}
                       session={session}
                       showToast={showToast}
                     />
@@ -551,16 +585,16 @@ function ReportsDashboard({session,showToast}) {
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20,flexWrap:"wrap",gap:12}}>
         <div>
           <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Reports Dashboard</h2>
-          <p style={{color:C.dim,fontSize:14}}>All inspection reports. Any logged-in user can view.</p>
+          <p style={{color:C.dim,fontSize:14}}>Inspection reports in this catalog, labeled without personal identifiers.</p>
         </div>
         <div style={{...tag(C.green),fontSize:12,padding:"6px 12px"}}>✓ Open Access</div>
       </div>
 
       {/* Search & Filter */}
-      <div style={{...card,marginBottom:20,display:"grid",gridTemplateColumns:"1fr auto auto auto",gap:10,alignItems:"flex-end"}}>
+      <div style={{...card,marginBottom:20,display:"grid",gridTemplateColumns:"1fr auto auto",gap:10,alignItems:"flex-end"}}>
         <div>
           <label style={lbl}>Search</label>
-          <input style={inp} placeholder="Inspector, company, address, license..." value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==="Enter"&&load()}/>
+          <input style={inp} placeholder="City, state, or date..." value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==="Enter"&&load()}/>
         </div>
         <div>
           <label style={lbl}>Year</label>
@@ -569,23 +603,12 @@ function ReportsDashboard({session,showToast}) {
             {years.map(y=><option key={y} value={y}>{y}</option>)}
           </select>
         </div>
-        <div>
-          <label style={lbl}>Completeness flags</label>
-          <select style={{...inp,width:"auto"}} value={filterRisk} onChange={e=>setFilterRisk(e.target.value)}>
-            <option value="">All</option>
-            <option value="Low">Low</option>
-            <option value="Moderate">Moderate</option>
-            <option value="High">High</option>
-          </select>
-        </div>
         <button onClick={load} style={{...bGold,padding:"10px 18px",fontSize:13}}>Search</button>
       </div>
-
       {/* Stats row — click a tile to filter, click again to clear */}
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:20}}>
         {[
           {n:reports.length,l:"Total Reports",k:null},
-          {n:reports.filter(r=>r.fraud_risk==="High").length,l:"High flags",c:C.red,k:"high"},
           {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Buyer-Biased",c:C.gold,k:"buyer"},
           {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Seller-Biased",c:C.purple,k:"seller"},
           {n:reports.filter(r=>r.status!=="complete").length,l:"Analyzing",c:C.blue,k:"analyzing"},
@@ -608,7 +631,7 @@ function ReportsDashboard({session,showToast}) {
       </div>
 
       {tileFilter&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,fontSize:12,color:C.dim}}>
-        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="high"?"High Risk":tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"Analyzing"}</b></span>
+        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"Analyzing"}</b></span>
         <button onClick={()=>setTileFilter(null)} style={{background:"none",border:`1px solid ${C.border2}`,color:C.muted,fontSize:11,cursor:"pointer",padding:"2px 10px",borderRadius:5,fontFamily:"inherit"}}>Clear ✕</button>
       </div>}
 
@@ -635,16 +658,13 @@ function ReportsDashboard({session,showToast}) {
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4}}>
-                      <span style={{fontWeight:700,fontSize:15,color:"#fff",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.inspector_name}</span>
+                      <span style={{fontWeight:700,fontSize:15,color:"#fff",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{reportLabel(r)}</span>
                       {r.report_year&&<span style={{...tag(C.blue),fontSize:10}}>{r.report_year}</span>}
                     </div>
-                    <div style={{color:C.dim,fontSize:12,marginBottom:3}}>{r.company_name||"Independent"} {r.license_no?`· ${r.license_no}`:""}</div>
-                    <div style={{color:C.dim,fontSize:12}}>📍 {r.property_address||"No address"} · {fmt(r.created_at)}</div>
+                    {locationLine(r,r.created_at,"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,r.created_at,"Location withheld")}</div>}
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                     {r.trust_score&&<ScoreBadge score={r.trust_score}/>}
-                    {r.fraud_risk&&<span style={tag(riskColor(r.fraud_risk))}>{r.fraud_risk} flag</span>}
-                    {r.inspector_grade&&<span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(r.inspector_grade)}}>{r.inspector_grade}</span>}
                     <span style={{color:r.status==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.status==="complete"?"✓ Complete":"⋯ Analyzing"}</span>
                   </div>
                 </div>
@@ -659,153 +679,6 @@ function ReportsDashboard({session,showToast}) {
   );
 }
 
-// ── YEARLY RANKINGS ──────────────────────────────────────────
-function YearlyRankings({session, reports, onRefresh}) {
-  const all = Array.isArray(reports) ? reports : [];
-  // Only completed analyses with a real trust score can be ranked.
-  const completed = all.filter(r => r.status === "complete" && r.analysis && typeof r.analysis.trustScore === "number");
-
-  // Aggregate a list of reports into per-inspector summaries, sorted best-first.
-  const aggregate = (list) => {
-    const map = {};
-    for (const r of list) {
-      const name = (r.inspectorName || "Unknown").trim() || "Unknown";
-      const t = r.analysis.trustScore;
-      const b = r.analysis.balanceScore;
-      if (!map[name]) map[name] = { name, company: r.companyName || "", license: r.licenseNo || "", count: 0, sumT: 0, sumB: 0, bCount: 0, major: 0, minor: 0 };
-      const m = map[name];
-      m.count++; m.sumT += t;
-      if (typeof b === "number") { m.sumB += b; m.bCount++; }
-      m.major += ((r.analysis.dealBreakers?.length) || 0) + ((r.analysis.notableIssues?.length) || 0);
-      m.minor += (r.analysis.minorObservations?.length) || 0;
-      if (!m.company && r.companyName) m.company = r.companyName;
-      if (!m.license && r.licenseNo) m.license = r.licenseNo;
-    }
-    return Object.values(map).map(m => ({
-      ...m,
-      avgTrust: Math.round(m.sumT / m.count),
-      avgBalance: m.bCount ? Math.round(m.sumB / m.bCount) : null,
-    })).sort((a, b) => b.avgTrust - a.avgTrust || b.count - a.count);
-  };
-
-  const gradeFromTrust = (t) => t >= 88 ? "A" : t >= 72 ? "B" : t >= 50 ? "C" : "F";
-  const gradeColor = g => g === "A" ? C.green : g === "B" ? C.gold : g === "C" ? "#e67e22" : C.red;
-  const medal = (rank) => rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "";
-
-  const ranked = aggregate(completed);
-  const n = ranked.length;
-
-  const now = new Date();
-  const thisMonth = completed.filter(r => { const d = r.createdAt ? new Date(r.createdAt) : null; return d && !isNaN(d) && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
-  const motm = aggregate(thisMonth)[0] || null;
-  const monthName = now.toLocaleDateString("en-US", { month: "long", year: "numeric" });
-
-  return (
-    <div style={{maxWidth:960,margin:"0 auto"}}>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20,flexWrap:"wrap",gap:12}}>
-        <div>
-          <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Rankings</h2>
-          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — updates with every inspection analyzed. Inspectors compete to stay on top.</p>
-        </div>
-        {onRefresh&&<button onClick={onRefresh} style={bGhost}>↻ Refresh</button>}
-      </div>
-
-      {/* Inspector of the Month */}
-      <div style={{...card,marginBottom:20,borderColor:`${C.gold}55`,background:"linear-gradient(135deg,rgba(200,168,75,0.10),rgba(200,168,75,0.02))"}}>
-        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
-          <span style={{fontSize:18}}>🏆</span>
-          <span style={{fontSize:12,fontWeight:700,letterSpacing:"0.5px",textTransform:"uppercase",color:C.gold}}>Inspector of the Month · {monthName}</span>
-        </div>
-        {motm?(
-          <div style={{display:"flex",alignItems:"center",gap:16,flexWrap:"wrap"}}>
-            <div style={{flex:1,minWidth:0}}>
-              <div style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:2}}>{motm.name}</div>
-              <div style={{color:C.dim,fontSize:13}}>{motm.company||"Independent"}{motm.license?` · License ${motm.license}`:""} · {motm.count} inspection{motm.count!==1?"s":""} this month</div>
-            </div>
-            <div style={{display:"flex",gap:18,alignItems:"center"}}>
-              <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:C.gold,fontFamily:"monospace"}}>{motm.avgTrust}</div><div style={{fontSize:10,color:C.dim}}>Avg Trust</div></div>
-              <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:gradeColor(gradeFromTrust(motm.avgTrust)),fontFamily:"monospace"}}>{gradeFromTrust(motm.avgTrust)}</div><div style={{fontSize:10,color:C.dim}}>Grade</div></div>
-            </div>
-          </div>
-        ):(
-          <p style={{color:C.dim,fontSize:13}}>No inspections analyzed yet this month — be the first to claim the spot.</p>
-        )}
-      </div>
-
-      {n===0?(
-        <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
-          <div style={{fontSize:48,marginBottom:14}}>📊</div>
-          <p style={{color:C.dim,marginBottom:6}}>No completed inspections to rank yet.</p>
-          <p style={{color:"#444",fontSize:13}}>Rankings build automatically as inspections are analyzed.</p>
-        </div>
-      ):(
-        <>
-          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:20}}>
-            {[
-              {n:n,l:"Inspectors Ranked"},
-              {n:completed.length,l:"Total Inspections"},
-              {n:ranked[0]?.name?.split(" ")[0]||"—",l:"Top Inspector",c:C.gold},
-              {n:ranked[0]?.avgTrust||"—",l:"Top Score",c:C.green},
-            ].map(s=>(
-              <div key={s.l} style={{...cardSm,textAlign:"center"}}>
-                <div style={{fontSize:20,fontWeight:800,color:s.c||C.gold,fontFamily:"monospace",marginBottom:2}}>{s.n}</div>
-                <div style={{fontSize:11,color:C.dim}}>{s.l}</div>
-              </div>
-            ))}
-          </div>
-          <div style={{display:"flex",flexDirection:"column",gap:10}}>
-            {ranked.map((d,i)=>{
-              const rank=i+1;
-              const percentile=n>1?Math.round(((n-rank)/(n-1))*100):100;
-              const grade=gradeFromTrust(d.avgTrust);
-              return (
-              <div key={d.name} style={{...card,borderColor:rank<=3?`${C.gold}40`:C.border}}>
-                <div style={{display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
-                  <div style={{fontSize:28,fontFamily:"monospace",fontWeight:800,color:rank<=3?C.gold:C.dim,minWidth:40}}>
-                    {medal(rank)||`#${rank}`}
-                  </div>
-                  <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontWeight:700,fontSize:16,color:"#fff",marginBottom:2}}>{d.name}</div>
-                    <div style={{color:C.dim,fontSize:12}}>{d.count} inspection{d.count!==1?"s":""}{d.license?` · License ${d.license}`:""}</div>
-                  </div>
-                  <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
-                    <div style={{textAlign:"center"}}>
-                      <div style={{fontSize:20,fontWeight:800,color:C.gold,fontFamily:"monospace"}}>{d.avgTrust}</div>
-                      <div style={{fontSize:10,color:C.dim}}>Trust Score</div>
-                    </div>
-                    <div style={{textAlign:"center"}}>
-                      <div style={{fontSize:20,fontWeight:800,color:gradeColor(grade),fontFamily:"monospace"}}>{grade}</div>
-                      <div style={{fontSize:10,color:C.dim}}>Grade</div>
-                    </div>
-                    <div style={{textAlign:"center"}}>
-                      <div style={{fontSize:16,fontWeight:700,color:C.green,fontFamily:"monospace"}}>{percentile}th</div>
-                      <div style={{fontSize:10,color:C.dim}}>Percentile</div>
-                    </div>
-                  </div>
-                </div>
-                <div style={{marginTop:12,paddingTop:12,borderTop:`1px solid ${C.border}`,display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10}}>
-                  <div style={{textAlign:"center"}}>
-                    <div style={{fontSize:13,color:C.gold,fontFamily:"monospace",fontWeight:700}}>{d.avgBalance??"—"}</div>
-                    <div style={{fontSize:10,color:C.dim}}>Balance Score</div>
-                  </div>
-                  <div style={{textAlign:"center"}}>
-                    <div style={{fontSize:13,color:C.red,fontFamily:"monospace",fontWeight:700}}>{d.major}</div>
-                    <div style={{fontSize:10,color:C.dim}}>Major Findings</div>
-                  </div>
-                  <div style={{textAlign:"center"}}>
-                    <div style={{fontSize:13,color:C.muted,fontFamily:"monospace",fontWeight:700}}>{d.minor}</div>
-                    <div style={{fontSize:10,color:C.dim}}>Minor Obs.</div>
-                  </div>
-                </div>
-              </div>
-              );
-            })}
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
 
 function Disclaimer() {
   return (
@@ -1212,20 +1085,31 @@ export default function App() {
   const [sharedReport,setSharedReport]=useState(null);
   const [sharedLoading,setSharedLoading]=useState(false);
   const [sharedError,setSharedError]=useState("");
+  const [sharedEmailMismatch,setSharedEmailMismatch]=useState(false);
+  const [propertyLookupError,setPropertyLookupError]=useState("");
+  const [analysisPaused,setAnalysisPaused]=useState(false);
   const [registrySearch,setRegistrySearch]=useState("");
   const [propertyData,setPropertyData]=useState(null);
-  const [lookingUp,setLookingUp]=useState(false);   const [disputingIds,setDisputingIds]=useState(()=>new Set());   const [modifiedGrades,setModifiedGrades]=useState(()=>new Map());    const loadDisputes=async(token)=>{     const t=token||session?.token;     if(!t)return;     try{       const res=await fetch("/api/disputes",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${t}`},body:JSON.stringify({action:"active"})});       const data=await res.json();       if(res.ok){setDisputingIds(new Set((data.reportIds||[]).map(String)));setModifiedGrades(new Map(Object.entries(data.modifiedGrades||{})));}     }catch(e){console.error("Failed to load disputes:",e);}   };
+  const [lookingUp,setLookingUp]=useState(false);   const [disputingIds,setDisputingIds]=useState(()=>new Set());   const [modifiedGrades,setModifiedGrades]=useState(()=>new Map());    const loadDisputes=async(token)=>{     const t=token||session?.token;     if(!t)return;     try{       const res=await fetch("/api/disputes",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${t}`},body:JSON.stringify({action:"active"})});       const data=await res.json();       if(res.ok){setDisputingIds(new Set((Array.isArray(data.reportIds)?data.reportIds:[]).map(String)));const mg=data.modifiedGrades;setModifiedGrades(new Map((mg&&typeof mg==="object"&&!Array.isArray(mg))?Object.entries(mg):[]));}     }catch(e){console.error("Failed to load disputes:",e);}   };
 
   const lookupProperty=async(street,city,state,zip)=>{
     if(!street||!city||!state)return;
-    setLookingUp(true);setPropertyData(null);
+    setLookingUp(true);setPropertyData(null);setPropertyLookupError("");
     try{
+      const headers={"Content-Type":"application/json"};
+      if(session?.token)headers.Authorization=`Bearer ${session.token}`;
       const res=await fetch("/api/property",{
         method:"POST",
-        headers:{"Content-Type":"application/json"},
+        headers,
         body:JSON.stringify({street,city,state,zip}),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
+      if(res.status===401){
+        setPropertyData(null);
+        setPropertyLookupError("Sign in to look up property data");
+        setShowAuth(true);
+        return;
+      }
       if(data.found){
         setPropertyData(data);
         showToast(`Property found: Built ${data.yearBuilt} · ${data.homeAge} years old ✓`);
@@ -1253,7 +1137,7 @@ export default function App() {
 
   useEffect(()=>{
     const s=getSession();
-    if(s){setSession(s);loadRegistryReports(s.token);loadDisputes(s.token);}
+    if(s){setSession(s);loadRegistryReports(s.token);}
 
     // Handle return from Stripe signup checkout (paid path only).
     const params=new URLSearchParams(window.location.search);
@@ -1313,15 +1197,12 @@ export default function App() {
         // Normalize DB reports to match local report shape
         const normalized=data.reports.map(r=>({
           id:r.id,
-          inspectorName:r.inspector_name||"Unknown",
+          public_id:r.public_id||null,
+          inspectorName:r.inspector_name||"",
           companyName:r.company_name||"",
           licenseNo:r.license_no||"",
-          propertyAddress:r.property_address||"",
           city:r.city||"",
           state:r.state||"",
-          buyerEmail:r.buyer_email||"",
-          sellerEmail:r.seller_email||"",
-          realtorEmail:r.realtor_email||"",
           savedToDb:true,
           submittedBy:r.submitted_by||null,
           impactedSale:!!r.impacted_sale,
@@ -1329,22 +1210,7 @@ export default function App() {
           date:r.created_at?new Date(r.created_at).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"}):"",
           createdAt:r.created_at||null,
           status:r.status||"complete",
-          analysis:(r.analysis_data&&Object.keys(r.analysis_data).length)?{
-            ...r.analysis_data,
-            trustScore:r.analysis_data.trustScore??r.trust_score??null,
-            fraudRisk:r.analysis_data.fraudRisk||r.fraud_risk||null,
-            balanceScore:r.analysis_data.balanceScore??r.balance_score??null,
-            inspectorGrade:r.analysis_data.inspectorGrade||r.inspector_grade||null,
-          }:{
-            trustScore:r.trust_score??null,
-            fraudRisk:r.fraud_risk||null,
-            balanceScore:r.balance_score??null,
-            inspectorGrade:r.inspector_grade||null,
-            summary:"",
-            dealBreakers:[],notableIssues:[],minorObservations:[],
-            strengths:[],concerns:[],biasIndicators:[],redFlags:[],
-            recommendation:"",emailBuyer:"",emailSeller:"",emailRealtor:"",
-          },
+          analysis:publicAnalysis(r.analysis_data,r),
         }));
         setReports(normalized);
       }
@@ -1355,28 +1221,30 @@ export default function App() {
     const s=sess||session;
     if(!token)return;
     if(!s?.token){setShowAuth(true);return;}
-    setSharedLoading(true);setSharedError("");
+    setSharedLoading(true);setSharedError("");setSharedEmailMismatch(false);
     try{
       const res=await fetch("/api/share",{
         method:"POST",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${s.token}`},
         body:JSON.stringify({action:"verify",token}),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
       if(res.status===401){setShowAuth(true);setSharedError("Please sign in or create an account to view this report.");return;}
+      if(res.status===403&&(data.code==="EMAIL_MISMATCH"||data.error==="EMAIL_MISMATCH")){
+        setSharedEmailMismatch(true);
+        setSharedError("This report was shared with a different email. Sign in with the invited email to view it.");
+        return;
+      }
       if(!res.ok)throw new Error(data.error||"Could not open this report.");
       const r=data.report||{};
       setSharedReport({
         id:r.id,
-        inspectorName:r.inspector_name||"Unknown",
-        companyName:r.company_name||"",
-        licenseNo:r.license_no||"",
-        propertyAddress:r.property_address||"",
+        public_id:r.public_id||null,
         city:r.city||"",
         state:r.state||"",
         date:r.created_at?fmt(r.created_at):"",
         savedToDb:true,
-        analysis:r.analysis_data||{},
+        analysis:publicAnalysis(r.analysis_data,r),
       });
     }catch(e){setSharedError(e.message);}
     finally{setSharedLoading(false);}
@@ -1434,7 +1302,7 @@ export default function App() {
 
   const showToast=(msg,type="success")=>{setToast({msg,type});setTimeout(()=>setToast(null),4000);};
   const setField=k=>v=>setForm(f=>({...f,[k]:v}));
-  const onAuth=(profile,token,isNewSignup)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);loadDisputes(token);if(isNewSignup){setCommunityNudge(true);showToast("Welcome to Inspector Trust — free during early access.");}};
+  const onAuth=(profile,token,isNewSignup)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);if(isNewSignup){setCommunityNudge(true);showToast("Welcome to Inspector Trust — free during early access.");}};
   const signOut=()=>{clearSession();setSession(null);setView("home");showToast("Signed out.");setMobileMenu(false);};
   const navTo=v=>{setView(v);setMobileMenu(false);if(v==="upload")setUploadStep(0);};
 
@@ -1477,7 +1345,12 @@ export default function App() {
       // Before that PR merges, a missing token is still accepted.
       if(session?.token)headers.Authorization=`Bearer ${session.token}`;
       const res=await fetch("/api/analyze",{method:"POST",headers,body:JSON.stringify({mode:"parse",reportText:text})});
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
+      if(isAnalysisPaused(res,data)){
+        setAnalysisPaused(true);
+        showToast(ANALYSIS_PAUSED_MSG,"error");
+        return;
+      }
       if(!res.ok){
         if(res.status===401||data.code==="AUTH_REQUIRED"||data.code==="SESSION_EXPIRED"){
           setShowAuth(true);
@@ -1486,7 +1359,7 @@ export default function App() {
         }
         throw new Error(data.error||"Parse failed");
       }
-      const p=data.parsed||{};
+      const p=data.parsed&&typeof data.parsed==="object"?data.parsed:{};
       // Pre-fill with extracted values — empty string means not found
       const nf={
         inspectorName:p.inspectorName||"",
@@ -1512,8 +1385,8 @@ zip:p.zip||"",
       setMissing(m);
       setUploadStep(1);
       // Show what was found vs missing
-      const found=Object.entries(nf).filter(([k,v])=>v&&v.trim()&&k!=="reportText"&&k!=="fileName").map(([k])=>k);
-      const notFound=["inspectorName","companyName","street","city","state","zip"].filter(k=>!nf[k]);
+      const found=Object.entries(nf).filter(([k,v])=>String(v||"").trim()&&k!=="reportText"&&k!=="fileName").map(([k])=>k);
+      const notFound=["inspectorName","companyName","street","city","state","zip"].filter(k=>!String(nf[k]||"").trim());
       if(notFound.length>0) showToast(`Found: ${found.length} fields. Missing: ${notFound.join(", ")}. Please fill in.`,"error");
       else showToast("All fields extracted successfully ✓");
     }catch(e){
@@ -1552,13 +1425,20 @@ zip:p.zip||"",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
         body:JSON.stringify({mode:"analyze",inspectorName:form.inspectorName,companyName:form.companyName,licenseNo:form.licenseNo,propertyAddress:addr,reportText:form.reportText,yearBuilt:propertyData?.yearBuilt||null,homeAge:propertyData?.homeAge||null,propertyType:propertyData?.propertyType||null,sqft:propertyData?.sqft||null,buyerEmail:form.buyerEmail,sellerEmail:form.sellerEmail,realtorEmail:form.realtorEmail}),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
+      if(isAnalysisPaused(res,data)){
+        setAnalysisPaused(true);
+        setUploadStep(1);
+        showToast(data.message||ANALYSIS_PAUSED_MSG,"error");
+        return;
+      }
       if(!res.ok){
         if(data.code==="TRIAL_EXPIRED"||data.code==="SUBSCRIPTION_REQUIRED"){setView("account");showToast(data.message,"error");return;}
         if(res.status===401){clearSession();setSession(null);setUploadStep(1);setShowAuth(true);showToast("Session expired — sign in again, your report is still here.","error");return;}
-        throw new Error(data.error||"Analysis failed");
+        throw new Error(data.error||data.message||"Analysis failed");
       }
-      const nr={id:data.reportId||genId(),...form,propertyAddress:addr,city:form.city,state:form.state,submittedBy:session?.profile?.id||null,analysis:data.analysis,savedToDb:data.saved,date:fmt(new Date())};
+      setAnalysisPaused(false);
+      const nr={id:data.reportId||genId(),...form,propertyAddress:addr,city:form.city,state:form.state,submittedBy:session?.profile?.id||null,analysis:(data.analysis&&typeof data.analysis==="object")?data.analysis:{},savedToDb:data.saved,date:fmt(new Date())};
       setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);
       setView("report");setUploadStep(0);
       setForm({inspectorName:"",companyName:"",licenseNo:"",street:"",city:"",state:"",zip:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",reportText:"",fileName:""});
@@ -1584,14 +1464,19 @@ zip:p.zip||"",
   const viewReport=r=>{setAnalysisResult(r);setEmailSent(false);setView("report");};
   const onTemplateAnalyzed=(nr)=>{setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);setEmailSent(false);setView("report");if(nr.savedToDb&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);};
 
+  // /api/auth has no me/session/profile action (signup, signin, accept_terms,
+  // request_password_reset, update_password only). Sign-in returns a profile
+  // including role once; the client stores it in localStorage key it_s, which
+  // anyone can edit (e.g. role=admin). Do not use that copy for a staff gate.
+  // Until a server profile endpoint exists, treat every user as non-staff.
   const realRole=session?.profile?.role;
-  const isAdmin=realRole==="admin";
-  const role=(isAdmin&&session?.profile?.viewAs)?session.profile.viewAs:realRole;
+  const isStaff=false;
+  const isAdmin=false;
+  const isAnalyst=false;
+  const role=realRole;
   const isInspector=role==="inspector";
-  const isAnalyst=role==="dispute_analyst";
   // Signup is free, so a signed-in session is not private. Catalog views stay
-  // off for everyone except staff until PUBLIC_REGISTRY_ENABLED is on.
-  const isStaff=realRole==="admin"||realRole==="dispute_analyst";
+  // off for everyone until PUBLIC_REGISTRY_ENABLED is on.
   const publicCatalog=PUBLIC_REGISTRY_ENABLED||isStaff;
   const navLinks=[
     ...((isAdmin||isAnalyst)?[["disputes","Disputes"]]:[]),
@@ -1603,7 +1488,7 @@ zip:p.zip||"",
       ["database",`Registry (${reports.length})`],
       ["reports","Reports"],
       ...(!isInspector?[["directory","Find Inspectors"]]:[]),
-      ["rankings","Rankings"],
+      ...(isStaff?[["rankings","Rankings"]]:[]),
     ]:[]),
   ];
 
@@ -1772,6 +1657,8 @@ zip:p.zip||"",
             </div>
             {/* Property data banner */}
             {lookingUp&&<div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.15)",borderRadius:8,fontSize:12,color:C.gold,marginTop:4}}><Spinner/> Looking up property data...</div>}
+            {propertyLookupError&&<div style={{background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginTop:8,fontSize:13,color:C.gold}}>{propertyLookupError}</div>}
+            {analysisPaused&&<div style={{marginTop:10}}><AnalysisPausedNotice/></div>}
             {propertyData&&<div style={{background:"rgba(52,152,219,0.06)",border:"1px solid rgba(52,152,219,0.2)",borderRadius:8,padding:"10px 14px",marginTop:4}}>
               <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><span style={{fontSize:14}}>🏠</span><span style={{color:"#7fb3d3",fontWeight:700,fontSize:13}}>Property data from ATTOM</span></div>
               <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(120px,1fr))",gap:8}}>
@@ -1827,7 +1714,7 @@ zip:p.zip||"",
 
       {/* REPORT VIEW */}
       {view==="report"&&analysisResult&&((publicCatalog||analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id)
-        ?<ReportView report={analysisResult} allowPdf={analysisResult.id===ownUploadId} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo(analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id?(isInspector?"myinspections":"upload"):"database")} token={session?.token}/>
+        ?<ReportView report={analysisResult} analysisPaused={analysisPaused} allowPdf={analysisResult.id===ownUploadId} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo(analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id?(isInspector?"myinspections":"upload"):"database")} token={session?.token}/>
         :<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
 
       {/* REGISTRY / MY INSPECTIONS */}
@@ -1837,7 +1724,7 @@ zip:p.zip||"",
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16,flexWrap:"wrap",gap:10}}>
           <div>
             <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>{view==="myinspections"?"My Inspections":"Inspector Registry"}</h2>
-            <p style={{color:C.dim,fontSize:14}}>{view==="myinspections"?"The inspection reports you've submitted, grouped by city and state.":"Organized by property address. Multiple inspections per property are grouped together."}</p>
+            <p style={{color:C.dim,fontSize:14}}>{view==="myinspections"?"The inspection reports you've submitted, grouped by city and state.":"Organized by city and state. Multiple inspections in the same area are grouped together."}</p>
           </div>
           <button onClick={()=>loadRegistryReports(session?.token)} style={bGhost}>↻ Refresh</button>
         </div>
@@ -1847,7 +1734,7 @@ zip:p.zip||"",
           <span style={{fontSize:16}}>🔍</span>
           <input
             style={{...inp,flex:1,fontSize:14,border:"none",background:"transparent",padding:"4px 0"}}
-            placeholder={view==="myinspections"?"Search by city, state, or date...":"Search by property address, inspector name, or company..."}
+            placeholder="Search by city, state, or date..."
             value={registrySearch}
             onChange={e=>setRegistrySearch(e.target.value)}
           />
@@ -1864,11 +1751,8 @@ zip:p.zip||"",
           const ownOnly=view==="myinspections";
           const src=ownOnly?reports.filter(r=>r.submittedBy===session?.profile?.id):reports;
           const q=(registrySearch||"").toLowerCase();
-          const filtered=q?src.filter(r=>ownOnly
-            ? (formatCityState(r).toLowerCase().includes(q)||(r.date||"").toLowerCase().includes(q))
-            : ((r.propertyAddress||"").toLowerCase().includes(q)||
-            (r.inspectorName||"").toLowerCase().includes(q)||
-            (r.companyName||"").toLowerCase().includes(q))
+          const filtered=q?src.filter(r=>
+            formatCityState(r).toLowerCase().includes(q)||(r.date||"").toLowerCase().includes(q)
           ):src;
 
           if(filtered.length===0)return(
@@ -1878,10 +1762,10 @@ zip:p.zip||"",
             </div>
           );
 
-          // Own records: group by city/state (or date). Catalog (staff / flag on): property address.
+          // Group by city/state (or date). Never by street address.
           const grouped={};
           filtered.forEach(r=>{
-            const key=ownOnly?locationGroupKey(r):(r.propertyAddress||"Unknown Property").trim();
+            const key=locationGroupKey(r);
             if(!grouped[key])grouped[key]=[];
             grouped[key].push(r);
           });
@@ -1901,35 +1785,24 @@ zip:p.zip||"",
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(300px,1fr))",gap:14}}>
                     {propReports.map(r=>{
-                      const a=r.analysis||{};
-                      const grade=a.inspectorGrade&&a.inspectorGrade!=="?"?a.inspectorGrade:null;
-                      const analyzed=r.status==="complete"&&!!grade;
-                      const gc=grade==="A"?C.green:grade==="B"?C.gold:grade==="C"?"#e67e22":C.red;
+                      const a=(r.analysis&&typeof r.analysis==="object")?r.analysis:{};
+                      const analyzed=r.status==="complete"&&(typeof a.trustScore==="number"||!!a.summary);
                       return (
                       <div key={r.id} style={{...card,position:"relative"}}>
                         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
                           <div style={{flex:1,minWidth:0,marginRight:10}}>
-                            <div style={{fontWeight:700,fontSize:15,color:"#fff",marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.inspectorName}</div>
-                            <div style={{color:C.dim,fontSize:12}}>{view==="myinspections"?(formatCityState(r)||r.date):`${r.companyName||"Independent"} · ${r.date}`}</div>
+                            <div style={{fontWeight:700,fontSize:15,color:"#fff",marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{(view==="myinspections"&&present(r.inspectorName))||reportLabel(r)}</div>
+                            {locationLine(r,r.date||r.createdAt||r.created_at)&&<div style={{color:C.dim,fontSize:12}}>{locationLine(r,r.date||r.createdAt||r.created_at)}</div>}
                           </div>
-{disputingIds.has(String(r.id))
-                            ? <span style={{...tag(C.blue),fontSize:13,fontWeight:800,padding:"3px 12px"}}>Disputing</span>
-                            : analyzed
-                            ? (()=>{const mg=modifiedGrades.get(String(r.id));const mc=mg==="A"?C.green:mg==="B"?C.gold:mg==="C"?"#e67e22":C.red;return (
-                                <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:4}}>
-                                  <span style={{...tag(gc),fontSize:16,fontWeight:800,padding:"3px 12px",fontFamily:"monospace"}}>{grade}</span>
-                                  {mg&&<span title="Modified grade from an approved dispute" style={{...tag(mc),fontSize:11,fontWeight:800,padding:"2px 8px",fontFamily:"monospace",whiteSpace:"nowrap"}}>Modified: {mg}</span>}
-                                </div>
-                              );})()
+                            {analyzed
+                            ? (typeof a.trustScore==="number"?<ScoreBadge score={a.trustScore}/>:null)
                             : <span style={{...tag(C.gold),fontSize:10,fontWeight:700,padding:"4px 10px",whiteSpace:"nowrap"}}>⋯ Work in Progress</span>}
                         </div>
-                        {analyzed&&a.balanceScore!==undefined&&a.balanceScore!==null&&<div style={{marginBottom:10}}><BalanceBar score={a.balanceScore}/></div>}
+                        {analyzed&&typeof a.balanceScore==="number"&&<div style={{marginBottom:10}}><BalanceBar score={a.balanceScore}/></div>}
                         {analyzed
-                          ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{a.summary.slice(0,120)}…</p>:null)
-                          : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the grade appears once it finishes.</p>}
+                          ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{String(a.summary).slice(0,120)}…</p>:null)
+                          : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the review appears once it finishes.</p>}
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",alignItems:"center",gap:8,marginTop:4}}>
-                          {analyzed&&a.fraudRisk&&a.fraudRisk!=="Unknown"&&<span style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),whiteSpace:"nowrap"}}>{a.fraudRisk} flag</span>}
-                          <DisputeButton report={r} session={session} role={role} disputing={disputingIds.has(String(r.id))} onFiled={()=>loadDisputes(session?.token)} showToast={showToast}/>
                           <ShareToEmailButton report={r} session={session} showToast={showToast}/>
                           <button style={{background:"none",border:"none",color:C.gold,fontSize:13,cursor:"pointer",fontWeight:600,fontFamily:"inherit",whiteSpace:"nowrap",padding:"5px 4px"}} onClick={()=>viewReport(r)}>Full Review →</button>
                         </div>
@@ -1976,13 +1849,17 @@ zip:p.zip||"",
       </main>)}
 
       {/* REPORTS DASHBOARD */}
-      {view==="reports"&&(publicCatalog?(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><ReportsDashboard session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:16}}>Reports Dashboard</h2><LockedTeaser onUnlock={()=>setShowAuth(true)} title="Sign in to continue" subtitle="Public pages show state or metro totals only, not individual inspectors or reports."/></main>):<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
+      {view==="reports"&&(isStaff?(
+        <main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+          <Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}>
+            <StaffViews view="reports" session={session} showToast={showToast}/>
+          </Suspense>
+        </main>
+      ):(publicCatalog?(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><ReportsDashboard session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:16}}>Reports Dashboard</h2><LockedTeaser onUnlock={()=>setShowAuth(true)} title="Sign in to continue" subtitle="Public pages show state or metro totals only, not individual inspectors or reports."/></main>):<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>))}
 
       {/* SHARED REPORT (account-gated open) */}
       {view==="shared"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
-        {!publicCatalog?(
-          <ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/>
-        ):!session?(
+        {!session?(
           <div style={{textAlign:"center",padding:"60px 16px"}}>
             <div style={{fontSize:48,marginBottom:14}}>🔒</div>
             <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:8}}>Sign in to view this report</h2>
@@ -1995,11 +1872,15 @@ zip:p.zip||"",
           <div style={{textAlign:"center",padding:"60px 16px"}}>
             <div style={{fontSize:48,marginBottom:14}}>⚠️</div>
             <p style={{color:C.red,fontSize:15,marginBottom:16}}>{sharedError}</p>
-            <button style={bOut} onClick={()=>{setView("home");setSharedToken(null);setSharedReport(null);window.history.replaceState({},"","/");}}>← Go Home</button>
+            <div style={{display:"flex",gap:10,justifyContent:"center",flexWrap:"wrap"}}>
+              {sharedEmailMismatch&&<button style={bGold} onClick={()=>{clearSession();setSession(null);setShowAuth(true);}}>Sign In</button>}
+              <button style={bOut} onClick={()=>{setView("home");setSharedToken(null);setSharedReport(null);setSharedEmailMismatch(false);window.history.replaceState({},"","/");}}>← Go Home</button>
+            </div>
           </div>
         ):sharedReport?(
           <ReportView
             report={sharedReport}
+            analysisPaused={false}
             allowPdf={false}
             onSendEmails={sendEmails}
             emailSending={emailSending}
@@ -2015,14 +1896,20 @@ zip:p.zip||"",
       {/* RANKINGS */}
       {view==="template"&&(session?<main style={{maxWidth:860,margin:"0 auto",padding:"24px 16px 80px"}}><InspectionTemplateView session={session} showToast={showToast} onAnalyzed={onTemplateAnalyzed}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to use the inspection template.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
 
-      {view==="rankings"&&(publicCatalog?(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><YearlyRankings session={session} reports={reports} onRefresh={()=>loadRegistryReports(session?.token)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to view inspector rankings.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>):<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
+      {view==="rankings"&&(isStaff?(
+        <main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+          <Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}>
+            <StaffViews view="rankings" session={session} showToast={showToast} reports={reports} onRefresh={()=>loadRegistryReports(session?.token)}/>
+          </Suspense>
+        </main>
+      ):<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
 
       {/* ACCOUNT */}
       {view==="terms"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><TermsPage/></main>}
       {PRIVACY_PAGES_ENABLED&&view==="privacy"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Privacy Policy"/></main>}
       {PRIVACY_PAGES_ENABLED&&view==="contact"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Contact and takedown"/></main>}
 {view==="metrics"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminMetricsView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
-      {view==="disputes"&&((isAdmin||isAnalyst)?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><DisputesQueue session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
+      {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
       {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} onStatusChange={(s)=>{const ns={...session,profile:{...session.profile,subscription_status:s}};saveSession(ns);setSession(ns);}} onViewAsChange={(r)=>{const ns={...session,profile:{...session.profile,viewAs:r||null}};saveSession(ns);setSession(ns);showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
 
       {/* DIRECTORY */}
@@ -2065,8 +1952,8 @@ function ShareToEmailButton({report,session,showToast}){
           action:"send",
           reportId:report.id,
           recipientEmail:email,
-          inspectorName:report.inspectorName,
-          propertyAddress:report.propertyAddress,
+          inspectorName:"",
+          propertyAddress:formatCityState(report)||"",
         }),
       });
       const data=await res.json();
@@ -2353,10 +2240,11 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
       const photos=[];
       for(const sec of sections){for(const it of sec.items){const f=fills[it.id];if(f?.photos?.length){for(const p of f.photos){if(p?.path)photos.push({path:p.path,section:sec.title,item:it.label,weight:it.weight,condition:f.condition||""});}}}}
       const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},body:JSON.stringify({mode:"analyze",inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,reportText:serialize(),yearBuilt:basic.yearBuilt||null,homeAge:basic.yearBuilt?(new Date().getFullYear()-Number(basic.yearBuilt)):null,propertyType:null,sqft:null,buyerEmail:basic.buyerEmail,sellerEmail:basic.sellerEmail,realtorEmail:basic.realtorEmail,photos})});
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
       if(res.status===401){showToast("Session expired — sign in again.","error");return;}
-      if(!res.ok)throw new Error(data.error||"Analysis failed");
-      const nr={id:data.reportId||tplId(),inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,city:basic.city,state:basic.state,submittedBy:session?.profile?.id||null,buyerEmail:"",sellerEmail:"",realtorEmail:"",analysis:data.analysis,savedToDb:data.saved,date:fmt(new Date())};
+      if(isAnalysisPaused(res,data)){showToast(data.message||ANALYSIS_PAUSED_MSG,"error");return;}
+      if(!res.ok)throw new Error(data.error||data.message||"Analysis failed");
+      const nr={id:data.reportId||tplId(),inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,city:basic.city,state:basic.state,submittedBy:session?.profile?.id||null,buyerEmail:"",sellerEmail:"",realtorEmail:"",analysis:(data.analysis&&typeof data.analysis==="object")?data.analysis:{},savedToDb:data.saved,date:fmt(new Date())};
       if(onAnalyzed)onAnalyzed(nr);
       try{localStorage.removeItem(AUTOSAVE_KEY);}catch{}
       setRestored(false);setLastSaved(null);
@@ -2541,7 +2429,7 @@ function ReportPhotos({reportId,token}){
 
   if(state.loading)return <div style={{textAlign:"center",padding:"40px 0"}}><Spinner lg/><p style={{color:C.dim,marginTop:12,fontSize:13}}>Loading photos…</p></div>;
   if(state.error)return <div style={{...card,textAlign:"center",color:C.dim}}>🔒 {state.error}</div>;
-  if(!state.photos.length)return <div style={{...card,textAlign:"center",color:C.dim}}>No photos attached to this inspection.</div>;
+  if(!state.photos.length)return null;
   return (
     <div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(150px,1fr))",gap:12}}>
@@ -2561,8 +2449,12 @@ function ReportPhotos({reportId,token}){
 }
 
 // ── REPORT VIEW ──────────────────────────────────────────────
-function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,allowPdf}) {
-  const a=report.analysis;
+function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,allowPdf,analysisPaused}) {
+  const a=(report&&report.analysis&&typeof report.analysis==="object")?report.analysis:{};
+  const hasTrust=typeof a.trustScore==="number";
+  const hasBalance=typeof a.balanceScore==="number";
+  const hasSummary=!!(a.summary&&String(a.summary).trim());
+  const analysisEmpty=!hasTrust&&!hasBalance&&!hasSummary&&!(a.dealBreakers||[]).length&&!(a.notableIssues||[]).length&&!(a.minorObservations||[]).length&&!(a.strengths||[]).length&&!(a.concerns||[]).length;
   const [tab,setTab]=useState("overview");
   const [pdfExp,setPdfExp]=useState(false);
 
@@ -2604,7 +2496,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       sc("#C8A84B","fill");doc.rect(0,277,W,2,"F");
       ap();
       const sh=title=>{cy(14);sc("#C8A84B","fill");doc.rect(m,y-4,3,10,"F");doc.setFontSize(8);doc.setFont("helvetica","bold");sc("#C8A84B");doc.text(title,m+6,y+3);y+=12;sc("#1e1e1e","draw");doc.setLineWidth(0.2);doc.line(m,y-2,W-m,y-2);y+=4;};
-      doc.setFontSize(7);sc("#444");doc.text("INSPECTORTRUST",m,y);doc.text(String(`Report · ${report.date||""}`),W-m,y,{align:"right"});
+      doc.setFontSize(7);sc("#444");doc.text("INSPECTORTRUST",m,y);doc.text(String(report.date?`Report · ${report.date}`:"Report"),W-m,y,{align:"right"});
       sc("#C8A84B","fill");doc.rect(m,y+2,cW,0.4,"F");y+=10;
       sh("AI SUMMARY");doc.setFontSize(10);doc.setFont("helvetica","italic");sc("#aaa");
       const sL=doc.splitTextToSize(String(a.summary||"No summary available."),cW);doc.text(sL,m,y);y+=sL.length*5.5+8;
@@ -2616,34 +2508,34 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
     finally{setPdfExp(false);}
   };
 
-  const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
-
   return (
     <main style={{maxWidth:960,margin:"0 auto",padding:"20px 16px 80px"}}>
       <button onClick={onBack} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:14,marginBottom:18,fontFamily:"inherit"}}>← Back to Registry</button>
+      {analysisPaused&&<div style={{marginBottom:14}}><AnalysisPausedNotice/></div>}
       <div style={{...card,marginBottom:12}}>
         <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:14}}>
           <div style={{flex:1,minWidth:0}}>
-            <h1 style={{fontSize:"clamp(18px,4vw,24px)",fontWeight:800,color:"#fff",letterSpacing:"-0.02em",marginBottom:4}}>{allowPdf?(report.inspectorName||"Your inspection"):"Inspection analysis"}</h1>
-            <p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {formatCityState(report)||"Location withheld"} · {report.date}</p>
+            <h1 style={{fontSize:"clamp(18px,4vw,24px)",fontWeight:800,color:"#fff",letterSpacing:"-0.02em",marginBottom:4}}>{allowPdf?(present(report.inspectorName)||"Your inspection"):"Inspection analysis"}</h1>
+            {locationLine(report,report.date||report.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(report,report.date||report.created_at,"Location withheld")}</p>}
           </div>
           <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
-            <ScoreBadge score={a.trustScore}/>
-            <span style={{fontSize:24,fontFamily:"monospace",fontWeight:800,color:gradeColor(a.inspectorGrade)}}>{a.inspectorGrade}</span>
-            {allowPdf&&<button onClick={exportPDF} disabled={pdfExp} style={bGhost}>{pdfExp?<><Spinner/> Exporting...</>:"↓ PDF"}</button>}
+            {hasTrust&&<ScoreBadge score={a.trustScore}/>}
+            {allowPdf&&hasSummary&&<button onClick={exportPDF} disabled={pdfExp} style={bGhost}>{pdfExp?<><Spinner/> Exporting...</>:"↓ PDF"}</button>}
           </div>
         </div>
-        <div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore||50}/></div>
+        {hasBalance&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
       </div>
 
+      {analysisEmpty&&!analysisPaused&&<div style={{...card,marginBottom:18,textAlign:"center"}}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Analysis is not available for this report yet.</p></div>}
+
       <div style={{display:"flex",borderBottom:`1px solid ${C.border}`,marginBottom:18,overflowX:"auto"}}>
-        {["overview","findings","scores",...(PAYMENTS_ENABLED?["emails"]:[]),"flags","photos"].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
+        {["overview","findings","scores",...(PAYMENTS_ENABLED?["emails"]:[]),"photos"].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
       </div>
 
       {tab==="photos"&&<ReportPhotos reportId={report.id} token={token}/>}
       {tab==="overview"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
         {a.homeAgeContext&&<div style={{background:"rgba(52,152,219,0.06)",border:"1px solid rgba(52,152,219,0.2)",borderRadius:10,padding:"10px 16px",display:"flex",alignItems:"center",gap:10,marginBottom:4}}><span style={{fontSize:16}}>🏠</span><p style={{fontSize:13,color:"#7fb3d3"}}>{a.homeAgeContext}</p></div>}
-        <div style={card}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>
+        {hasSummary&&<div style={card}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>}
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(220px,1fr))",gap:14}}>
           <div style={card}><div style={{color:C.green,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>✓ STRENGTHS</div>{(a.strengths||[]).map((s,i)=><div key={i} style={{display:"flex",gap:8,fontSize:13,color:"#aaa",marginBottom:7}}><span style={{color:C.green,flexShrink:0}}>+</span>{s}</div>)}</div>
           <div style={card}><div style={{color:C.red,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>⚠ CONCERNS</div>{(a.concerns||[]).map((s,i)=><div key={i} style={{display:"flex",gap:8,fontSize:13,color:"#aaa",marginBottom:7}}><span style={{color:C.red,flexShrink:0}}>!</span>{s}</div>)}</div>
@@ -2682,14 +2574,13 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       {tab==="scores"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
         <div style={card}>
           <div style={cTitle}>Performance Scorecard</div>
-          {[{label:"Trust Score",val:a.trustScore,color:C.gold},{label:"Completeness",val:a.completenessScore,color:C.blue},{label:"Technical Rigor",val:a.technicalScore,color:C.purple},{label:"Objectivity",val:a.objectivityScore,color:C.green}].map(s=>(
+          {[{label:"Trust Score",val:a.trustScore,color:C.gold},{label:"Completeness",val:a.completenessScore,color:C.blue},{label:"Technical Rigor",val:a.technicalScore,color:C.purple},{label:"Objectivity",val:a.objectivityScore,color:C.green}].filter(s=>typeof s.val==="number").map(s=>(
             <div key={s.label} style={{marginBottom:18}}>
               <div style={{display:"flex",justifyContent:"space-between",marginBottom:5}}><span style={{fontSize:13,color:"#ccc"}}>{s.label}</span><span style={{fontSize:13,fontWeight:700,fontFamily:"monospace",color:s.color}}>{s.val}/100</span></div>
               <div style={{height:6,background:"#1e1e1e",borderRadius:99,overflow:"hidden"}}><div style={{height:"100%",width:`${s.val}%`,background:s.color,borderRadius:99}}/></div>
             </div>
           ))}
         </div>
-        <div style={card}><div style={cTitle}>Report completeness flags</div><div style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),fontSize:16,padding:"10px 20px",display:"inline-block"}}>{a.fraudRisk}</div></div>
       </div>}
 
       {PAYMENTS_ENABLED&&tab==="emails"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
@@ -2705,10 +2596,6 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
         </button>
       </div>}
 
-      {tab==="flags"&&<div style={{animation:"fadeIn 0.2s ease"}}><div style={card}><div style={cTitle}>Red Flag Analysis</div>
-        {!a.redFlags?.length?<div style={{display:"flex",alignItems:"center",gap:10}}><span style={{color:C.green,fontSize:20}}>✓</span><p style={{color:C.green,fontSize:14}}>No red flags detected.</p></div>
-          :a.redFlags.map((flag,i)=><div key={i} style={{display:"flex",gap:12,alignItems:"flex-start",background:"rgba(231,76,60,0.04)",border:"1px solid rgba(231,76,60,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:8}}><span style={{color:C.red}}>⚑</span><span style={{fontSize:14,color:"#ddd"}}>{flag}</span></div>)}
-      </div></div>}
     </main>
   );
 }

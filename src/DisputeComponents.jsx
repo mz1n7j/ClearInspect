@@ -8,6 +8,7 @@
 // exporting anything. Talks to /api/disputes using your standard Bearer pattern.
 
 import { useState, useEffect } from "react";
+import { reportLabel, formatCityState, present, locationLine, formatWhen } from "./privacyDisplay";
 
 const C = {
   gold:"#C8A84B",base:"#0e0e0e",surface:"#111111",border:"#1e1e1e",border2:"#2a2a2a",
@@ -38,7 +39,7 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
   const profile=session?.profile;
   const isAdmin=role==="admin";
   const isSaved=report?.id&&String(report.id).includes("-");
-  const grade=report?.analysis?.inspectorGrade||report?.analysis?.inspector_grade||null;
+  const grade=present(report?.analysis?.inspectorGrade||report?.analysis?.inspector_grade||report?.inspector_grade||report?.inspectorGrade);
 
   // Normalize a license number for comparison (strip punctuation/spaces, uppercase).
   const normLic=v=>String(v||"").replace(/[^a-z0-9]/gi,"").toUpperCase();
@@ -70,9 +71,9 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
           action:"file",
           reportId:report.id,
           reason:reason.trim(),
-          inspectorName:report.inspectorName||report.inspector_name||null,
-          propertyAddress:report.propertyAddress||report.property_address||null,
-          grade,
+          inspectorName:present(report.inspectorName||report.inspector_name)||null,
+          propertyAddress:formatCityState(report)||null,
+          grade:present(grade)||null,
           requestedGrade,
         }),
       });
@@ -196,20 +197,20 @@ export function DisputesQueue({session, showToast, onChanged}){
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:12,flexWrap:"wrap"}}>
                 <div style={{flex:1,minWidth:0}}>
                   <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4,flexWrap:"wrap"}}>
-                    <span style={{fontWeight:700,fontSize:15,color:"#fff"}}>{d.inspector_name||"Unknown inspector"}</span>
-                    {d.grade&&<span style={{...tag(C.gold),fontSize:12,fontWeight:800,fontFamily:"monospace"}}>Original: {d.grade}</span>}
-                    {d.requested_grade&&<span style={{...tag(d.status==="approved"?C.green:C.blue),fontSize:12,fontWeight:800,fontFamily:"monospace"}}>{d.status==="approved"?"Modified":"Proposed"}: {d.requested_grade}</span>}
-                    <span style={{...tag(statusColor(d.status)),fontSize:11,textTransform:"capitalize"}}>{d.status}</span>
+                    <span style={{fontWeight:700,fontSize:15,color:"#fff"}}>{reportLabel(d)}</span>
+                    {present(d.grade)&&<span style={{...tag(C.gold),fontSize:12,fontWeight:800,fontFamily:"monospace"}}>Original: {present(d.grade)}</span>}
+                    {present(d.requested_grade)&&<span style={{...tag(d.status==="approved"?C.green:C.blue),fontSize:12,fontWeight:800,fontFamily:"monospace"}}>{d.status==="approved"?"Modified":"Proposed"}: {present(d.requested_grade)}</span>}
+                    {present(d.status)&&<span style={{...tag(statusColor(d.status)),fontSize:11,textTransform:"capitalize"}}>{d.status}</span>}
                   </div>
-                  <div style={{color:C.dim,fontSize:12,marginBottom:8}}>📍 {d.property_address||"No address"} · filed {fmtWhen(d.created_at)}{d.filed_by_name?` by ${d.filed_by_name}`:""}</div>
+                  {locationLine(d,null)||formatWhen(d.created_at)?<div style={{color:C.dim,fontSize:12,marginBottom:8}}>📍 {[locationLine(d), formatWhen(d.created_at)?`filed ${formatWhen(d.created_at)}`:""].filter(Boolean).join(" · ")}</div>:null}
                   <div style={{background:"#0d0d0d",border:`1px solid ${C.border}`,borderRadius:8,padding:"10px 14px"}}>
                     <div style={{...cTitle,marginBottom:6}}>Inspector's reason</div>
                     <p style={{fontSize:13,color:"#bbb",lineHeight:1.65,whiteSpace:"pre-wrap"}}>{d.reason}</p>
                   </div>
-                  {d.status!=="pending"&&(d.resolution_note||d.reviewed_by_name)&&(
+                  {d.status!=="pending"&&(d.resolution_note||d.reviewed_at)&&(
                     <div style={{marginTop:10,fontSize:12,color:C.dim}}>
-                      <span style={{color:statusColor(d.status),fontWeight:700,textTransform:"capitalize"}}>{d.status}</span>
-                      {d.reviewed_by_name?` by ${d.reviewed_by_name}`:""}{d.reviewed_at?` · ${fmtWhen(d.reviewed_at)}`:""}
+                      {present(d.status)&&<span style={{color:statusColor(d.status),fontWeight:700,textTransform:"capitalize"}}>{d.status}</span>}
+                      {formatWhen(d.reviewed_at)?(present(d.status)?` · ${formatWhen(d.reviewed_at)}`:formatWhen(d.reviewed_at)):""}
                       {d.resolution_note?<div style={{marginTop:4,color:"#999"}}>Note: {d.resolution_note}</div>:null}
                     </div>
                   )}
