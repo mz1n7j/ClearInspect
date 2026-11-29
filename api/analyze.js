@@ -1,4 +1,7 @@
 const crypto = require("crypto");
+const { billingEnabled, hasAccess } = require("../server/billing");
+const { requireUser, requireRole } = require("../server/auth");
+const { toLegacyReportView } = require("../server/privacy/allowlist");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -110,6 +113,8 @@ module.exports = async function handler(req, res) {
   try {
     // ── PARSE MODE ────────────────────────────────────────────
     if (mode === "parse") {
+      const user = await requireUser(req, res, { SB, SK });
+      if (!user) return;
       if (!reportText || reportText.trim().length < 10) {
         return res.status(400).json({ error: "Report text too short." });
       }
@@ -171,7 +176,8 @@ let parsed;
       const profiles = await sbGet(`profiles?id=eq.${userId}&select=*`);
       const profile = profiles[0];
 
-      if (profile?.role === "realtor" || profile?.role === "inspector") {
+      // Paywall applies only when billing is enabled; while free, any authenticated user (token validated above) has access.
+      if (billingEnabled() && (profile?.role === "realtor" || profile?.role === "inspector")) {
         // Paid roles must have an active subscription. ("trial" is grandfathered
         // for any accounts created under the old model.)
         const status = profile.subscription_status;
@@ -488,13 +494,18 @@ ${reportClean}`,
 
     // ── RESEND EMAIL MODE ─────────────────────────────────────
     if (mode === "resend_email") {
+      const user = await requireUser(req, res, { SB, SK });
+      if (!user) return;
       const { reportId: rid, recipientType, recipientEmail } = req.body;
-      const token = (req.headers.authorization||"").replace("Bearer ","");
-      if (!token) return res.status(401).json({ error: "Login required." });
+      if (!rid) return res.status(400).json({ error: "Report ID required." });
 
-      const reports = await sbGet(`inspection_reports?id=eq.${rid}&select=*`);
+      const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(rid)}&select=id,submitted_by,created_at`);
       const report = reports[0];
       if (!report) return res.status(404).json({ error: "Report not found." });
+      const admin = await requireRole(user, ["admin"], { SB, SK });
+      if (admin !== "admin" && report.submitted_by !== user.id) {
+        return res.status(403).json({ error: "FORBIDDEN" });
+      }
 
       const fiveYearsAgo = new Date(Date.now() - 5*365*24*60*60*1000).toISOString();
       if (report.created_at < fiveYearsAgo) {
@@ -510,19 +521,23 @@ ${reportClean}`,
         expires_at: new Date(Date.now() + 5*365*24*60*60*1000).toISOString(),
       });
 
-      return res.status(200).json({ success: true, message: `Email logged for ${recipientEmail}` });
+      return res.status(200).json({ success: true });
     }
 
     // ── SEND PARTY EMAILS (real resend to a report's saved addresses) ──
     if (mode === "send_party_emails") {
-      const token = (req.headers.authorization||"").replace("Bearer ","");
-      if (!token) return res.status(401).json({ error: "Login required." });
+      const user = await requireUser(req, res, { SB, SK });
+      if (!user) return;
       const { reportId: rid } = req.body;
       if (!rid) return res.status(400).json({ error: "Report ID required." });
 
-      const reports = await sbGet(`inspection_reports?id=eq.${rid}&select=*`);
+      const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(rid)}&select=id,submitted_by,buyer_email,seller_email,realtor_email,property_address,inspector_name,analysis_data,created_at`);
       const report = reports[0];
       if (!report) return res.status(404).json({ error: "Report not found." });
+      const admin = await requireRole(user, ["admin"], { SB, SK });
+      if (admin !== "admin" && report.submitted_by !== user.id) {
+        return res.status(403).json({ error: "FORBIDDEN" });
+      }
 
       const a = report.analysis_data || {};
       const targets = [
@@ -548,7 +563,7 @@ ${reportClean}`,
           }).catch(()=>{});
         }
       }
-      return res.status(200).json({ success: true, notified });
+      return res.status(200).json({ success: true, notified, report: toLegacyReportView(report) });
     }
 
     // ── GET REPORTS DASHBOARD ─────────────────────────────────
@@ -557,42 +572,44 @@ ${reportClean}`,
       if (!token) return res.status(401).json({ error: "Login required." });
       const { search, filterYear, filterRisk } = req.body;
 
-      // Identify the viewer so we can mark which reports they're allowed to flag.
+      // SECURITY: the token must be a valid session. Previously an invalid token still returned 100 raw reports.
       let viewerId = null, viewerRole = null;
       try {
         const vr = await fetch(`${SB}/auth/v1/user`, { headers: { "apikey": SK, "Authorization": `Bearer ${token}` } });
-        if (vr.ok) {
-          const ud = await vr.json();
-          viewerId = ud.id;
-          const profs = await sbGet(`profiles?id=eq.${viewerId}&select=role`);
-          viewerRole = profs[0]?.role || null;
-        }
-      } catch (e) { console.error("get_reports viewer lookup failed:", e.message); }
+        if (!vr.ok) return res.status(401).json({ error: "Session expired.", code: "SESSION_EXPIRED" });
+        const ud = await vr.json();
+        if (!ud?.id) return res.status(401).json({ error: "Session expired.", code: "SESSION_EXPIRED" });
+        viewerId = ud.id;
+        const profs = await sbGet(`profiles?id=eq.${viewerId}&select=role`);
+        viewerRole = profs[0]?.role || null;
+      } catch (e) { return res.status(401).json({ error: "Could not verify session." }); }
 
-      let query = "inspection_reports?select=*&order=created_at.desc&limit=100";
+      // Never select=* — only columns needed to compute the allowlisted view and can_flag.
+      const REPORT_COLS = "id,property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,created_at,completed_at,status,submitted_by,year_built,property_type";
+      let query = `inspection_reports?select=${REPORT_COLS}&order=created_at.desc&limit=100`;
       if (filterYear) query += `&report_year=eq.${filterYear}`;
       if (filterRisk) query += `&fraud_risk=eq.${filterRisk}`;
 
       const reports = await sbGet(query);
 
-      let filtered = reports;
+      const view = (r) => {
+        const out = toLegacyReportView(r) || {};
+        out.can_flag = viewerRole === "admin" || (viewerRole === "realtor" && !!viewerId && r.submitted_by === viewerId);
+        return out;
+      };
+      let filtered = reports.map(view);
       if (search) {
-        const s = search.toLowerCase();
-        filtered = reports.filter(r =>
-          r.inspector_name?.toLowerCase().includes(s) ||
-          r.company_name?.toLowerCase().includes(s) ||
-          r.property_address?.toLowerCase().includes(s) ||
-          r.license_no?.toLowerCase().includes(s)
+        const q = String(search).toLowerCase();
+        filtered = filtered.filter(r =>
+          String(r.state||"").toLowerCase().includes(q) ||
+          String(r.city||"").toLowerCase().includes(q) ||
+          String(r.zip3||"").includes(q) ||
+          String(r.public_id||"").toLowerCase().includes(q) ||
+          String(r.inspector_grade||"").toLowerCase() === q
         );
       }
 
-      // Admin may flag any report; a realtor may flag only reports they submitted.
-      const enriched = filtered.map(({ report_photos, ...r }) => ({
-        ...r,
-        can_flag: viewerRole === "admin" || (viewerRole === "realtor" && !!viewerId && r.submitted_by === viewerId),
-      }));
-
-      return res.status(200).json({ reports: enriched, viewerId, viewerRole });
+      return res.status(200).json({ reports: filtered, viewerRole });
     }
 
     // ── DELETE REPORT (admin only) ───────────────────────────
