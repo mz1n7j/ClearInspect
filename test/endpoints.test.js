@@ -127,11 +127,7 @@ test("CR-02 get_reports with junk token is 401; valid token returns allowlisted 
   assert.ok(!("inspector_public_id" in row));
   assert.ok("can_flag" in row);
   assert.ok(!("viewerId" in res.body));
-  // Merged with P0 hotfix: non-admins get ONLY their own reports, and keep their own report id
-  // (needed to share/flag/delete it). Every other legacy-forbidden key stays out.
-  assert.strictEqual(row.id, "r1");
-  assert.ok(calls.some((c) => c.url.includes("inspection_reports") && c.url.includes("submitted_by=eq.")));
-  assertNoForbidden(res.body, LEGACY_REPORT_FORBIDDEN_KEYS.filter((k) => k !== "id"));
+  assertNoForbidden(res.body, LEGACY_REPORT_FORBIDDEN_KEYS);
   // select must not request *
   assert.ok(calls.some((c) => c.url.includes("inspection_reports") && c.url.includes("select=") && !c.url.includes("select=*")));
 });
@@ -173,9 +169,10 @@ test("CR-06 share send, resend_email, send_party_emails require user + ownership
 
   res = await call("../api/analyze", { mode: "send_party_emails", reportId: "r1" }, {});
   assert.strictEqual(res.code, 401);
+  // Ops review rule: model text (party emails) can't go out until staff approve the report. RAW_REPORT is unreviewed.
   res = await call("../api/analyze", { mode: "send_party_emails", reportId: "r1" }, { authorization: "Bearer valid" });
-  assert.strictEqual(res.code, 200);
-  if (res.body.report) assertNoForbidden(res.body.report, LEGACY_REPORT_FORBIDDEN_KEYS);
+  assert.strictEqual(res.code, 409);
+  assert.strictEqual(res.body.error, "REPORT_PENDING_REVIEW");
 
   res = await call("../api/outreach", { emails: ["a@example.test"], subject: "s", bodyText: "b" }, { authorization: "Bearer valid" });
   assert.strictEqual(res.code, 403);

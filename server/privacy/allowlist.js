@@ -65,7 +65,7 @@ const SUBSCRIBER_REPORT_FIELDS = [
   "public_id", "state", "metro", "county", "city", "zip3", "inspection_year",
   "year_built_decade", "property_type", "sqft_band", "trust_score", "balance_score",
   "completeness_score", "technical_score", "objectivity_score",
-  "summary", "findings", "published_at", "methodology_version",
+  "summary", "findings", "completeness_flags", "published_at", "methodology_version",
 ];
 // Legal ruling: fraud_risk, inspector_grade and any fraud-related field, inspector-level score,
 // grade or ranking are STAFF ONLY. They are never part of a subscriber, public, teaser or export view.
@@ -73,6 +73,10 @@ const STAFF_ONLY_KEYS = [
   "fraud_risk", "inspector_grade", "fraudRisk", "inspectorGrade", "redFlags",
   "avg_grade", "ranking", "percentile",
 ];
+// InspectLegal ruling (Document 4): fraud_risk and inspector_grade are STAFF ONLY. They are never in any
+// non-staff serializer (subscriber views, get_reports, share open, teaser, exports).
+const STAFF_ONLY_REPORT_FIELDS = ["inspector_grade", "fraud_risk"];
+const STAFF_REPORT_FIELDS = [...SUBSCRIBER_REPORT_FIELDS, ...STAFF_ONLY_REPORT_FIELDS];
 // inspector_public_id and exact year_built are intentionally absent (identity + quasi-identifier).
 
 const PUBLIC_REPORT_FIELDS = SUBSCRIBER_REPORT_FIELDS; // location rules are the same; public still must not list rows
@@ -82,22 +86,64 @@ const ANALYSIS_FIELDS = [
   "technicalScore", "objectivityScore", "homeAgeContext", "summary", "dealBreakers",
   "notableIssues", "minorObservations", "strengths", "concerns", "biasIndicators",
   "recommendation",
-]; // emailBuyer/emailSeller/emailRealtor deliberately excluded; fraudRisk/inspectorGrade/redFlags are staff-only.
+]; // emailBuyer/emailSeller/emailRealtor deliberately excluded.
+// Staff-only analysis keys (Document 4): grade, fraud risk and fraud "red flags".
+const STAFF_ONLY_ANALYSIS_FIELDS = ["inspectorGrade", "fraudRisk", "redFlags"];
+const STAFF_ANALYSIS_FIELDS = [...ANALYSIS_FIELDS, ...STAFF_ONLY_ANALYSIS_FIELDS];
 
 const FINDING_FIELDS = ["item", "severity", "recommendation", "isCosmeticOverreach", "ageAppropriate"];
+// Nested-key allowlist WITH types: findings are flat objects of short strings / booleans. Anything else
+// (nested objects, arrays, extra keys, non-object items) is dropped, so model output can't smuggle fields.
+const SEVERITIES = new Set(["critical", "major", "moderate", "minor"]);
+const MAX_FINDINGS = 100;
+const shortText = (v, max = 500) => (typeof v === "string" ? v.slice(0, max) : typeof v === "number" ? String(v) : undefined);
+function sanitizeFinding(f) {
+  if (!f || typeof f !== "object" || Array.isArray(f)) return null;
+  const out = {};
+  const item = shortText(f.item, 300);
+  if (!item) return null;
+  out.item = item;
+  const sev = typeof f.severity === "string" ? f.severity.trim().toLowerCase() : "";
+  if (SEVERITIES.has(sev)) out.severity = sev;
+  const rec = shortText(f.recommendation, 500);
+  if (rec) out.recommendation = rec;
+  for (const b of ["isCosmeticOverreach", "ageAppropriate"]) if (typeof f[b] === "boolean") out[b] = f[b];
+  return out;
+}
+const sanitizeFindings = (list) => (Array.isArray(list) ? list.slice(0, MAX_FINDINGS).map(sanitizeFinding).filter(Boolean) : undefined);
+const sanitizeStrings = (list, max = 300) => (Array.isArray(list) ? list.slice(0, MAX_FINDINGS).filter((x) => typeof x === "string").map((x) => x.slice(0, max)) : undefined);
+const SCORE_KEYS = ["trustScore", "balanceScore", "completenessScore", "technicalScore", "objectivityScore"];
+const STRING_LIST_KEYS = ["strengths", "concerns", "biasIndicators", "redFlags"];
+const TEXT_KEYS = ["homeAgeContext", "summary", "recommendation", "inspectorGrade", "fraudRisk", "emailBuyer", "emailSeller", "emailRealtor"];
+
+// Neutral report completeness flags (Document 4 §4.2): counts per finding category only. No letter grade,
+// no ranking, no "High"/"Low" label. Only emitted on records whose group meets k (see kMet).
+function completenessFlags(analysis) {
+  const a = analysis || {};
+  const n = (k) => (Array.isArray(a[k]) ? a[k].length : 0);
+  return { deal_breakers: n("dealBreakers"), notable_issues: n("notableIssues"), minor_observations: n("minorObservations") };
+}
+const kMet = (opts) => !!opts && Number.isFinite(Number(opts.groupSize)) && Number(opts.groupSize) >= LOCATION_K_MIN;
+// If a caller passes a group size, it is enforced: records in groups smaller than k are suppressed (null).
+const kSuppressed = (opts) => !!opts && opts.groupSize !== undefined && !kMet(opts);
 
 function toPublicReport(row, opts) {
-  // Alias of the subscriber allowlist. Do not ship this to logged-out clients (no per-report public pages).
-  if (!row) return null;
-  const out = pick(row, SUBSCRIBER_REPORT_FIELDS);
-  if (Array.isArray(out.findings)) out.findings = out.findings.map((f) => pick(f, FINDING_FIELDS));
+  // Subscriber allowlist. Do not ship this to logged-out clients (no per-report public pages).
+  if (!row || kSuppressed(opts)) return null;
+  const out = pick(row, opts && opts.staff ? STAFF_REPORT_FIELDS : SUBSCRIBER_REPORT_FIELDS);
+  if (!kMet(opts)) delete out.completeness_flags;
+  if (out.findings !== undefined) out.findings = sanitizeFindings(out.findings) || [];
   return out;
 }
 
-function toPublicAnalysis(a) {
-  const out = pick(a || {}, ANALYSIS_FIELDS);
-  for (const k of ["dealBreakers", "notableIssues", "minorObservations"]) {
-    if (Array.isArray(out[k])) out[k] = out[k].map((f) => pick(f, FINDING_FIELDS));
+function toPublicAnalysis(a, opts = {}) {
+  const src = a && typeof a === "object" && !Array.isArray(a) ? a : {};
+  const out = pick(src, opts.staff ? STAFF_ANALYSIS_FIELDS : ANALYSIS_FIELDS);
+  for (const k of Object.keys(out)) {
+    if (k === "dealBreakers" || k === "notableIssues" || k === "minorObservations") out[k] = sanitizeFindings(out[k]) || [];
+    else if (STRING_LIST_KEYS.includes(k)) out[k] = sanitizeStrings(out[k]) || [];
+    else if (SCORE_KEYS.includes(k)) { const n = Number(out[k]); if (Number.isFinite(n) && out[k] !== "" && out[k] !== null) out[k] = Math.max(0, Math.min(100, Math.round(n))); else delete out[k]; }
+    else if (TEXT_KEYS.includes(k)) { const t = shortText(out[k], 2000); if (t === undefined) delete out[k]; else out[k] = t; }
   }
   return out;
 }
@@ -107,12 +153,20 @@ function toPublicAnalysis(a) {
 const PUBLIC_INSPECTOR_FIELDS = [];
 const toPublicInspector = (_row) => null;
 
-const TEASER_FIELDS = ["public_id", "state", "metro", "county", "city", "zip3", "inspection_year", "trust_score"];
+// Teaser (logged-out marketing preview). Legal: teaser data must be FICTIONAL, with no fraud field, no grade
+// and no "High" label. The frontend should use FICTIONAL_TEASER_RECORDS; toTeaser() exists only for a future
+// aggregate teaser and emits neutral, k-gated fields (null when the group is smaller than k).
+const TEASER_FIELDS = ["state", "metro", "county", "city", "zip3", "inspection_year", "completeness_flags"];
 function toTeaser(row, opts) {
-  if (!row) return null;
+  if (!row || !kMet(opts)) return null;
   const view = toLegacyReportView(row, opts);
   return view ? pick(view, TEASER_FIELDS) : null;
 }
+const FICTIONAL_TEASER_RECORDS = Object.freeze([
+  { fictional: true, state: "TX", inspection_year: 2026, year_built_decade: "1990s", property_type: "Single family", completeness_flags: { deal_breakers: 1, notable_issues: 4, minor_observations: 9 } },
+  { fictional: true, state: "TX", inspection_year: 2026, year_built_decade: "2010s", property_type: "Townhome", completeness_flags: { deal_breakers: 0, notable_issues: 2, minor_observations: 6 } },
+  { fictional: true, state: "TX", inspection_year: 2025, year_built_decade: "1970s", property_type: "Single family", completeness_flags: { deal_breakers: 2, notable_issues: 5, minor_observations: 12 } },
+]);
 
 // Parse a legacy property_address into candidate tokens. Never returns the street.
 // ZIP5 may be present on the input; only ZIP3 is extracted, and coarsenLocation decides whether to emit it.
@@ -159,10 +213,10 @@ function toLegacyReportView(row, opts = {}) {
     city: row.city || parsed.city,
     zip3: row.zip3 || parsed.zip3,
   }, opts);
-  const analysis = toPublicAnalysis(row.analysis_data || row.analysis || {});
+  const analysis = toPublicAnalysis(row.analysis_data || row.analysis || {}, { staff: !!opts.staff });
   const findings = [];
   for (const k of ["dealBreakers", "notableIssues", "minorObservations"]) {
-    if (Array.isArray(analysis[k])) findings.push(...analysis[k].map((f) => pick(f, FINDING_FIELDS)));
+    if (Array.isArray(analysis[k])) findings.push(...analysis[k]); // already sanitized by toPublicAnalysis
   }
   const yearRaw = row.inspection_year || row.report_year || (row.inspection_date && String(row.inspection_date).slice(0, 4));
   const mapped = {
@@ -177,12 +231,15 @@ function toLegacyReportView(row, opts = {}) {
     completeness_score: row.completeness_score,
     technical_score: row.technical_score,
     objectivity_score: row.objectivity_score,
+    ...(opts.staff ? { inspector_grade: row.inspector_grade, fraud_risk: row.fraud_risk } : {}),
     summary: analysis.summary || row.summary,
     findings: findings.length ? findings : undefined,
+    completeness_flags: kMet(opts) && Object.keys(analysis).length ? completenessFlags(analysis) : undefined,
     published_at: row.published_at || row.completed_at,
     methodology_version: row.methodology_version,
   };
-  const out = toPublicReport(mapped, opts) || {};
+  // toLegacyReportView is a field mapper; k suppression of whole records is the caller's job (server/privacy/kgate.js).
+  const out = toPublicReport(mapped, { ...opts, groupSize: undefined, ...(kMet(opts) ? { groupSize: opts.groupSize } : {}) }) || {};
   if (analysis && Object.keys(analysis).length) out.analysis = analysis;
   return out;
 }
@@ -194,10 +251,12 @@ module.exports = {
   toPublicReport, toPublicAnalysis, toPublicInspector, toTeaser,
   toLegacyReportView, toPublicReportList,
   coarsenLocation, parseCoarseLocation, lookupPopulation, decadeLabel,
+  completenessFlags, kMet, FICTIONAL_TEASER_RECORDS,
+  STAFF_ONLY_REPORT_FIELDS, STAFF_REPORT_FIELDS, STAFF_ONLY_ANALYSIS_FIELDS, STAFF_ANALYSIS_FIELDS,
   LOCATION_K_MIN, LOCATION_POP_MIN,
   LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS,
   TEASER_FIELDS, PUBLIC_REPORT_FIELDS, SUBSCRIBER_REPORT_FIELDS,
-  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS,
+  PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS, FINDING_FIELDS, sanitizeFinding,
 };
 // Back-compat alias used by older tests / comments
 module.exports.coarseLocation = parseCoarseLocation;
