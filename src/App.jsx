@@ -3,8 +3,7 @@ import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED } from
 import { formatCityState, locationGroupKey, reportLabel, present, locationLine } from "./privacyDisplay";
 
 // Staff catalog (grades/risk), rankings, and disputes. Loaded only after a
-// server-verified staff check. There is no /api/auth me endpoint today, so
-// isStaff is always false and this chunk is never fetched at runtime.
+// server-verified staff check via POST /api/auth {action:"me"}.
 const StaffViews = lazy(() => import("./staffViews"));
 
 const ANALYSIS_PAUSED_MSG = "AI analysis is paused while we complete a privacy review";
@@ -22,24 +21,77 @@ function AnalysisPausedNotice(){
 }
 
 const genId = () => Math.random().toString(36).slice(2,10);
-const getSession = () => { try { return JSON.parse(localStorage.getItem("it_s")||"null"); } catch { return null; } };
-const saveSession = s => localStorage.setItem("it_s", JSON.stringify(s));
+function stripStoredRole(profile){
+  if(!profile||typeof profile!=="object")return profile||null;
+  const next={...profile};
+  delete next.role;
+  return next;
+}
+function sanitizeSession(s){
+  if(!s||typeof s!=="object")return s;
+  if(!s.profile)return s;
+  return {...s, profile:stripStoredRole(s.profile)};
+}
+const getSession = () => {
+  try {
+    const s=JSON.parse(localStorage.getItem("it_s")||"null");
+    if(!s||typeof s!=="object")return s;
+    if(s.profile&&Object.prototype.hasOwnProperty.call(s.profile,"role")){
+      const next=sanitizeSession(s);
+      try{localStorage.setItem("it_s",JSON.stringify(next));}catch{}
+      return next;
+    }
+    return s;
+  } catch { return null; }
+};
+const saveSession = s => {
+  const next=sanitizeSession(s);
+  localStorage.setItem("it_s", JSON.stringify(next));
+  return next;
+};
 const clearSession = () => localStorage.removeItem("it_s");
+
+/** Server role from POST /api/auth {action:"me"}. Fail closed: only a 200
+ *  body with a string role is accepted. Never throws. */
+async function fetchServerRole(token){
+  if(!token)return {status:"no_token", role:null, unauthorized:false};
+  try{
+    const res=await fetch("/api/auth",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Authorization":`Bearer ${token}`},
+      body:JSON.stringify({action:"me"}),
+    });
+    if(res.status===401)return {status:"unauthorized", role:null, unauthorized:true};
+    if(!res.ok)return {status:"http_"+res.status, role:null, unauthorized:false};
+    const data=await res.json().catch(()=>null);
+    if(!data||typeof data!=="object"||Array.isArray(data))return {status:"malformed", role:null, unauthorized:false};
+    if(data.role==null)return {status:"ok", role:null, unauthorized:false};
+    if(typeof data.role!=="string")return {status:"malformed", role:null, unauthorized:false};
+    return {status:"ok", role:data.role, unauthorized:false};
+  }catch{
+    return {status:"network", role:null, unauthorized:false};
+  }
+}
 const fmt = d => new Date(d).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"});
 
 /** City and state only. Never returns a street, house number, or ZIP. */
 
 
-/** Keep findings and numeric sub-scores. Letter grade and risk keys stay out of the public analysis object. */
+/** Keep findings and factual completeness fields. Letter grade, risk, and 0-100 score keys stay out of the public analysis object. */
 function publicAnalysis(a, r){
   a=a&&typeof a==="object"?a:{};
   r=r&&typeof r==="object"?r:{};
   return {
-    trustScore:a.trustScore??r.trust_score??null,
-    balanceScore:a.balanceScore??r.balance_score??null,
-    completenessScore:a.completenessScore??null,
-    technicalScore:a.technicalScore??null,
-    objectivityScore:a.objectivityScore??null,
+    sectionsNotAddressed:a.sectionsNotAddressed??a.sections_not_addressed??null,
+    missingSections:a.missingSections??a.missing_sections??null,
+    standardSections:a.standardSections??a.standard_sections??null,
+    totalSections:a.totalSections??a.total_sections??null,
+    sectionCoverage:a.sectionCoverage??a.section_coverage??null,
+    itemsNotTested:a.itemsNotTested??a.items_not_tested??null,
+    systemsNotTested:a.systemsNotTested??a.systems_not_tested??null,
+    standardSystems:a.standardSystems??a.standard_systems??null,
+    systemsCount:a.systemsCount??a.systems_count??null,
+    technicalFlags:a.technicalFlags??a.technical_flags??null,
     summary:a.summary||"",
     dealBreakers:a.dealBreakers||[],
     notableIssues:a.notableIssues||[],
@@ -81,29 +133,55 @@ function Spinner({lg}) {
 
 const CONTACT_EMAIL = "inspectortrustfeedback@gmail.com";
 
-function BalanceBar({score=50}) {
-  const pct = Math.max(0,Math.min(100,score));
-  const balanced = pct>=35&&pct<=65;
-  const color = balanced?C.green:C.red;
-  const lbl2 = balanced?"BALANCED":pct<35?"BUYER-BIASED":"SELLER-BIASED";
+/** Factual section/system counts only. Never derived from 0-100 scores. */
+function firstPresent(obj, keys){
+  for(const k of keys){ if(obj[k]!=null) return obj[k]; }
+  return undefined;
+}
+function countPair(missing, total){
+  let labels=null;
+  if(Array.isArray(missing)){ labels=missing; missing=missing.length; }
+  const totalN=typeof total==="number"?total:Number(total);
+  const missingN=typeof missing==="number"?missing:Number(missing);
+  if(!Number.isFinite(totalN)||totalN<=0||!Number.isFinite(missingN)||missingN<0) return null;
+  return {missing:missingN,total:totalN,labels};
+}
+function completenessFacts(a){
+  if(!a||typeof a!=="object") return null;
+  const cov=a.sectionCoverage||a.section_coverage||null;
+  let missing=firstPresent(a,["sectionsNotAddressed","sections_not_addressed","missingSections","missing_sections","unaddressedSections"]);
+  let total=firstPresent(a,["standardSections","standard_sections","totalSections","total_sections","sectionCount","section_count"]);
+  if(cov&&typeof cov==="object"&&!Array.isArray(cov)){
+    if(total==null) total=cov.total??cov.standard??cov.m;
+    if(missing==null){
+      if(Array.isArray(cov.missing)||Array.isArray(cov.notAddressed)) missing=cov.missing||cov.notAddressed;
+      else if(typeof cov.missing==="number") missing=cov.missing;
+      else if(typeof cov.addressed==="number"&&typeof (cov.total??cov.standard)==="number") missing=(cov.total??cov.standard)-cov.addressed;
+    }
+  }
+  return countPair(missing,total);
+}
+function technicalRigorFacts(a){
+  if(!a||typeof a!=="object") return null;
+  const missing=firstPresent(a,["itemsNotTested","items_not_tested","systemsNotTested","systems_not_tested","technicalFlags","technical_flags"]);
+  const total=firstPresent(a,["standardSystems","standard_systems","systemsCount","systems_count"]);
+  return countPair(missing,total);
+}
+function ReportCompletenessFlags({analysis, compact}){
+  const c=completenessFacts(analysis);
+  const t=technicalRigorFacts(analysis);
+  if(!c&&!t) return null;
+  const line=(n,m,noun)=>`${n} of ${m} standard ${noun} not addressed`;
+  if(compact){
+    return <div style={{color:C.blue,fontSize:12,marginTop:8}}>{c?line(c.missing,c.total,"sections"):line(t.missing,t.total,"systems")}</div>;
+  }
   return (
-    <div style={{width:"100%"}}>
-      <div style={{position:"relative",height:10,borderRadius:99,background:`linear-gradient(to right,${C.red} 0%,${C.gold} 30%,${C.green} 45%,${C.green} 55%,${C.gold} 70%,${C.red} 100%)`}}>
-        <div style={{position:"absolute",top:"50%",left:`${pct}%`,transform:"translate(-50%,-50%)",width:18,height:18,borderRadius:"50%",background:color,border:`2.5px solid ${C.base}`,boxShadow:"0 1px 5px rgba(0,0,0,0.6)",transition:"left 0.7s ease"}}/>
-      </div>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:9}}>
-        <span style={{fontSize:10.5,color:"#8a8a8a",fontFamily:"monospace"}}>◄ Buyer-biased</span>
-        <span style={{...tag(color),fontSize:10}}>{lbl2}</span>
-        <span style={{fontSize:10.5,color:"#8a8a8a",fontFamily:"monospace"}}>Seller-biased ►</span>
-      </div>
+    <div style={card}>
+      <div style={cTitle}>Report completeness</div>
+      {c&&<p style={{fontSize:14,color:"#ccc",marginBottom:t?10:0}}>{line(c.missing,c.total,"sections")}</p>}
+      {t&&<p style={{fontSize:14,color:"#ccc"}}>{t.missing} of {t.total} standard systems not tested</p>}
     </div>
   );
-}
-
-function ScoreBadge({score}) {
-  const color = score>=80?C.green:score>=55?C.gold:C.red;
-  const l = score>=80?"TRUSTED":score>=55?"REVIEW":"FLAGGED";
-  return <span style={{display:"inline-flex",alignItems:"center",gap:6,...tag(color),padding:"5px 12px"}}><span style={{width:7,height:7,borderRadius:"50%",background:color,display:"inline-block"}}/>{l} · {score}/100</span>;
 }
 
 function StepIndicator({step}) {
@@ -227,10 +305,8 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
       }
       if(!res.ok||!data.url){setError(data.error||"Could not start checkout.");setLoading(false);return;}
       persistPrefs();
-      // Known issue: this paid path stores the password in sessionStorage across
-      // the Stripe redirect (it_pending_signup). Do not re-enable payments until
-      // this handoff is replaced with a safer approach. Never used when payments are off.
-      sessionStorage.setItem("it_pending_signup",JSON.stringify({email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber}));
+      // Do not store the password (or a pending-signup blob) across the Stripe
+      // redirect. After checkout the user signs in again.
       window.location.href=data.url;
     } catch(e){setError("Network error: "+e.message);}
     finally{setLoading(false);}
@@ -274,7 +350,7 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
             </div>
           </div>}
           {!PAYMENTS_ENABLED&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>Free during early access — no charges. Help us build the community and collect anonymized inspection data.</p></div>}
-          {PAYMENTS_ENABLED&&(form.role==="buyer"||form.role==="seller")&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>$5 / year — browse all reports & inspector Balance Scores</p></div>}
+          {PAYMENTS_ENABLED&&(form.role==="buyer"||form.role==="seller")&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>$5 / year — browse reports and completeness flags</p></div>}
         </>}
         {tab==="signup"&&<label style={{display:"flex",alignItems:"flex-start",gap:8,fontSize:12,color:C.dim,marginBottom:12,marginTop:4,cursor:"pointer",lineHeight:1.5}}>
           <input type="checkbox" checked={agreed} onChange={e=>setAgreed(e.target.checked)} style={{accentColor:C.gold,width:15,height:15,cursor:"pointer",marginTop:1,flexShrink:0}}/>
@@ -289,11 +365,11 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
   );
 }
 
-function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
+function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange,serverRole,isAdmin}) {
   const [loading,setLoading]=useState(false);
   const trialStart=profile?.trial_started_at?new Date(profile.trial_started_at):null;
   const daysLeft=trialStart?Math.max(0,14-Math.floor((Date.now()-trialStart)/86400000)):null;
-  const isPaidUploader=profile?.role==="realtor"||profile?.role==="inspector";
+  const isPaidUploader=serverRole==="realtor"||serverRole==="inspector";
   const [planInterval,setPlanInterval]=useState("yearly");
   const status=profile?.subscription_status;
   const statusColor=status==="active"?C.green:status==="trial"?C.gold:status==="canceling"?C.gold:C.red;
@@ -327,14 +403,14 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
       <div style={{display:"grid",gap:14}}>
         <div style={card}>
           <div style={cTitle}>Profile</div>
-          {[["Name",profile?.name],["Email",profile?.email],["Role",profile?.role],["License",profile?.license_number||"N/A"]].map(([l,v])=>(
+          {[["Name",profile?.name],["Email",profile?.email],...(serverRole?[["Role",serverRole]]:[]),["License",profile?.license_number||"N/A"]].map(([l,v])=>(
             <div key={l} style={{marginBottom:12}}>
               <div style={{color:C.dim,fontSize:11,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:2}}>{l}</div>
               <div style={{fontSize:14,textTransform:l==="Role"?"capitalize":"none"}}>{v}</div>
             </div>
           ))}
         </div>
-        {profile?.role==="admin"&&<div style={{...card,border:`1px solid ${C.purple}55`}}>
+        {isAdmin&&<div style={{...card,border:`1px solid ${C.purple}55`}}>
           <div style={{...cTitle,color:C.purple}}>Admin · View as role (testing)</div>
           <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:14}}>Preview the app exactly as each role sees it — navigation, the inspection template, and role-gated features all switch to match. You stay an admin underneath, so your admin controls and permissions are unaffected.</p>
           <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:8}}>
@@ -489,9 +565,7 @@ function ReportsDashboard({session,showToast}) {
   const q=(search||"").toLowerCase().trim();
   const searched=q?reports.filter(r=>locMatch(r,q)):reports;
   const displayedReports =
-    tileFilter==="buyer" ? searched.filter(r=>r.balance_score&&r.balance_score<35)
-    : tileFilter==="seller" ? searched.filter(r=>r.balance_score!==undefined&&r.balance_score>65)
-    : tileFilter==="analyzing" ? searched.filter(r=>r.status!=="complete")
+    tileFilter==="analyzing" ? searched.filter(r=>r.status!=="complete")
     : searched;
 
   if(selected){
@@ -508,10 +582,10 @@ function ReportsDashboard({session,showToast}) {
               {locationLine(selected,selected.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,selected.created_at,"Location withheld")}</p>}
             </div>
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
-              {a.trustScore&&<ScoreBadge score={a.trustScore}/>}
+              <ReportCompletenessFlags analysis={a} compact/>
             </div>
           </div>
-          {a.balanceScore!==undefined&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
+          
         </div>
 
         {a.summary&&<div style={{...card,marginBottom:14}}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>}
@@ -609,8 +683,6 @@ function ReportsDashboard({session,showToast}) {
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:20}}>
         {[
           {n:reports.length,l:"Total Reports",k:null},
-          {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Buyer-Biased",c:C.gold,k:"buyer"},
-          {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Seller-Biased",c:C.purple,k:"seller"},
           {n:reports.filter(r=>r.status!=="complete").length,l:"Analyzing",c:C.blue,k:"analyzing"},
         ].map(s=>{
           const active=tileFilter===s.k;
@@ -631,7 +703,7 @@ function ReportsDashboard({session,showToast}) {
       </div>
 
       {tileFilter&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,fontSize:12,color:C.dim}}>
-        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"Analyzing"}</b></span>
+        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{"Analyzing"}</b></span>
         <button onClick={()=>setTileFilter(null)} style={{background:"none",border:`1px solid ${C.border2}`,color:C.muted,fontSize:11,cursor:"pointer",padding:"2px 10px",borderRadius:5,fontFamily:"inherit"}}>Clear ✕</button>
       </div>}
 
@@ -664,11 +736,11 @@ function ReportsDashboard({session,showToast}) {
                     {locationLine(r,r.created_at,"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,r.created_at,"Location withheld")}</div>}
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-                    {r.trust_score&&<ScoreBadge score={r.trust_score}/>}
+                    {completenessFacts(r.analysis_data||{})&&<ReportCompletenessFlags analysis={r.analysis_data||{}} compact/>}
                     <span style={{color:r.status==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.status==="complete"?"✓ Complete":"⋯ Analyzing"}</span>
                   </div>
                 </div>
-                {r.balance_score!==undefined&&<div style={{marginTop:10}}><BalanceBar score={r.balance_score}/></div>}
+                
                 {a.summary&&<p style={{color:"#666",fontSize:12,marginTop:10,lineHeight:1.6,display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical",overflow:"hidden"}}>{a.summary}</p>}
               </div>
             );
@@ -691,7 +763,7 @@ function Disclaimer() {
           <a href={`mailto:${CONTACT_EMAIL}`} style={{color:"#6a6a6a",fontSize:12,textDecoration:"none"}}>Questions or feedback? {CONTACT_EMAIL}</a>
         </div>
         <p style={{color:"#2a2a2a",fontSize:10,fontFamily:"monospace",lineHeight:1.8}}>
-          <span style={{color:"#3a3a3a",fontWeight:700}}>AI-GENERATED ANALYSIS DISCLOSURE:</span>{" "}All inspector scores, Balance Scores, report completeness flags, and summaries are generated by artificial intelligence based solely on submitted inspection report content. These assessments represent automated, opinion-based analysis and do not constitute verified facts, legal findings, background check results, or official determinations by any licensing board or regulatory authority. Users should independently verify all information before making real estate or financial decisions. Buyer/seller email addresses are not publicly exposed — they are gated behind login per CAN-SPAM and privacy guidelines. © {new Date().getFullYear()} InspectorTrust. <a href="?view=terms" style={{color:"#5a5a5a",textDecoration:"underline"}}>Terms &amp; Conditions</a>
+          <span style={{color:"#3a3a3a",fontWeight:700}}>AI-GENERATED ANALYSIS DISCLOSURE:</span>{" "}Report-level summaries and report completeness flags are generated by artificial intelligence based solely on submitted inspection report content. These outputs describe the content of a submitted document only. They are not ratings of any inspector, and they do not constitute verified facts, legal findings, background check results, or official determinations by any licensing board or regulatory authority. Users should independently verify all information before making real estate or financial decisions. Buyer/seller email addresses are not publicly exposed — they are gated behind login per CAN-SPAM and privacy guidelines. © {new Date().getFullYear()} InspectorTrust. <a href="?view=terms" style={{color:"#5a5a5a",textDecoration:"underline"}}>Terms &amp; Conditions</a>
         </p>
       </div>
     </div>
@@ -702,15 +774,15 @@ function Disclaimer() {
 function TermsPage() {
   const sections=[
     ["1. Acceptance of Terms","By accessing or using InspectorTrust (the \"Service\"), creating an account, or submitting any content, you agree to these Terms & Conditions and the disclaimers below. If you do not agree, do not use the Service."],
-    ["2. Nature of the Service; AI-Generated Opinions","InspectorTrust uses automated artificial-intelligence systems to analyze inspection-report content submitted by users and to generate scores, Balance Scores, letter grades, report completeness flags, rankings, and written summaries. All such outputs are automated, algorithmically generated opinions and commentary. They are NOT statements of fact, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board, government authority, or the operator of the Service. The operator does not personally review, author, endorse, or vouch for any individual rating and makes no human determination about any inspector or report."],
+    ["2. Nature of the Service; AI-Generated Analysis","Inspector Trust uses automated artificial-intelligence tools to analyze inspection-report content that users submit and to produce report-level summaries and report completeness flags (for example, whether a report addresses a particular system or section). These outputs describe the content of a submitted document only. They are not ratings of any inspector, and they are not statements of fact about any person, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board or government authority. AI outputs can be incomplete or wrong. Our staff may review outputs for quality, but that review does not verify the underlying inspection. We do not publish scores, grades, rankings or risk labels about individual inspectors. If we ever offer inspector-level features, we will update these Terms before doing so."],
     ["3. No Professional Advice","The Service does not provide legal, financial, real-estate, engineering, or professional home-inspection advice. All outputs are informational only. You must independently verify all information and consult qualified professionals before making any decision. Any reliance on the Service or its outputs is at your sole risk."],
     ["4. Disclaimer of Warranties","THE SERVICE AND ALL CONTENT ARE PROVIDED \"AS IS\" AND \"AS AVAILABLE,\" WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, RELIABILITY, AND NON-INFRINGEMENT. THE OPERATOR DOES NOT WARRANT THAT OUTPUTS ARE CORRECT OR COMPLETE OR THAT THE SERVICE WILL BE UNINTERRUPTED OR ERROR-FREE."],
     ["5. Limitation of Liability","TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE OPERATOR AND ITS OWNERS, MEMBERS, OFFICERS, EMPLOYEES, CONTRACTORS, AND AFFILIATES SHALL NOT BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, OR PUNITIVE DAMAGES, OR FOR ANY LOSS OF PROFITS, DATA, GOODWILL, OR REPUTATION, ARISING OUT OF OR RELATED TO THE SERVICE OR ANY AI-GENERATED OUTPUT, WHETHER BASED IN CONTRACT, TORT (INCLUDING NEGLIGENCE), DEFAMATION, OR ANY OTHER THEORY, EVEN IF ADVISED OF THE POSSIBILITY. THE OPERATOR'S TOTAL AGGREGATE LIABILITY FOR ALL CLAIMS SHALL NOT EXCEED THE GREATER OF (A) THE TOTAL FEES YOU PAID IN THE TWELVE (12) MONTHS PRECEDING THE CLAIM, OR (B) ONE HUNDRED U.S. DOLLARS ($100)."],
     ["6. Assumption of Risk and Release","You acknowledge that AI outputs may be inaccurate, incomplete, or disputed, and you assume all risk arising from your use of and reliance on them. To the fullest extent permitted by law, you release and discharge the operator and its owners and affiliates from any and all claims, demands, and damages arising out of or connected with the Service or its outputs."],
     ["7. Indemnification","You agree to defend, indemnify, and hold harmless the operator and its owners, members, officers, employees, and affiliates from and against any claims, liabilities, damages, losses, and expenses (including reasonable attorneys' fees) arising from your use of the Service, any content you submit, your violation of these Terms, or your violation of any law or third-party right."],
     ["8. User-Submitted Content","You are solely responsible for any inspection reports, addresses, names, emails, or other content you submit, and you represent and warrant that you have the right to submit it and that it is accurate. The operator does not verify the truth of submitted content and is not responsible for it. AI outputs are derived solely from content submitted by users."],
-    ["9. Ratings, Commentary, and Corrections","Scores, grades, and commentary are statements of opinion based on the documents submitted to the Service. If you are an inspector or other party who believes an output is inaccurate, your exclusive remedy is to submit a correction request through the Service, which the operator may review and act upon at its sole discretion."],
-    ["10. Informational Purpose","The Service and its outputs are provided for general informational purposes. Nothing in the Service is intended to assert as fact that any person engaged in wrongdoing; ratings reflect automated analysis of submitted documents only."],
+    ["9. Report Analysis, Corrections, and Takedown",`Report summaries and completeness flags reflect only the documents submitted to the Service. If you are an inspector, property owner, or anyone named or identifiable in content on the Service and you believe it is inaccurate, identifies you, or should be removed, you can request a correction or takedown at ${CONTACT_EMAIL}. We aim to acknowledge requests within 2 business days and to decide within 10 business days, and we may hide disputed content while we review it. Using this process does not limit any rights you have under law.`],
+    ["10. Informational Purpose","The Service and its outputs are provided for general informational purposes. Nothing in the Service is intended to assert as fact that any person engaged in wrongdoing; report summaries and completeness flags reflect automated analysis of submitted documents only."],
     ["11. Eligibility and Accounts","You must be at least 18 years old and provide accurate registration information. You are responsible for activity under your account and for safeguarding your credentials."],
     ["12. Subscriptions and Payments","Paid subscriptions renew automatically until cancelled. You may cancel at any time; cancellation takes effect at the end of the then-current billing period. Except where required by law, fees already paid are non-refundable."],
     ["13. Dispute Resolution; Arbitration, Class-Action Waiver, and Attorneys' Fees","Any dispute arising out of or relating to these Terms or the Service shall be resolved by binding individual arbitration. You and the operator each waive any right to a jury trial and to participate in any class, collective, or representative action. In any arbitration, suit, or other proceeding arising out of or relating to these Terms or the Service, the prevailing party shall be entitled to recover its reasonable attorneys' fees, costs, and expenses from the non-prevailing party, to the fullest extent permitted by law."],
@@ -723,7 +795,7 @@ function TermsPage() {
   return (
     <div style={{maxWidth:760,margin:"0 auto"}}>
       <h2 style={{fontSize:26,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>Terms &amp; Conditions</h2>
-      <p style={{color:C.dim,fontSize:13,marginBottom:24}}>Last updated June 4, 2026. By creating an account you agree to these Terms.</p>
+      <p style={{color:C.dim,fontSize:13,marginBottom:24}}>Last updated November 28, 2026. By creating an account you agree to these Terms.</p>
       {sections.map(([h,body])=>(
         <div key={h} style={{marginBottom:20}}>
           <h3 style={{fontSize:15,fontWeight:700,color:"#fff",marginBottom:6}}>{h}</h3>
@@ -735,7 +807,7 @@ function TermsPage() {
 }
 
 // ── TERMS ACCEPTANCE GATE (existing users must accept on next login) ──
-const TERMS_VERSION = "1.0";
+const TERMS_VERSION = "1.1";
 function TermsGate({token, view, onAccepted, onSignOut, showToast}) {
   const [agreed,setAgreed]=useState(false);
   const [loading,setLoading]=useState(false);
@@ -883,43 +955,42 @@ function AdminMetricsView({session, showToast}) {
 }
 
 // ── ADMIN OUTREACH (invite + gather feedback by role) ──────────
-function AdminOutreachView({session, showToast}) {
+function AdminOutreachView({session, showToast, isAdmin}) {
   const me=((session?.profile?.name||"").trim().split(/\s+/)[0])||"Ryan";
-  const isAdmin=session?.profile?.role==="admin";
   const FOUNDER={
     inspector:{
       subject:"Help shape a fair inspection platform — built for inspectors, not against them",
-      body:`Hi there,\n\nMy name is ${me}, and I'm building something called InspectorTrust — a platform meant to bring more transparency to home inspections. Inspectors get an objective Trust Score and a Balance Score based on their reports, buyers and sellers get clear, plain-English summaries of what a report actually means, and there's a public registry so the whole process is less of a black box.\n\nHere's the honest part: I'm not a home inspector. You are. That's exactly why I'm reaching out before any of this is set in stone.\n\nI want the scoring to reward thorough, honest inspectors — and to never punish someone for being detailed or for making a tough but correct call. I'd genuinely value your eyes on how inspectors are evaluated: what's fair, what isn't, and where something might feel biased or just plain wrong to someone who does this work every day.\n\nIf you're open to it, I'd love for you to take a look, join early, and tell me where I'm getting it wrong. Your expertise matters far more here than mine does, and I'd rather get the fairness right than rush it.\n\nThank you for considering it.`,
+      body:`Hi there,\n\nMy name is ${me}, and I'm building something called InspectorTrust — a platform meant to bring more transparency to home inspections. The platform produces report-level summaries and completeness flags from submitted reports — for example, whether a particular system or section was addressed — so buyers and sellers can see what a report actually covered. These are not ratings of any inspector.\n\nHere's the honest part: I'm not a home inspector. You are. That's exactly why I'm reaching out before any of this is set in stone.\n\nI want the reviews to fairly describe what a report covered — and never treat thoroughness, or a tough but correct call, as a problem. I'd genuinely value your eyes on how the summaries and completeness flags are written: what's fair, what isn't, and where something might feel off to someone who does this work every day.\n\nIf you're open to it, I'd love for you to take a look, join early, and tell me where I'm getting it wrong. Your expertise matters far more here than mine does, and I'd rather get the fairness right than rush it.\n\nThank you for considering it.`,
     },
     realtor:{
       subject:"A home-inspection transparency tool — I'd value a realtor's honest read",
-      body:`Hi there,\n\nMy name is ${me}, and I'm building InspectorTrust — a platform meant to bring more transparency to home inspections. Inspectors get an objective Trust Score and a Balance Score from their reports, buyers and sellers get clear, plain-English summaries of what those reports actually mean, and a public registry makes the whole process less of a black box.\n\nI'm reaching out because you sit between buyers, sellers, and inspectors every day, and you understand those dynamics far better than I do.\n\nMy goal is for this to help your clients trust the inspection process without unfairly favoring any side of the deal. I'd really value your honest read on whether it feels balanced — and where it might unintentionally tilt for or against buyers, sellers, or inspectors.\n\nIf you're willing, take a look, join early, and tell me where I'm getting it wrong. I'd rather hear hard feedback now and get the fairness right than rush it.\n\nThank you for considering it.`,
+      body:`Hi there,\n\nMy name is ${me}, and I'm building InspectorTrust — a platform meant to bring more transparency to home inspections. The platform produces report-level summaries and completeness flags from submitted reports, so buyers and sellers can see what a report actually covered. These are not ratings of any inspector.\n\nI'm reaching out because you sit between buyers, sellers, and inspectors every day, and you understand those dynamics far better than I do.\n\nMy goal is for this to help your clients trust the inspection process without unfairly favoring any side of the deal. I'd really value your honest read on whether the summaries and completeness flags are actually useful — and where they might be unclear or unhelpful for buyers, sellers, or inspectors.\n\nIf you're willing, take a look, join early, and tell me where I'm getting it wrong. I'd rather hear hard feedback now and get the fairness right than rush it.\n\nThank you for considering it.`,
     },
     buyer:{
       subject:"Making home-inspection reports easier to trust — your input would help",
-      body:`Hi there,\n\nMy name is ${me}, and I'm building InspectorTrust — a platform meant to make home inspections easier to trust. Inspectors get an objective Trust Score and a Balance Score, and buyers like you get clear, plain-English summaries of what an inspection report actually means, plus a public registry to see how an inspector tends to report.\n\nI'm reaching out because you're the person these reports are really for. A home is one of the biggest decisions most people ever make, and inspection reports can be confusing, intimidating, or easy to misread.\n\nI'd love your input on what would actually help you feel informed rather than overwhelmed or misled — and where the platform might be unclear or unintentionally slanted.\n\nIf you're open to it, take a look, join early, and tell me honestly where I'm getting it wrong. Your perspective as a buyer matters more here than mine.\n\nThank you for considering it.`,
+      body:`Hi there,\n\nMy name is ${me}, and I'm building InspectorTrust — a platform meant to make home inspections easier to trust. Buyers like you get clear, plain-English summaries of what an inspection report actually covered, along with completeness flags — for example, whether a particular system or section was addressed. These describe the document, not the inspector.\n\nI'm reaching out because you're the person these reports are really for. A home is one of the biggest decisions most people ever make, and inspection reports can be confusing, intimidating, or easy to misread.\n\nI'd love your input on what would actually help you feel informed rather than overwhelmed or misled — and where the platform might be unclear or unintentionally slanted.\n\nIf you're open to it, take a look, join early, and tell me honestly where I'm getting it wrong. Your perspective as a buyer matters more here than mine.\n\nThank you for considering it.`,
     },
     seller:{
       subject:"Fairer, clearer home inspections — I'd value a seller's perspective",
-      body:`Hi there,\n\nMy name is ${me}, and I'm building InspectorTrust — a platform meant to make home inspections clearer and fairer for everyone involved. Inspectors get an objective Trust Score and a Balance Score, buyers and sellers get plain-English summaries of what a report actually means, and a public registry makes the process less of a black box.\n\nI'm reaching out because sellers are often the ones who feel inspection reports the hardest. A single alarmist line can rattle a deal, even when the underlying issue is minor.\n\nI want this to be fair to sellers too — not just a list of scary-sounding findings. I'd really value your perspective on what feels fair, what feels one-sided, and where the platform could do better by people who are selling.\n\nIf you're willing, take a look, join early, and tell me where I'm getting it wrong. I'd rather get the fairness right than rush it.\n\nThank you for considering it.`,
+      body:`Hi there,\n\nMy name is ${me}, and I'm building InspectorTrust — a platform meant to make home inspections clearer and fairer for everyone involved. Buyers and sellers get plain-English summaries of what a report actually covered, along with completeness flags. These describe the document, not the inspector.\n\nI'm reaching out because sellers are often the ones who feel inspection reports the hardest. A single alarmist line can rattle a deal, even when the underlying issue is minor.\n\nI want this to be fair to sellers too — not just a list of scary-sounding findings. I'd really value your perspective on what feels fair, what feels one-sided, and where the platform could do better by people who are selling.\n\nIf you're willing, take a look, join early, and tell me where I'm getting it wrong. I'd rather get the fairness right than rush it.\n\nThank you for considering it.`,
     },
   };
   const MEMBER={
     inspector:{
       subject:"Thought you'd want to see this — InspectorTrust",
-      body:`Hi there,\n\nI wanted to pass along InspectorTrust — a platform that brings transparency to home inspections. Inspectors get an objective Trust Score and Balance Score from their reports, and there's a public registry where buyers and realtors can find and verify good inspectors.\n\nI thought of you since you work in the field. I'd be curious what someone who does this daily makes of the scoring and the summaries.\n\nWorth a look.`,
+      body:`Hi there,\n\nI wanted to pass along InspectorTrust — a platform that brings transparency to home inspections. It produces report-level summaries and completeness flags from submitted reports so it's easier to see what a report actually covered. These are not ratings of any inspector.\n\nI thought of you since you work in the field. I'd be curious what someone who does this daily makes of the summaries and flags.\n\nWorth a look.`,
     },
     realtor:{
       subject:"A tool that might help your clients — InspectorTrust",
-      body:`Hi there,\n\nWanted to share InspectorTrust with you — it scores home inspectors on fairness and balance, and gives buyers and sellers plain-English summaries of what an inspection report actually means.\n\nI thought of you since you work with inspections all the time. It could help your clients trust the process, and being on it early could help you stand out.\n\nWorth a look — curious what you'd think.`,
+      body:`Hi there,\n\nWanted to share InspectorTrust with you — it gives buyers and sellers plain-English summaries of what an inspection report actually covered, along with completeness flags. These are not ratings of any inspector.\n\nI thought of you since you work with inspections all the time. It could help your clients trust the process, and being on it early could help you stand out.\n\nWorth a look — curious what you'd think.`,
     },
     buyer:{
       subject:"Something that helps make sense of home inspections",
-      body:`Hi there,\n\nIf you're buying a home (or might be soon), I wanted to share InspectorTrust. It scores home inspectors on fairness and accuracy and translates inspection reports into plain English, so you can tell real problems from cosmetic noise.\n\nIt helped me make more sense of the process, and I thought it might help you too.\n\nWorth a look.`,
+      body:`Hi there,\n\nIf you're buying a home (or might be soon), I wanted to share InspectorTrust. It translates inspection reports into plain English and flags whether standard sections were addressed, so you can see what the report actually covered.\n\nIt helped me make more sense of the process, and I thought it might help you too.\n\nWorth a look.`,
     },
     seller:{
       subject:"Worth knowing about before you sell — InspectorTrust",
-      body:`Hi there,\n\nWanted to pass along InspectorTrust. It scores home inspectors on fairness and balance — which matters when you're selling, since a single alarmist line in a report can rattle a deal even when the issue is minor.\n\nThought it might be helpful as you go through the process. Worth a look.`,
+      body:`Hi there,\n\nWanted to pass along InspectorTrust. It translates inspection reports into plain English and flags whether standard sections were addressed, which can help when you're selling — a single alarmist line in a report can rattle a deal even when the issue is minor.\n\nThought it might be helpful as you go through the process. Worth a look.`,
     },
   };
   const TPL=isAdmin?FOUNDER:MEMBER;
@@ -1080,6 +1151,7 @@ export default function App() {
   const [communityNudge,setCommunityNudge]=useState(false);
   const [recoveryToken,setRecoveryToken]=useState(()=>{try{const h=new URLSearchParams(window.location.hash.replace(/^#/,""));return h.get("type")==="recovery"?h.get("access_token"):null;}catch{return null;}});
   const [session,setSession]=useState(null);
+  const [serverRole,setServerRole]=useState(null);
   const [mobileMenu,setMobileMenu]=useState(false);
   const [sharedToken,setSharedToken]=useState(null);
   const [sharedReport,setSharedReport]=useState(null);
@@ -1146,37 +1218,13 @@ export default function App() {
       sessionStorage.setItem("it_shared_token",params.get("shared"));
       setView("shared");
     }
-    // Free mode: never complete signup from a stored password, and drop any leftover.
-    if(!PAYMENTS_ENABLED){
-      try{sessionStorage.removeItem("it_pending_signup");}catch{}
-    }
-    if(PAYMENTS_ENABLED&&params.get("signup_success")==="true"){
-      const pending=sessionStorage.getItem("it_pending_signup");
-      if(pending){
-        const {email,password,name,role,licenseNumber}=JSON.parse(pending);
-        sessionStorage.removeItem("it_pending_signup");
-        // Create the account now that payment is confirmed
-        fetch("/api/auth",{
-          method:"POST",
-          headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({action:"signup",email,password,name,role,licenseNumber}),
-        }).then(r=>r.json()).then(data=>{
-          if(data.success){
-            // Auto sign in
-            return fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signin",email,password})});
-          }
-        }).then(r=>r&&r.json()).then(data=>{
-          if(data?.session){
-            saveSession({token:data.session.access_token,profile:data.profile});
-            setSession({token:data.session.access_token,profile:data.profile});
-            showToast("Account created and payment confirmed! Welcome to InspectorTrust ✓");
-            const _st=sessionStorage.getItem("it_shared_token");
-            if(_st){sessionStorage.removeItem("it_shared_token");setSharedToken(_st);setView("shared");}
-          }
-        }).catch(()=>showToast("Payment successful! Please sign in to complete setup."));
-        // Clean URL
-        window.history.replaceState({},"","/");
-      }
+    // Drop any leftover pending-signup blob from older clients (it may have
+    // contained a password). Never read it. After Stripe, the user signs in.
+    try{sessionStorage.removeItem("it_pending_signup");}catch{}
+    if(params.get("signup_success")==="true"){
+      showToast("Payment confirmed. Please sign in to continue.");
+      setShowAuth(true);
+      window.history.replaceState({},"","/");
     }
     if(params.get("signup_cancelled")==="true"){
       showToast("Signup cancelled — no charge was made.","error");
@@ -1302,8 +1350,30 @@ export default function App() {
 
   const showToast=(msg,type="success")=>{setToast({msg,type});setTimeout(()=>setToast(null),4000);};
   const setField=k=>v=>setForm(f=>({...f,[k]:v}));
-  const onAuth=(profile,token,isNewSignup)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);if(isNewSignup){setCommunityNudge(true);showToast("Welcome to Inspector Trust — free during early access.");}};
-  const signOut=()=>{clearSession();setSession(null);setView("home");showToast("Signed out.");setMobileMenu(false);};
+  const onAuth=(profile,token,isNewSignup)=>{const s=saveSession({token,profile});setSession(s);loadRegistryReports(token);if(isNewSignup){setCommunityNudge(true);showToast("Welcome to Inspector Trust — free during early access.");}};
+  const signOut=()=>{clearSession();setSession(null);setServerRole(null);setView("home");showToast("Signed out.");setMobileMenu(false);};
+
+  useEffect(()=>{
+    const token=session?.token;
+    if(!token){setServerRole(null);return;}
+    let cancelled=false;
+    (async()=>{
+      const result=await fetchServerRole(token);
+      if(cancelled)return;
+      if(result.unauthorized){
+        clearSession();
+        setSession(null);
+        setServerRole(null);
+        setShowAuth(true);
+        showToast("Session expired — sign in again.","error");
+        return;
+      }
+      // 200 with a role string (including inspector/buyer/etc.), or 200 role:null.
+      // Any other outcome stays non-staff with no error UI.
+      setServerRole(result.status==="ok"?result.role:null);
+    })();
+    return ()=>{cancelled=true;};
+  },[session?.token]);
   const navTo=v=>{setView(v);setMobileMenu(false);if(v==="upload")setUploadStep(0);};
 
   const trialDays=session?.profile?.trial_started_at?Math.max(0,14-Math.floor((Date.now()-new Date(session.profile.trial_started_at))/86400000)):null;
@@ -1444,7 +1514,7 @@ zip:p.zip||"",
       setForm({inspectorName:"",companyName:"",licenseNo:"",street:"",city:"",state:"",zip:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",reportText:"",fileName:""});
       showToast(data.saved?"Report analyzed and saved ✓":"Report analyzed.");
       if(data.saved&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);
-      if(session.profile){const up={...session.profile,inspection_count:(session.profile.inspection_count||0)+1};const ns={...session,profile:up};saveSession(ns);setSession(ns);}
+      if(session.profile){const up={...session.profile,inspection_count:(session.profile.inspection_count||0)+1};setSession(saveSession({...session,profile:up}));}
     }catch(err){showToast("Analysis failed: "+err.message,"error");setUploadStep(1);}
     finally{setUploading(false);}
   };
@@ -1464,17 +1534,13 @@ zip:p.zip||"",
   const viewReport=r=>{setAnalysisResult(r);setEmailSent(false);setView("report");};
   const onTemplateAnalyzed=(nr)=>{setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);setEmailSent(false);setView("report");if(nr.savedToDb&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);};
 
-  // /api/auth has no me/session/profile action (signup, signin, accept_terms,
-  // request_password_reset, update_password only). Sign-in returns a profile
-  // including role once; the client stores it in localStorage key it_s, which
-  // anyone can edit (e.g. role=admin). Do not use that copy for a staff gate.
-  // Until a server profile endpoint exists, treat every user as non-staff.
-  const realRole=session?.profile?.role;
-  const isStaff=false;
-  const isAdmin=false;
-  const isAnalyst=false;
-  const role=realRole;
-  const isInspector=role==="inspector";
+  // Staff roles come only from POST /api/auth {action:"me"} (200 + role).
+  // localStorage it_s never stores or supplies a role.
+  const isAdmin=serverRole==="admin";
+  const isAnalyst=serverRole==="dispute_analyst";
+  const isStaff=isAdmin||isAnalyst;
+  const role=serverRole;
+  const isInspector=serverRole==="inspector";
   // Signup is free, so a signed-in session is not private. Catalog views stay
   // off for everyone until PUBLIC_REGISTRY_ENABLED is on.
   const publicCatalog=PUBLIC_REGISTRY_ENABLED||isStaff;
@@ -1521,7 +1587,7 @@ zip:p.zip||"",
           </div>
         </div>
       )}
-      {session&&session.profile&&(!session.profile.terms_accepted_at||session.profile.terms_version!==TERMS_VERSION)&&<TermsGate token={session.token} view={view} showToast={showToast} onSignOut={signOut} onAccepted={()=>{const ns={...session,profile:{...session.profile,terms_accepted_at:new Date().toISOString(),terms_version:TERMS_VERSION}};saveSession(ns);setSession(ns);}}/>}
+      {session&&session.profile&&(!session.profile.terms_accepted_at||session.profile.terms_version!==TERMS_VERSION)&&<TermsGate token={session.token} view={view} showToast={showToast} onSignOut={signOut} onAccepted={()=>{setSession(saveSession({...session,profile:{...session.profile,terms_accepted_at:new Date().toISOString(),terms_version:TERMS_VERSION}}));}}/>}
       {recoveryToken&&<ResetPasswordModal token={recoveryToken} showToast={showToast} onDone={()=>{setRecoveryToken(null);try{window.history.replaceState(null,"",window.location.pathname);}catch{}setShowAuth(true);}}/>}
 
       {/* HEADER */}
@@ -1559,7 +1625,7 @@ zip:p.zip||"",
           </div>
           <div style={pill}>AI-Powered · Real Estate Transparency</div>
           <h1 style={{fontSize:"clamp(28px,6vw,52px)",fontWeight:800,letterSpacing:"-0.03em",color:"#fff",margin:"14px 0 12px",lineHeight:1.1}}>Know Who's Really<br/><span style={{color:C.gold}}>Inspecting Your Home.</span></h1>
-          <p style={{fontSize:"clamp(13px,2vw,15px)",color:"#666",maxWidth:500,margin:"0 auto 22px",lineHeight:1.7}}>Know what your inspection really covered. Inspector Trust reviews reports for completeness and balance so buyers can ask better questions.</p>
+          <p style={{fontSize:"clamp(13px,2vw,15px)",color:"#666",maxWidth:500,margin:"0 auto 22px",lineHeight:1.7}}>Know what your inspection really covered. Inspector Trust reviews reports for completeness so buyers can ask better questions.</p>
           <div style={{display:"flex",gap:12,justifyContent:"center",flexWrap:"wrap"}}>
             <button style={bGold} onClick={()=>session?navTo("upload"):setShowAuth(true)}>{session?"Analyze a Report →":"Get Started →"}</button>
             {publicCatalog&&<button style={bOut} onClick={()=>navTo("reports")}>View Reports Dashboard</button>}
@@ -1567,11 +1633,9 @@ zip:p.zip||"",
         </div>
 
         <div style={{...card,marginBottom:24,borderColor:"rgba(200,168,75,0.25)",background:"rgba(200,168,75,0.02)"}}>
-          <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}><div style={pill}>Feature</div><div style={{...cTitle,marginBottom:0}}>Inspector Balance Score</div></div>
-          <h3 style={{fontSize:"clamp(15px,2.5vw,18px)",fontWeight:700,color:"#fff",marginBottom:10}}>Major findings are expected. Cosmetic padding is buyer bias.</h3>
-          <p style={{fontSize:13,color:"#666",lineHeight:1.7,marginBottom:18}}>Finding structural issues, electrical problems, HVAC failures = <strong style={{color:C.gold}}>balanced, professional behavior</strong>. Flagging 20 cosmetic items as urgent concerns = buyer bias that hurts sellers.</p>
-          <BalanceBar score={52}/>
-          <p style={{color:"#333",fontSize:10,marginTop:10,fontStyle:"italic"}}>Example. Green = balanced. Red = biased.</p>
+          <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}><div style={pill}>Feature</div><div style={{...cTitle,marginBottom:0}}>Report Completeness</div></div>
+          <h3 style={{fontSize:"clamp(15px,2.5vw,18px)",fontWeight:700,color:"#fff",marginBottom:10}}>See whether a report addressed the standard sections of an inspection.</h3>
+          <p style={{fontSize:13,color:"#666",lineHeight:1.7,marginBottom:0}}>Inspector Trust produces report-level summaries and completeness flags — for example, whether a particular system or section was addressed. These describe the content of a submitted document. They are not ratings of any inspector.</p>
         </div>
 
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10,marginBottom:32}}>
@@ -1584,13 +1648,13 @@ zip:p.zip||"",
         <p style={{color:C.dim,fontSize:14,marginBottom:18}}>{PAYMENTS_ENABLED?"For buyers, sellers, realtors, and inspectors.":"All roles are free while we build the community and collect anonymized inspection data. Pricing will return once there are enough inspections."}</p>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(220px,1fr))",gap:14,marginBottom:40}}>
                     {(PAYMENTS_ENABLED?[
-            {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","View inspector Balance Scores","Search by city, region, or ZIP3","$5 per year"],btn:"green",lbl:"Sign Up →"},
-            {title:"Realtor",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report","Free for the rest of 2026"],btn:"gold",lbl:"Sign Up →"},
-            {title:"Inspector",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.blue,features:["Aggregate scores from all your reports","Yearly performance rankings","Free for the rest of 2026"],btn:"blue",lbl:"Sign Up →"},
+            {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","See report completeness flags","Search by city, region, or ZIP3","$5 per year"],btn:"green",lbl:"Sign Up →"},
+            {title:"Realtor",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Completeness flags on every report","Free for the rest of 2026"],btn:"gold",lbl:"Sign Up →"},
+            {title:"Inspector",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.blue,features:["Summaries of the reports you upload","A private record of reports you upload","Free for the rest of 2026"],btn:"blue",lbl:"Sign Up →"},
           ]:[
-            {title:"Buyer / Seller",price:"Free",sub:"during early access",color:C.green,features:["Browse anonymized inspection reports","View inspector Balance Scores","Look up inspections with privacy-safe fields","Help grow anonymized community data"],btn:"green",lbl:"Sign Up →"},
-            {title:"Realtor",price:"Free",sub:"during early access",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report"],btn:"gold",lbl:"Sign Up →"},
-            {title:"Inspector",price:"Free",sub:"during early access",color:C.blue,features:["Aggregate scores from all your reports","Yearly performance rankings"],btn:"blue",lbl:"Sign Up →"},
+            {title:"Buyer / Seller",price:"Free",sub:"during early access",color:C.green,features:["Browse anonymized inspection reports","See report completeness flags","Look up inspections with privacy-safe fields","Help grow anonymized community data"],btn:"green",lbl:"Sign Up →"},
+            {title:"Realtor",price:"Free",sub:"during early access",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Completeness flags on every report"],btn:"gold",lbl:"Sign Up →"},
+            {title:"Inspector",price:"Free",sub:"during early access",color:C.blue,features:["Summaries of the reports you upload","A private record of reports you upload"],btn:"blue",lbl:"Sign Up →"},
           ]).map(p=>(
             <div key={p.title} style={{...card,borderColor:`${p.color}30`,display:"flex",flexDirection:"column"}}>
               <div style={{color:p.color,fontSize:10,fontFamily:"monospace",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:7}}>{p.title}</div>
@@ -1609,7 +1673,7 @@ zip:p.zip||"",
           {[
             {n:"01",t:"Drop Your Report",b:"Upload any PDF. AI reads it instantly — up to 40 pages extracted automatically."},
             {n:"02",t:"Confirm Details",b:"We auto-fill everything found. You only fill in what's missing."},
-            {n:"03",t:"Get Balanced Review",b:"Tiered findings: deal breakers, notable issues, and minor observations separately."},
+            {n:"03",t:"Get a Structured Review",b:"Tiered findings: deal breakers, notable issues, and minor observations separately."},
             {n:"04",t:"Ask Better Questions",b:"Use the review to see what the report covered and what to ask next."},
           ].map(s=>(
             <div key={s.n} style={card}><div style={{fontSize:22,fontWeight:800,color:C.gold,fontFamily:"monospace",opacity:0.6,marginBottom:10}}>{s.n}</div><h3 style={{fontSize:14,fontWeight:700,color:"#fff",marginBottom:6}}>{s.t}</h3><p style={{fontSize:12,color:"#666",lineHeight:1.6}}>{s.b}</p></div>
@@ -1786,7 +1850,7 @@ zip:p.zip||"",
                   <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(300px,1fr))",gap:14}}>
                     {propReports.map(r=>{
                       const a=(r.analysis&&typeof r.analysis==="object")?r.analysis:{};
-                      const analyzed=r.status==="complete"&&(typeof a.trustScore==="number"||!!a.summary);
+                      const analyzed=r.status==="complete"&&(!!a.summary||(a.dealBreakers||[]).length>0||(a.notableIssues||[]).length>0||completenessFacts(a));
                       return (
                       <div key={r.id} style={{...card,position:"relative"}}>
                         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
@@ -1795,10 +1859,10 @@ zip:p.zip||"",
                             {locationLine(r,r.date||r.createdAt||r.created_at)&&<div style={{color:C.dim,fontSize:12}}>{locationLine(r,r.date||r.createdAt||r.created_at)}</div>}
                           </div>
                             {analyzed
-                            ? (typeof a.trustScore==="number"?<ScoreBadge score={a.trustScore}/>:null)
+                            ? <ReportCompletenessFlags analysis={a} compact/>
                             : <span style={{...tag(C.gold),fontSize:10,fontWeight:700,padding:"4px 10px",whiteSpace:"nowrap"}}>⋯ Work in Progress</span>}
                         </div>
-                        {analyzed&&typeof a.balanceScore==="number"&&<div style={{marginBottom:10}}><BalanceBar score={a.balanceScore}/></div>}
+                        
                         {analyzed
                           ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{String(a.summary).slice(0,120)}…</p>:null)
                           : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the review appears once it finishes.</p>}
@@ -1820,7 +1884,7 @@ zip:p.zip||"",
                           </div>
                         )}
                         
-                        {session?.profile?.role==="admin"&&r.id&&r.id.includes("-")&&(
+                        {isAdmin&&r.id&&r.id.includes("-")&&(
                           <button
                             title="Delete report"
                             aria-label="Delete report"
@@ -1909,8 +1973,8 @@ zip:p.zip||"",
       {PRIVACY_PAGES_ENABLED&&view==="privacy"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Privacy Policy"/></main>}
       {PRIVACY_PAGES_ENABLED&&view==="contact"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Contact and takedown"/></main>}
 {view==="metrics"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminMetricsView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
-      {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
-      {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} onStatusChange={(s)=>{const ns={...session,profile:{...session.profile,subscription_status:s}};saveSession(ns);setSession(ns);}} onViewAsChange={(r)=>{const ns={...session,profile:{...session.profile,viewAs:r||null}};saveSession(ns);setSession(ns);showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
+      {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast} isAdmin={isAdmin}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
+      {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} serverRole={serverRole} isAdmin={isAdmin} onStatusChange={(s)=>{setSession(saveSession({...session,profile:{...session.profile,subscription_status:s}}));}} onViewAsChange={(r)=>{setSession(saveSession({...session,profile:{...session.profile,viewAs:r||null}}));showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
 
       {/* DIRECTORY */}
       {view==="directory"&&(!publicCatalog
@@ -2451,10 +2515,9 @@ function ReportPhotos({reportId,token}){
 // ── REPORT VIEW ──────────────────────────────────────────────
 function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,allowPdf,analysisPaused}) {
   const a=(report&&report.analysis&&typeof report.analysis==="object")?report.analysis:{};
-  const hasTrust=typeof a.trustScore==="number";
-  const hasBalance=typeof a.balanceScore==="number";
   const hasSummary=!!(a.summary&&String(a.summary).trim());
-  const analysisEmpty=!hasTrust&&!hasBalance&&!hasSummary&&!(a.dealBreakers||[]).length&&!(a.notableIssues||[]).length&&!(a.minorObservations||[]).length&&!(a.strengths||[]).length&&!(a.concerns||[]).length;
+  const hasCompleteness=!!(completenessFacts(a)||technicalRigorFacts(a));
+  const analysisEmpty=!hasSummary&&!hasCompleteness&&!(a.dealBreakers||[]).length&&!(a.notableIssues||[]).length&&!(a.minorObservations||[]).length&&!(a.strengths||[]).length&&!(a.concerns||[]).length;
   const [tab,setTab]=useState("overview");
   const [pdfExp,setPdfExp]=useState(false);
 
@@ -2464,7 +2527,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
     try{
       // Validate data before attempting PDF
       if(!a || typeof a !== "object") throw new Error("No analysis data available for PDF export.");
-      if(!a.summary && !a.trustScore) throw new Error("Analysis incomplete — please re-analyze the report first.");
+      if(!a.summary && !(a.dealBreakers||[]).length && !completenessFacts(a)) throw new Error("Analysis incomplete — please re-analyze the report first.");
 
       await new Promise((res,rej)=>{if(window.jspdf){res();return;}const s=document.createElement("script");s.src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";s.onload=res;s.onerror=rej;document.head.appendChild(s);});
       const{jsPDF}=window.jspdf;
@@ -2477,16 +2540,21 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       sc("#0e0e0e","fill");doc.rect(0,0,W,279.4,"F");
       sc("#C8A84B","fill");doc.rect(0,0,W,2,"F");
       y=50;doc.setFontSize(9);doc.setFont("helvetica","normal");sc("#C8A84B");
-      doc.text("INSPECTORTRUST · INSPECTOR PERFORMANCE REVIEW",W/2,y,{align:"center"});
+      doc.text("INSPECTORTRUST · INSPECTION REPORT ANALYSIS",W/2,y,{align:"center"});
       y=68;doc.setFontSize(22);doc.setFont("helvetica","bold");sc("#f0f0f0");
       const inspName="INSPECTION ANALYSIS";
       const nL=doc.splitTextToSize(inspName,cW);doc.text(nL,W/2,y,{align:"center"});y+=nL.length*10;
       const locLine=formatCityState(report)||"Location withheld";
       doc.setFontSize(11);sc("#C8A84B");doc.text(String(locLine),W/2,y+4,{align:"center"});
-      const cx=W/2,cy2=152,sc2=(a.trustScore||0)>=80?"#2ecc71":(a.trustScore||0)>=55?"#C8A84B":"#e74c3c";
-      sc("#1a1a1a","fill");sc(sc2,"draw");doc.setLineWidth(1.5);doc.circle(cx,cy2,22,"FD");
-      doc.setFontSize(22);doc.setFont("helvetica","bold");sc(sc2);doc.text(String(a.trustScore||0),cx,cy2+3,{align:"center"});
-      doc.setFontSize(7);sc("#888");doc.text("TRUST SCORE",cx,cy2+10,{align:"center"});
+      const cf=completenessFacts(a);
+      const tf=technicalRigorFacts(a);
+      if(cf||tf){
+        const cy2=152;
+        sc("#1a1a1a","fill");sc("#C8A84B","draw");doc.setLineWidth(0.6);doc.roundedRect(W/2-70,cy2-16,140,32,3,3,"FD");
+        doc.setFontSize(10);doc.setFont("helvetica","normal");sc("#ccc");
+        const fact=cf?`${cf.missing} of ${cf.total} standard sections not addressed`:`${tf.missing} of ${tf.total} standard systems not tested`;
+        doc.text(fact,W/2,cy2,{align:"center"});
+      }
       sc("#111","fill");sc("#2a2a2a","draw");doc.setLineWidth(0.3);doc.roundedRect(m,185,cW,30,3,3,"FD");
       doc.setFontSize(8);sc("#888");
       doc.text("LOCATION",m+6,196);doc.text("DATE",m+6,204);
@@ -2519,11 +2587,11 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
             {locationLine(report,report.date||report.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(report,report.date||report.created_at,"Location withheld")}</p>}
           </div>
           <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
-            {hasTrust&&<ScoreBadge score={a.trustScore}/>}
+            
             {allowPdf&&hasSummary&&<button onClick={exportPDF} disabled={pdfExp} style={bGhost}>{pdfExp?<><Spinner/> Exporting...</>:"↓ PDF"}</button>}
           </div>
         </div>
-        {hasBalance&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
+        {hasCompleteness&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><ReportCompletenessFlags analysis={a}/></div>}
       </div>
 
       {analysisEmpty&&!analysisPaused&&<div style={{...card,marginBottom:18,textAlign:"center"}}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Analysis is not available for this report yet.</p></div>}
@@ -2540,7 +2608,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
           <div style={card}><div style={{color:C.green,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>✓ STRENGTHS</div>{(a.strengths||[]).map((s,i)=><div key={i} style={{display:"flex",gap:8,fontSize:13,color:"#aaa",marginBottom:7}}><span style={{color:C.green,flexShrink:0}}>+</span>{s}</div>)}</div>
           <div style={card}><div style={{color:C.red,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>⚠ CONCERNS</div>{(a.concerns||[]).map((s,i)=><div key={i} style={{display:"flex",gap:8,fontSize:13,color:"#aaa",marginBottom:7}}><span style={{color:C.red,flexShrink:0}}>!</span>{s}</div>)}</div>
         </div>
-        {a.biasIndicators?.length>0&&<div style={{...card,borderColor:"rgba(231,76,60,0.2)"}}><div style={{color:C.red,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>⚑ BIAS INDICATORS</div>{a.biasIndicators.map((b,i)=><div key={i} style={{fontSize:13,color:C.red,marginBottom:7,opacity:0.9}}>{b}</div>)}</div>}
+        
         <div style={{background:"rgba(200,168,75,0.05)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:10,padding:"14px 18px"}}><span style={{color:C.gold,fontWeight:700,marginRight:8}}>Recommendation:</span><span style={{fontSize:14,color:"#bbb"}}>{a.recommendation}</span></div>
       </div>}
 
@@ -2549,7 +2617,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
           <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
             <span style={{width:8,height:8,borderRadius:"50%",background:C.red,display:"inline-block"}}/>
             <h3 style={{fontSize:12,fontWeight:700,color:C.red,letterSpacing:"0.1em",textTransform:"uppercase"}}>Deal Breakers / Major Concerns</h3>
-            <span style={{fontSize:10,color:"#444"}}>— Expected findings, not bias</span>
+            
           </div>
           {a.dealBreakers.map((f,i)=><div key={i} style={{borderLeft:`2px solid ${C.red}`,background:"rgba(231,76,60,0.04)",borderRadius:"0 8px 8px 0",padding:"10px 14px",marginBottom:8}}><p style={{fontSize:14,fontWeight:600,color:"#fff",marginBottom:3}}>{f.item}</p>{f.recommendation&&<p style={{fontSize:12,color:C.muted}}>→ {f.recommendation}</p>}<span style={{...tag(C.red),fontSize:10,marginTop:5,display:"inline-block"}}>{f.severity}</span></div>)}
         </div>}
@@ -2572,15 +2640,9 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       </div>}
 
       {tab==="scores"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
-        <div style={card}>
-          <div style={cTitle}>Performance Scorecard</div>
-          {[{label:"Trust Score",val:a.trustScore,color:C.gold},{label:"Completeness",val:a.completenessScore,color:C.blue},{label:"Technical Rigor",val:a.technicalScore,color:C.purple},{label:"Objectivity",val:a.objectivityScore,color:C.green}].filter(s=>typeof s.val==="number").map(s=>(
-            <div key={s.label} style={{marginBottom:18}}>
-              <div style={{display:"flex",justifyContent:"space-between",marginBottom:5}}><span style={{fontSize:13,color:"#ccc"}}>{s.label}</span><span style={{fontSize:13,fontWeight:700,fontFamily:"monospace",color:s.color}}>{s.val}/100</span></div>
-              <div style={{height:6,background:"#1e1e1e",borderRadius:99,overflow:"hidden"}}><div style={{height:"100%",width:`${s.val}%`,background:s.color,borderRadius:99}}/></div>
-            </div>
-          ))}
-        </div>
+        {hasCompleteness
+          ? <ReportCompletenessFlags analysis={a}/>
+          : <div style={card}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Completeness counts are not available for this report.</p></div>}
       </div>}
 
       {PAYMENTS_ENABLED&&tab==="emails"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
