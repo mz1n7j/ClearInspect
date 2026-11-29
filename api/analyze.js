@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const { billingEnabled, hasAccess } = require("../server/billing");
 const { requireUser, requireRole } = require("../server/auth");
 const { toLegacyReportView } = require("../server/privacy/allowlist");
+const { track } = require("../server/events");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -463,6 +464,8 @@ ${reportClean}`,
       if (licenseNo && SB && SK) {
         updateInspectorScores(licenseNo, SB, SK).catch(console.error);
       }
+
+      track("report_analyzed", { userId, role: profile && profile.role, props: { source: "analyze", saved: !!reportId } });
 
       // ── Notify parties: actually email the AI-written summaries via Resend ──
       const notified = [];
