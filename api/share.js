@@ -163,7 +163,7 @@ module.exports = async function handler(req, res) {
 
       // 6) Only now — after auth + token checks pass — fetch and return the
       //    report. The content never leaves the server for an unauthenticated caller.
-      const REPORT_COLS = "property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,completed_at,year_built,property_type";
+      const REPORT_COLS = "property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,completed_at"; // no year_built/property_type: not on inspection_reports before migration 0001
       const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=${REPORT_COLS}`);
       const report = reports[0] || null;
       if (!report) return res.status(404).json({ error: "Report not found." });
