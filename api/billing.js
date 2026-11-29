@@ -158,7 +158,7 @@ module.exports = async function handler(req, res) {
           id: signupData.id,
           email: pEmail,
           name: pName || "",
-          role: pRole || "buyer",
+          role: ["buyer", "seller", "realtor", "inspector"].includes(pRole) ? pRole : "buyer",
           license_number: pLicense || null,
           trial_started_at: null,
           inspection_count: 0,
@@ -257,6 +257,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("billing error:", err.message);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };

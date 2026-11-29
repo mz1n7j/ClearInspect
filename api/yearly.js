@@ -1,18 +1,18 @@
 // api/yearly.js — Run via Vercel Cron on Jan 1st each year
 // Add to vercel.json: {"crons":[{"path":"/api/yearly","schedule":"0 0 1 1 *"}]}
 module.exports = async function handler(req, res) {
-
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   const CRON_SECRET = process.env.CRON_SECRET;
 
-  // Secure the endpoint: every method must present CRON_SECRET; fail closed if it is not configured.
+  // Every method must present CRON_SECRET (Vercel Cron sends it as a Bearer token).
+  // Fail closed: if CRON_SECRET is not configured, nobody can run this.
   if (!CRON_SECRET || req.headers.authorization !== `Bearer ${CRON_SECRET}`) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   res.removeHeader("Access-Control-Allow-Origin");
 
-  if (!SB || !SK) return res.status(500).json({ error: "DB not configured" });
+  if (!SB || !SK) return res.status(500).json({ error: "Server error." });
 
   const year = req.body?.year || (new Date().getFullYear() - 1);
 
@@ -112,6 +112,6 @@ module.exports = async function handler(req, res) {
 
   } catch (err) {
     console.error("yearly error:", err.message);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
