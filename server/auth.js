@@ -1,19 +1,17 @@
-// Shared authn/authz helpers. Delegates to server/authz.js (P0 hotfix) so every route gets the
-// strict Bearer parse (empty / malformed / non-Bearer => 401) and the fail-closed DB role lookup.
-const { getBearer, verifyUser, getRole } = require("./authz");
-
+// Shared authn/authz helpers (replaces per-route copy/paste; several routes only checked that a token string was non-empty).
 async function requireUser(req, res, { SB, SK }) {
-  const token = getBearer(req);
+  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
   if (!token) { res.status(401).json({ error: "AUTH_REQUIRED" }); return null; }
-  const u = await verifyUser(SB, SK, token);
-  if (u) return u;
+  try {
+    const r = await fetch(`${SB}/auth/v1/user`, { headers: { apikey: SK, Authorization: `Bearer ${token}` } });
+    const u = r.ok ? await r.json() : null;
+    if (u && u.id) return u;
+  } catch (_) {}
   res.status(401).json({ error: "SESSION_INVALID" }); return null;
 }
-
-// Role always comes from profiles (service key), never from the client. null on any failure.
 async function requireRole(user, roles, { SB, SK }) {
-  const role = user && user.id ? await getRole(SB, SK, user.id) : null;
-  return role && roles.includes(role) ? role : null;
+  const r = await fetch(`${SB}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=role`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+  const row = r.ok ? (await r.json())[0] : null;
+  return row && roles.includes(row.role) ? row.role : null;
 }
-
 module.exports = { requireUser, requireRole };
