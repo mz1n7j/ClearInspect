@@ -1,5 +1,7 @@
 const crypto = require("crypto");
-const { requireUser, getRole, isAdminRole, toUserReport, stripStaffOnly } = require("../server/authz");
+const { billingEnabled, hasAccess } = require("../server/billing");
+const { toLegacyReportView } = require("../server/privacy/allowlist");
+const { requireUser, getRole, isAdminRole, stripStaffOnly } = require("../server/authz");
 
 // Ops kill switch: AI analysis is OFF unless AI_ANALYSIS_ENABLED is exactly "true".
 // While off, no report text is sent to the model provider and nothing is stored or returned.
@@ -187,7 +189,8 @@ let parsed;
       const profiles = await sbGet(`profiles?id=eq.${userId}&select=*`);
       const profile = profiles[0];
 
-      if (profile?.role === "realtor" || profile?.role === "inspector") {
+      // Paywall applies only when billing is enabled; while free, any authenticated user (token validated above) has access.
+      if (billingEnabled() && (profile?.role === "realtor" || profile?.role === "inspector")) {
         // Paid roles must have an active subscription. ("trial" is grandfathered
         // for any accounts created under the old model.)
         const status = profile.subscription_status;
@@ -532,7 +535,7 @@ ${reportClean}`,
         expires_at: new Date(Date.now() + 5*365*24*60*60*1000).toISOString(),
       });
 
-      return res.status(200).json({ success: true, message: `Email logged for ${recipientEmail}` });
+      return res.status(200).json({ success: true });
     }
 
     // ── SEND PARTY EMAILS (real resend to a report's saved addresses) ──
@@ -573,7 +576,7 @@ ${reportClean}`,
           }).catch(()=>{});
         }
       }
-      return res.status(200).json({ success: true, notified });
+      return res.status(200).json({ success: true, notified, report: toLegacyReportView(report) });
     }
 
     // ── GET REPORTS DASHBOARD ─────────────────────────────────
@@ -588,7 +591,11 @@ ${reportClean}`,
       const isAdmin = isAdminRole(viewerRole);
       const { search, filterYear, filterRisk } = req.body;
 
-      let query = "inspection_reports?select=*&order=created_at.desc&limit=100";
+      // Never select=* — only the columns needed for the allowlisted view (and, for staff, search).
+      // Non-staff queries never even read fraud_risk / inspector_grade (legal ruling: staff-only).
+      const REPORT_COLS = "id,property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,created_at,completed_at,status,submitted_by,year_built,property_type";
+      const STAFF_COLS = `${REPORT_COLS},inspector_grade,fraud_risk,inspector_name,company_name,license_no`;
+      let query = `inspection_reports?select=${isAdmin ? STAFF_COLS : REPORT_COLS}&order=created_at.desc&limit=100`;
       if (!isAdmin) query += `&submitted_by=eq.${encodeURIComponent(viewerId)}`;
       if (filterYear && /^\d{4}$/.test(String(filterYear))) query += `&report_year=eq.${filterYear}`;
       if (isAdmin && filterRisk && /^(Low|Moderate|High)$/.test(String(filterRisk))) query += `&fraud_risk=eq.${filterRisk}`;
@@ -597,25 +604,36 @@ ${reportClean}`,
 
       if (!isAdmin) {
         // Defense in depth: re-check ownership even though the query is scoped.
+        // Own reports only, through the privacy allowlist (coarse location, no identity, emails,
+        // license, fraud risk or grade). The owner's own report id is kept so they can share/flag it.
         const own = reports.filter(r => r && r.submitted_by === viewerId);
-        const view = own.map(r => ({ ...toUserReport(r), can_flag: viewerRole === "realtor" }));
-        return res.status(200).json({ reports: view, viewerId, viewerRole });
+        let view = own.map(r => ({ ...(toLegacyReportView(r) || {}), id: r.id, can_flag: viewerRole === "realtor" }));
+        if (search) {
+          const q = String(search).toLowerCase();
+          view = view.filter(r =>
+            String(r.state || "").toLowerCase().includes(q) ||
+            String(r.city || "").toLowerCase().includes(q) ||
+            String(r.zip3 || "").includes(q) ||
+            String(r.public_id || "").toLowerCase().includes(q)
+          );
+        }
+        return res.status(200).json({ reports: view, viewerRole });
       }
 
       let filtered = reports;
       if (search) {
-        const s = String(search).toLowerCase();
+        const q = String(search).toLowerCase();
         filtered = reports.filter(r =>
-          r.inspector_name?.toLowerCase().includes(s) ||
-          r.company_name?.toLowerCase().includes(s) ||
-          r.property_address?.toLowerCase().includes(s) ||
-          r.license_no?.toLowerCase().includes(s)
+          r.inspector_name?.toLowerCase().includes(q) ||
+          r.company_name?.toLowerCase().includes(q) ||
+          r.property_address?.toLowerCase().includes(q) ||
+          r.license_no?.toLowerCase().includes(q)
         );
       }
 
-      // DB-verified admin: full staff view (admin may flag any report).
+      // DB-verified admin: staff view (admin may flag any report). Fraud risk and grade are staff-only.
       const enriched = filtered.map(({ report_photos, ...r }) => ({ ...r, can_flag: true }));
-      return res.status(200).json({ reports: enriched, viewerId, viewerRole });
+      return res.status(200).json({ reports: enriched, viewerRole });
     }
 
     // ── DELETE REPORT (admin only) ───────────────────────────
