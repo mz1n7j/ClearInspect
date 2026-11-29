@@ -1,10 +1,12 @@
-const { cors, sendError } = require("../server/http");
 const { billingEnabled } = require("../server/billing");
 const crypto = require("crypto");
 const { safeSignupRole, requireUser, getRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
-  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -179,6 +181,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return sendError(res, 500, "SERVER_ERROR");
+    return res.status(500).json({ error: "Server error." });
   }
 };
