@@ -1,10 +1,11 @@
+const { safeLog } = require("../server/privacy/log");
+const { cors, sendError } = require("../server/http");
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
+const { billingEnabled, sendFreeBeta } = require("../server/billing");
 const { requireUser, getRole, isAdminRole } = require("../server/authz");
+
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  if (cors(req, res, { methods: "POST, GET, OPTIONS" })) return;
 
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -23,24 +24,34 @@ module.exports = async function handler(req, res) {
     try {
       const r = await fetch(`${SUPABASE_URL}/rest/v1/${pathAndQuery}`, { headers: SB_HEADERS });
       const text = await r.text();
-      if (!r.ok) { console.error(`sbGet ${pathAndQuery} FAILED ${r.status}: ${text}`); return []; }
+      if (!r.ok) { safeLog("error", "sbGet failed", { route: "/api/inspector", status: r.status }); return []; }
       const d = text ? JSON.parse(text) : [];
       return Array.isArray(d) ? d : [];
-    } catch (e) { console.error(`sbGet ${pathAndQuery} threw: ${e.message}`); return []; }
+    } catch (e) { safeLog("error", "sbGet threw", { route: "/api/inspector" }); return []; }
   }
 
   const { action } = req.body || {};
 
+  // BILLING OFF (default): paid directory registration checkout is disabled (no Stripe session).
+  if (!billingEnabled() && action === "register_checkout") return sendFreeBeta(res);
+
   try {
     // ── REGISTER / CHECKOUT ──────────────────────────────────────
     if (action === "register_checkout") {
-      const { name, companyName, licenseNo, city, state, phone, email, bio } = req.body;
+      // Bound to a signed-in user: the session carries their id (client_reference_id + metadata.userId).
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      const { name, companyName, licenseNo, city, state, phone, bio } = req.body;
+      const email = user.email;
       if (!name || !licenseNo || !email) return res.status(400).json({ error: "Name, license number, and email are required." });
 
       const params = new URLSearchParams({
         mode: "subscription",
         "payment_method_types[0]": "card",
         customer_email: email,
+        client_reference_id: user.id,
+        "metadata[kind]": "inspector_listing",
+        "metadata[userId]": user.id,
         "line_items[0][price_data][currency]": "usd",
         "line_items[0][price_data][product_data][name]": "InspectorTrust — Inspector Directory Listing",
         "line_items[0][price_data][product_data][description]": "Annual listing in the InspectorTrust verified inspector directory.",
@@ -65,7 +76,7 @@ module.exports = async function handler(req, res) {
         body: params.toString(),
       });
       const stripeData = await stripeRes.json();
-      if (!stripeRes.ok) return res.status(400).json({ error: stripeData.error?.message });
+      if (!stripeRes.ok) return res.status(400).json({ error: "CHECKOUT_FAILED" });
       return res.status(200).json({ url: stripeData.url });
     }
 
@@ -73,18 +84,30 @@ module.exports = async function handler(req, res) {
     if (action === "confirm") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
+      if (!billingEnabled()) return sendFreeBeta(res);
       const { sessionId } = req.body;
-      if (!sessionId || !/^cs_[A-Za-z0-9_]+$/.test(String(sessionId))) return res.status(400).json({ error: "Invalid session." });
-      const sessionRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
+      if (!/^cs_(?:test_|live_)?[A-Za-z0-9]{10,200}$/.test(String(sessionId || ""))) return res.status(400).json({ error: "INVALID_SESSION" });
+      const sessionRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
         headers: { "Authorization": `Bearer ${STRIPE_KEY}` },
       });
       const session = await sessionRes.json();
       if (!sessionRes.ok) return res.status(400).json({ error: "Could not verify payment." });
-      if (session.payment_status !== "paid" && session.status !== "complete") {
+      // Paid AND complete (was paid OR complete).
+      if (session.payment_status !== "paid" || session.status !== "complete") {
         return res.status(400).json({ error: "Payment not completed." });
       }
-
-      const m = session.metadata;
+      const m = session.metadata || {};
+      // Bind to the caller: the session must have been created for THIS user (metadata + client_reference_id),
+      // be an inspector-listing checkout, and belong to a Stripe customer whose email is the caller's.
+      const custEmail = String((session.customer_details && session.customer_details.email) || session.customer_email || "").toLowerCase();
+      if (m.kind !== "inspector_listing" || m.userId !== user.id || session.client_reference_id !== user.id
+          || !session.customer || !custEmail || custEmail !== String(user.email || "").toLowerCase()) {
+        safeLog("error", "inspector confirm: session not bound to caller", { route: "/api/inspector", code: "SESSION_NOT_OWNED" });
+        return res.status(403).json({ error: "SESSION_NOT_OWNED" });
+      }
+      // Idempotent: a session is redeemed once. Same caller re-confirming gets success without a second write.
+      const prior = await sbGet(`inspector_profiles?stripe_session_id=eq.${encodeURIComponent(sessionId)}&select=id`);
+      if (prior.length) return res.status(200).json({ success: true, duplicate: true, saved: true });
 
       const conflicts = await sbGet(
         `profiles?license_number=eq.${encodeURIComponent(m.licenseNo)}&role=neq.inspector&select=id,role,email`
@@ -105,7 +128,7 @@ module.exports = async function handler(req, res) {
         body: JSON.stringify({
           name: m.name, company_name: m.companyName || null, license_no: m.licenseNo,
           city: m.city || null, state: m.state || null, phone: m.phone || null,
-          email: m.email, bio: m.bio || null,
+          email: user.email, bio: m.bio || null, user_id: user.id, stripe_customer_id: session.customer,
           verified: true, active: true,
           conflict_flag: hasConflict,
           stripe_session_id: sessionId,
@@ -116,7 +139,7 @@ module.exports = async function handler(req, res) {
 
       const insertText = await insertRes.text();
       if (!insertRes.ok) {
-        console.error(`inspector_profiles INSERT FAILED ${insertRes.status}: ${insertText}`);
+        safeLog("error", "inspector_profiles insert failed", { route: "/api/inspector", status: insertRes.status });
         // The customer paid, so this must NOT look like a success. Surface it.
         return res.status(500).json({
           error: "Payment succeeded but saving your directory profile failed. Our team has been notified.",
@@ -126,7 +149,7 @@ module.exports = async function handler(req, res) {
       let inserted = [];
       try { inserted = insertText ? JSON.parse(insertText) : []; } catch {}
       if (!Array.isArray(inserted) || inserted.length === 0) {
-        console.error(`inspector_profiles INSERT returned no row. Body: ${insertText}`);
+        safeLog("error", "inspector_profiles insert returned no row", { route: "/api/inspector" });
       }
 
       return res.status(200).json({ success: true, hasConflict, saved: Array.isArray(inserted) && inserted.length > 0 });
@@ -134,47 +157,18 @@ module.exports = async function handler(req, res) {
 
     // ── SEARCH DIRECTORY ─────────────────────────────────────────
     if (action === "search" || req.method === "GET") {
-      // CR-03 + legal ruling: no public/subscriber inspector directory, scores, grades or rankings.
-      // Staff view only (DB-verified admin).
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
-        return res.status(403).json({ error: "The inspector directory is not available.", code: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
-      }
-      const { name, state, city } = req.body || {};
-      let query = `inspector_profiles?active=eq.true&select=*`;
-      if (state) query += `&state=eq.${encodeURIComponent(state)}`;
-      if (city) query += `&city=ilike.${encodeURIComponent("*" + city + "*")}`;
-      if (name) query += `&name=ilike.${encodeURIComponent("*" + name + "*")}`;
-      query += "&order=avg_trust_score.desc.nullslast";
-
-      const inspectors = await sbGet(query);
-      return res.status(200).json({ inspectors });
+      // Document 1 §5 / Document 4: no public or subscriber inspector directory, scores, grades or rankings.
+      return res.status(403).json({ error: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
     }
 
     // ── GET PROFILE + REPORT HISTORY ────────────────────────────
     if (action === "profile") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      if (!isAdminRole(await getRole(SUPABASE_URL, SUPABASE_KEY, user.id))) {
-        return res.status(403).json({ error: "Inspector profiles are not available.", code: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
-      }
-      const { licenseNo } = req.body;
-      if (!licenseNo) return res.status(400).json({ error: "License number required." });
-
-      const profiles = await sbGet(`inspector_profiles?license_no=eq.${encodeURIComponent(licenseNo)}&select=*`);
-      const profile = profiles[0] || null;
-
-      const reports = await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&select=*&order=created_at.desc`);
-
-      const conflicts = await sbGet(`profiles?license_number=eq.${encodeURIComponent(licenseNo)}&role=neq.inspector&select=id,role`);
-
-      return res.status(200).json({
-        profile,
-        reports,
-        conflictOfInterest: conflicts.length > 0,
-        conflictDetails: conflicts.length > 0 ? `This license number is also associated with a ${conflicts[0].role} account.` : null,
-      });
+      // No per-inspector pages or aggregates (including those keyed only by public_id).
+      return res.status(403).json({ error: "INSPECTOR_DIRECTORY_UNAVAILABLE" });
     }
 
     // ── UPDATE AGGREGATE SCORES ──────────────────────────────────
@@ -212,11 +206,11 @@ module.exports = async function handler(req, res) {
       });
       const patchText = await patchRes.text();
       if (!patchRes.ok) {
-        console.error(`update_scores PATCH FAILED ${patchRes.status}: ${patchText}`);
-        return res.status(500).json({ error: "Failed to update scores." });
+        safeLog("error", "update_scores patch failed", { route: "/api/inspector", status: patchRes.status });
+        return sendError(res, 500, "UPDATE_SCORES_FAILED");
       }
       if (patchText === "[]") {
-        console.error(`update_scores PATCH matched 0 rows for license ${licenseNo} — no inspector_profiles row exists yet.`);
+        safeLog("error", "update_scores matched 0 rows", { route: "/api/inspector" });
       }
 
       return res.status(200).json({ updated: true, reportCount: validReports.length });
@@ -241,7 +235,7 @@ module.exports = async function handler(req, res) {
 
       if (!deleteRes.ok) {
         const t = await deleteRes.text();
-        console.error(`delete_inspector FAILED ${deleteRes.status}: ${t}`);
+        safeLog("error", "delete_inspector failed", { route: "/api/inspector", status: deleteRes.status });
         return res.status(500).json({ error: "Failed to delete inspector profile." });
       }
 
@@ -250,7 +244,7 @@ module.exports = async function handler(req, res) {
 
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
-    console.error("inspector error:", err.message);
-    return res.status(500).json({ error: "Server error." });
+    safeLog("error", "inspector error", { route: "/api/inspector", code: "SERVER_ERROR" });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
