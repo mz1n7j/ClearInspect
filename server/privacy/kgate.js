@@ -89,7 +89,7 @@ function suppressSmallCells(cells, { k = LOCATION_K_MIN } = {}) {
 
 // Columns needed to count classes. Never select=*; property_address is read only to derive the coarse
 // tuple server-side for legacy rows and is never returned.
-const GROUP_COLS = "state,city,zip3,county,metro,property_address,report_year,inspection_date,year_built,year_built_decade,property_type";
+const GROUP_COLS = "state,city,zip3,county,metro,property_address,report_year,inspection_date,year_built,property_type"; // decade is derived from year_built; there is no year_built_decade column
 async function fetchGroupIndex(sbGet) {
   const rows = await sbGet(`inspection_reports?select=${GROUP_COLS}&review_status=eq.approved&limit=10000`);
   return buildGroupIndex(Array.isArray(rows) ? rows : []);

@@ -18,6 +18,8 @@ alter table public.inspection_reports
   add column if not exists zip3 char(3),
   add column if not exists county text,
   add column if not exists metro text,
+  add column if not exists year_built int,                -- written at ingest, k-gate class dimension (only the decade is ever shown)
+  add column if not exists property_type text,            -- written at ingest, k-gate class dimension
   add column if not exists quarantined_at timestamptz not null default now(),
   add column if not exists purge_originals_after timestamptz not null default now() + interval '90 days',
   add column if not exists originals_purged_at timestamptz;
