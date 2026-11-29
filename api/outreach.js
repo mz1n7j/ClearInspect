@@ -1,7 +1,7 @@
 // /api/outreach — ADMIN ONLY. Sends role-targeted invitation / feedback emails via Resend.
 // Each recipient gets their own private email (no shared To/CC), so addresses are never exposed.
 // Body: { emails: string[], subject, bodyText, audience, replyTo?, senderName? }
-const { requireUser, requireRole } = require("../server/auth");
+const { getBearer, getRole, isAdminRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   const SB = process.env.SUPABASE_URL;
@@ -14,7 +14,7 @@ module.exports = async function handler(req, res) {
   if (!SB || !SK) return res.status(500).json({ error: "Server is not configured." });
   if (!RESEND_API_KEY || !EMAIL_FROM) return res.status(500).json({ error: "Email isn't configured (RESEND_API_KEY / EMAIL_FROM)." });
 
-  const token = (req.headers.authorization || "").replace("Bearer ", "");
+  const token = getBearer(req);
   if (!token) return res.status(401).json({ error: "Login required." });
 
   // Verify the caller…
@@ -26,9 +26,8 @@ module.exports = async function handler(req, res) {
     userId = ud.id; userEmail = (ud.email || "").toLowerCase();
   } catch (e) { console.error("outreach auth error:", e.message); return res.status(401).json({ error: "Could not verify session." }); }
 
-  if (await requireRole({ id: userId }, ["admin"], { SB, SK }) !== "admin") {
-    return res.status(403).json({ error: "FORBIDDEN" });
-  }
+  // Admin only (DB-verified role): otherwise any account could send mail from our domain.
+  if (!isAdminRole(await getRole(SB, SK, userId))) return res.status(403).json({ error: "Admin access required.", code: "FORBIDDEN" });
 
   const { emails, subject, bodyText, replyTo, senderName } = req.body || {};
   if (!subject || !bodyText) return res.status(400).json({ error: "Subject and message are required." });
@@ -86,5 +85,6 @@ module.exports = async function handler(req, res) {
     });
   } catch (e) { console.error("outreach metric error:", e.message); }
 
+  if (failed.length) console.error("outreach failures:", failed.length);
   return res.status(200).json({ sent: sent.length, failed: failed.length, total: clean.length });
 };

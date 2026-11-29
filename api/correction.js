@@ -157,6 +157,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action" });
   } catch (err) {
     console.error("correction error:", err.message);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
