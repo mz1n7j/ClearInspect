@@ -1,19 +1,16 @@
 // api/yearly.js — Run via Vercel Cron on Jan 1st each year
 // Add to vercel.json: {"crons":[{"path":"/api/yearly","schedule":"0 0 1 1 *"}]}
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
 
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   const CRON_SECRET = process.env.CRON_SECRET;
 
-  // Secure the endpoint
-  if (req.method === "GET") {
-    const auth = req.headers.authorization;
-    if (CRON_SECRET && auth !== `Bearer ${CRON_SECRET}`) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
+  // Secure the endpoint: every method must present CRON_SECRET; fail closed if it is not configured.
+  if (!CRON_SECRET || req.headers.authorization !== `Bearer ${CRON_SECRET}`) {
+    return res.status(401).json({ error: "Unauthorized" });
   }
+  res.removeHeader("Access-Control-Allow-Origin");
 
   if (!SB || !SK) return res.status(500).json({ error: "DB not configured" });
 
@@ -22,7 +19,7 @@ module.exports = async function handler(req, res) {
   try {
     // Get all completed reports for the year
     const r = await fetch(
-      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&select=*`,
+      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&select=license_no,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
       { headers: { "apikey": SK, "Authorization": `Bearer ${SK}` } }
     );
     const reports = await r.json();
@@ -33,7 +30,7 @@ module.exports = async function handler(req, res) {
     // Group by license number
     const byLicense = {};
     for (const rpt of reports) {
-      const key = rpt.license_no || `unknown_${rpt.inspector_name}`;
+      const key = rpt.license_no || "unknown";
       if (!byLicense[key]) byLicense[key] = [];
       byLicense[key].push(rpt);
     }
@@ -58,13 +55,10 @@ module.exports = async function handler(req, res) {
 
       const grades = rpts.map(r=>r.inspector_grade||"C");
       const avgGrade = grades.sort((a,b)=>grades.filter(v=>v===b).length-grades.filter(v=>v===a).length)[0];
-      const inspName = rpts[0]?.inspector_name || "Unknown";
-
-      allAvgScores.push({ licenseNo, avgTrust, inspName });
+      allAvgScores.push({ licenseNo, avgTrust });
 
       summaries.push({
         license_no: licenseNo,
-        inspector_name: inspName,
         year: Number(year),
         total_inspections: count,
         avg_trust_score: avgTrust,
@@ -114,7 +108,6 @@ module.exports = async function handler(req, res) {
       year,
       inspectorsProcessed: summaries.length,
       reportsProcessed: reports.length,
-      topInspector: allAvgScores[0]?.inspName,
     });
 
   } catch (err) {
