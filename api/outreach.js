@@ -1,6 +1,8 @@
 // /api/outreach — ADMIN ONLY. Sends role-targeted invitation / feedback emails via Resend.
 // Each recipient gets their own private email (no shared To/CC), so addresses are never exposed.
 // Body: { emails: string[], subject, bodyText, audience, replyTo?, senderName? }
+const { requireUser, requireRole } = require("../server/auth");
+
 module.exports = async function handler(req, res) {
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
@@ -24,7 +26,9 @@ module.exports = async function handler(req, res) {
     userId = ud.id; userEmail = (ud.email || "").toLowerCase();
   } catch (e) { console.error("outreach auth error:", e.message); return res.status(401).json({ error: "Could not verify session." }); }
 
-  // Any signed-in user may send invites (word-of-mouth growth). Replies route back to the sender.
+  if (await requireRole({ id: userId }, ["admin"], { SB, SK }) !== "admin") {
+    return res.status(403).json({ error: "FORBIDDEN" });
+  }
 
   const { emails, subject, bodyText, replyTo, senderName } = req.body || {};
   if (!subject || !bodyText) return res.status(400).json({ error: "Subject and message are required." });
@@ -33,7 +37,7 @@ module.exports = async function handler(req, res) {
   const list = Array.isArray(emails) ? emails : [];
   const clean = [...new Set(list.map(e => String(e || "").trim().toLowerCase()).filter(e => EMAIL_RE.test(e)))];
   if (!clean.length) return res.status(400).json({ error: "No valid email addresses to send to." });
-  if (clean.length > 50) return res.status(400).json({ error: "Please send to 50 or fewer addresses per batch (email providers rate-limit large bursts)." });
+  if (clean.length > 10) return res.status(400).json({ error: "Please send to 10 or fewer addresses per batch." });
 
   const safe = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const paras = String(bodyText).split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
@@ -82,5 +86,5 @@ module.exports = async function handler(req, res) {
     });
   } catch (e) { console.error("outreach metric error:", e.message); }
 
-  return res.status(200).json({ sent: sent.length, failed: failed.length, failures: failed, total: clean.length });
+  return res.status(200).json({ sent: sent.length, failed: failed.length, total: clean.length });
 };
