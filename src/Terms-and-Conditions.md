@@ -1,14 +1,14 @@
 # InspectorTrust — Terms & Conditions and Disclaimer
 
-**Last updated: June 4, 2026**
+**Last updated: November 28, 2026**
 
-> **Template notice:** This document is a starting template, not legal advice. Because InspectorTrust publishes AI-generated ratings about real, named third parties, have a licensed attorney in your jurisdiction review and adapt it before relying on it. Fill in the bracketed items.
+> **Template notice:** This document is a starting template, not legal advice. Have a licensed attorney in your jurisdiction review and adapt it before relying on it. Fill in the remaining bracketed items.
 
 ## 1. Acceptance of Terms
 By accessing or using InspectorTrust (the "Service"), creating an account, or submitting any content, you agree to these Terms & Conditions and the disclaimers below. If you do not agree, do not use the Service.
 
-## 2. Nature of the Service; AI-Generated Opinions
-InspectorTrust uses automated artificial-intelligence systems to analyze inspection-report content submitted by users and to generate scores, "Balance Scores," letter grades, report completeness flags, rankings, and written summaries. All such outputs are automated, algorithmically generated **opinions and commentary**. They are **not** statements of fact, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board, government authority, or the operator of the Service. The operator does not personally review, author, endorse, or vouch for any individual rating and makes no human determination about any inspector or report.
+## 2. Nature of the Service; AI-Generated Analysis
+Inspector Trust uses automated artificial-intelligence tools to analyze inspection-report content that users submit and to produce report-level summaries and report completeness flags (for example, whether a report addresses a particular system or section). These outputs describe the content of a submitted document only. They are not ratings of any inspector, and they are not statements of fact about any person, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board or government authority. AI outputs can be incomplete or wrong. Our staff may review outputs for quality, but that review does not verify the underlying inspection. We do not publish scores, grades, rankings or risk labels about individual inspectors. If we ever offer inspector-level features, we will update these Terms before doing so.
 
 ## 3. No Professional Advice
 The Service does not provide legal, financial, real-estate, engineering, or professional home-inspection advice. All outputs are informational only. You must independently verify all information and consult qualified professionals before making any decision. Any reliance on the Service or its outputs is at your sole risk.
@@ -28,11 +28,11 @@ You agree to defend, indemnify, and hold harmless the operator and its owners, m
 ## 8. User-Submitted Content
 You are solely responsible for any inspection reports, addresses, names, emails, or other content you submit, and you represent and warrant that you have the right to submit it and that it is accurate. The operator does not verify the truth of submitted content and is not responsible for it. AI outputs are derived solely from content submitted by users.
 
-## 9. Ratings, Commentary, and Corrections
-Scores, grades, and commentary are protected statements of opinion based on the documents submitted to the Service. If you are an inspector or other party who believes an output is inaccurate, your exclusive remedy is to submit a correction request through the Service, which the operator may review and act upon at its sole discretion.
+## 9. Report Analysis, Corrections, and Takedown
+Report summaries and completeness flags reflect only the documents submitted to the Service. If you are an inspector, property owner, or anyone named or identifiable in content on the Service and you believe it is inaccurate, identifies you, or should be removed, you can request a correction or takedown at inspectortrustfeedback@gmail.com. We aim to acknowledge requests within 2 business days and to decide within 10 business days, and we may hide disputed content while we review it. Using this process does not limit any rights you have under law.
 
 ## 10. Informational Purpose
-The Service and its outputs are provided for general informational purposes. Nothing in the Service is intended to assert as fact that any person engaged in wrongdoing; ratings reflect automated analysis of submitted documents only.
+The Service and its outputs are provided for general informational purposes. Nothing in the Service is intended to assert as fact that any person engaged in wrongdoing; report summaries and completeness flags reflect automated analysis of submitted documents only.
 
 ## 11. Eligibility and Accounts
 You must be at least 18 years old and provide accurate registration information. You are responsible for activity under your account and for safeguarding your credentials.
@@ -56,4 +56,4 @@ The operator may suspend or terminate your access at any time, with or without c
 If any provision of these Terms is held invalid or unenforceable, that provision shall be enforced to the maximum extent permissible and the remaining provisions shall remain in full force and effect.
 
 ## 18. Contact
-Questions about these Terms: [your contact email]. Operated by [your legal entity name], [state of formation].
+Questions about these Terms: inspectortrustfeedback@gmail.com. Operated by [your legal entity name], [state of formation].
