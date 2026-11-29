@@ -1,5 +1,5 @@
-const { billingEnabled } = require("../server/billing");
-const { safeSignupRole } = require("../server/authz");
+const crypto = require("crypto");
+const { safeSignupRole, requireUser, getRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -12,8 +12,19 @@ module.exports = async function handler(req, res) {
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     return res.status(500).json({ error: "Server configuration error." });
   }
-  const { action, email, password, name, role, licenseNumber } = req.body;
+  const { action, email, password, name, role, licenseNumber } = req.body || {};
   try {
+    // ── ME: server-truthful profile for gating UI. Role comes from profiles.role, never the client. ──
+    if (action === "me") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
+      const userRole = await getRole(SUPABASE_URL, SUPABASE_KEY, user.id); // null on any failure (fail closed)
+      let publicUserId = null; // HMAC pseudonym (same scheme as backend-pipeline-hardening); null if key unset
+      const k = Buffer.from(process.env.PUBLIC_ID_HMAC_KEY_B64 || "", "base64");
+      if (k.length === 32) publicUserId = `usr_${crypto.createHmac("sha256", k).update(String(user.id)).digest("base64url").slice(0, 22)}`;
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({ role: userRole, public_user_id: publicUserId, email: user.email || null });
+    }
     if (action === "signup") {
       // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
       const safeRole = safeSignupRole(role);
@@ -37,7 +48,7 @@ module.exports = async function handler(req, res) {
       const signupData = await signupRes.json();
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
-      // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
+      // Everyone subscribes at signup (checkout runs first), so the account is active.
       await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
@@ -54,7 +65,7 @@ module.exports = async function handler(req, res) {
           license_number: licenseNumber || null,
           trial_started_at: null,
           inspection_count: 0,
-          subscription_status: billingEnabled() ? "active" : "free_beta",
+          subscription_status: "active",
         }),
       });
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
