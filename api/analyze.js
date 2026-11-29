@@ -1,8 +1,20 @@
 const crypto = require("crypto");
 const { billingEnabled, hasAccess } = require("../server/billing");
-const { requireUser, requireRole } = require("../server/auth");
 const { toLegacyReportView } = require("../server/privacy/allowlist");
-const { track } = require("../server/events");
+const { requireUser, getRole, isAdminRole, stripStaffOnly } = require("../server/authz");
+
+// Ops kill switch: AI analysis is OFF unless AI_ANALYSIS_ENABLED is exactly "true".
+// While off, no report text is sent to the model provider and nothing is stored or returned.
+const aiAnalysisEnabled = () => process.env.AI_ANALYSIS_ENABLED === "true";
+const AI_DISABLED_BODY = {
+  status: "paused",
+  aiAnalysis: "disabled",
+  stored: false,
+  code: "AI_ANALYSIS_DISABLED",
+  error: "AI analysis is paused during beta while reports go through manual privacy review. Your report was not uploaded or stored.",
+  message: "AI analysis is paused during beta while reports go through manual privacy review. Your report was not uploaded or stored.",
+};
+const EMPTY_PARSED = { inspectorName: "", companyName: "", licenseNo: "", street: "", city: "", state: "", zip: "", buyerEmail: "", sellerEmail: "", realtorEmail: "", inspectionDate: "" };
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -17,7 +29,7 @@ module.exports = async function handler(req, res) {
   const ATTOM = process.env.ATTOM_API_KEY;
   const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
 
-  if (!AK) return res.status(500).json({ error: "Anthropic API key not configured." });
+  if (!AK && aiAnalysisEnabled()) return res.status(500).json({ error: "Server error." });
 
   // FIX: yearBuilt, homeAge, propertyType, and sqft are now destructured from
   // req.body. They were referenced in the analyze block below but never declared,
@@ -116,6 +128,8 @@ module.exports = async function handler(req, res) {
     if (mode === "parse") {
       const user = await requireUser(req, res, { SB, SK });
       if (!user) return;
+      // AI off: no model call; empty fields so the live form simply stays blank for manual entry.
+      if (!aiAnalysisEnabled()) return res.status(200).json({ parsed: { ...EMPTY_PARSED }, ...AI_DISABLED_BODY });
       if (!reportText || reportText.trim().length < 10) {
         return res.status(400).json({ error: "Report text too short." });
       }
@@ -164,14 +178,12 @@ let parsed;
 
     // ── ANALYZE MODE ──────────────────────────────────────────
     if (mode === "analyze") {
-      const token = (req.headers.authorization||"").replace("Bearer ","");
-      if (!token) return res.status(401).json({ error: "Login required.", code: "AUTH_REQUIRED" });
-
-      const userRes = await fetch(`${SB}/auth/v1/user`, {
-        headers: { "apikey": SK, "Authorization": `Bearer ${token}` },
-      });
-      const userData = await userRes.json();
-      if (!userRes.ok) return res.status(401).json({ error: "Session expired. Please sign back in.", code: "SESSION_EXPIRED" });
+      const userData = await requireUser(req, res, { SB, SK });
+      if (!userData) return;
+      // AI off: reject BEFORE any DB insert, ATTOM lookup, model call or party email.
+      // 503 (not 2xx) on purpose: the live frontend renders a 2xx without `analysis` into
+      // ReportView, which dereferences analysis.inspectorGrade and crashes; on non-2xx it shows data.error as a toast.
+      if (!aiAnalysisEnabled()) return res.status(503).json(AI_DISABLED_BODY);
       const userId = userData.id;
 
       const profiles = await sbGet(`profiles?id=eq.${userId}&select=*`);
@@ -465,8 +477,6 @@ ${reportClean}`,
         updateInspectorScores(licenseNo, SB, SK).catch(console.error);
       }
 
-      track("report_analyzed", { userId, role: profile && profile.role, props: { source: "analyze", saved: !!reportId } });
-
       // ── Notify parties: actually email the AI-written summaries via Resend ──
       const notified = [];
       const partyTargets = [
@@ -479,7 +489,7 @@ ${reportClean}`,
         if (!to) continue;
         const shareToken = await createShareToken(SB, SK, reportId, to);
         const reportUrl = shareToken ? `${SITE_URL}?shared=${shareToken}` : SITE_URL;
-        const ok = await sendPartyEmail({ to, propertyAddress, inspectorName, role: p.type, body: p.body, analysis, reportUrl });
+        const ok = await sendPartyEmail({ to, propertyAddress, inspectorName, role: p.type, body: p.body, analysis: stripStaffOnly(analysis), reportUrl });
         if (ok) {
           notified.push(p.type);
           if (reportId) sbPost("email_sends", {
@@ -492,7 +502,9 @@ ${reportClean}`,
         }
       }
 
-      return res.status(200).json({ analysis: { ...analysis, buyerEmail: buyerEmail||"", sellerEmail: sellerEmail||"", realtorEmail: realtorEmail||"" }, reportId, saved: !!reportId, propertyData, notified });
+      // Legal ruling: fraud risk / inspector grade / red flags are staff-only (DB-verified admin).
+      const outAnalysis = profile?.role === "admin" ? analysis : stripStaffOnly(analysis);
+      return res.status(200).json({ analysis: { ...outAnalysis, buyerEmail: buyerEmail||"", sellerEmail: sellerEmail||"", realtorEmail: realtorEmail||"" }, reportId, saved: !!reportId, propertyData, notified });
     }
 
     // ── RESEND EMAIL MODE ─────────────────────────────────────
@@ -505,9 +517,8 @@ ${reportClean}`,
       const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(rid)}&select=id,submitted_by,created_at`);
       const report = reports[0];
       if (!report) return res.status(404).json({ error: "Report not found." });
-      const admin = await requireRole(user, ["admin"], { SB, SK });
-      if (admin !== "admin" && report.submitted_by !== user.id) {
-        return res.status(403).json({ error: "FORBIDDEN" });
+      if (report.submitted_by !== user.id && !isAdminRole(await getRole(SB, SK, user.id))) {
+        return res.status(403).json({ error: "You can only resend emails for reports you submitted.", code: "FORBIDDEN" });
       }
 
       const fiveYearsAgo = new Date(Date.now() - 5*365*24*60*60*1000).toISOString();
@@ -534,12 +545,11 @@ ${reportClean}`,
       const { reportId: rid } = req.body;
       if (!rid) return res.status(400).json({ error: "Report ID required." });
 
-      const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(rid)}&select=id,submitted_by,buyer_email,seller_email,realtor_email,property_address,inspector_name,analysis_data,created_at`);
+      const reports = await sbGet(`inspection_reports?id=eq.${encodeURIComponent(rid)}&select=id,submitted_by,buyer_email,seller_email,realtor_email,property_address,inspector_name,analysis_data`);
       const report = reports[0];
       if (!report) return res.status(404).json({ error: "Report not found." });
-      const admin = await requireRole(user, ["admin"], { SB, SK });
-      if (admin !== "admin" && report.submitted_by !== user.id) {
-        return res.status(403).json({ error: "FORBIDDEN" });
+      if (report.submitted_by !== user.id && !isAdminRole(await getRole(SB, SK, user.id))) {
+        return res.status(403).json({ error: "You can only email parties for reports you submitted.", code: "FORBIDDEN" });
       }
 
       const a = report.analysis_data || {};
@@ -554,7 +564,7 @@ ${reportClean}`,
         if (!to) continue;
         const shareToken = await createShareToken(SB, SK, rid, to);
         const reportUrl = shareToken ? `${SITE_URL}?shared=${shareToken}` : SITE_URL;
-        const ok = await sendPartyEmail({ to, propertyAddress: report.property_address || "", inspectorName: report.inspector_name || "", role: p.type, body: p.body, analysis: a, reportUrl });
+        const ok = await sendPartyEmail({ to, propertyAddress: report.property_address || "", inspectorName: report.inspector_name || "", role: p.type, body: p.body, analysis: stripStaffOnly(a), reportUrl });
         if (ok) {
           notified.push(p.type);
           await sbPost("email_sends", {
@@ -571,48 +581,59 @@ ${reportClean}`,
 
     // ── GET REPORTS DASHBOARD ─────────────────────────────────
     if (mode === "get_reports") {
-      const token = (req.headers.authorization||"").replace("Bearer ","");
-      if (!token) return res.status(401).json({ error: "Login required." });
+      // SECURITY (CR-02): the token MUST verify with Supabase Auth; a bogus/empty Bearer is 401.
+      // Role comes from profiles (never the client). Non-admins see ONLY their own reports,
+      // through an allowlist (no inspector identity, address, emails, license, fraud risk or grade).
+      const user = await requireUser(req, res, { SB, SK });
+      if (!user) return;
+      const viewerId = user.id;
+      const viewerRole = await getRole(SB, SK, viewerId);
+      const isAdmin = isAdminRole(viewerRole);
       const { search, filterYear, filterRisk } = req.body;
 
-      // SECURITY: the token must be a valid session. Previously an invalid token still returned 100 raw reports.
-      let viewerId = null, viewerRole = null;
-      try {
-        const vr = await fetch(`${SB}/auth/v1/user`, { headers: { "apikey": SK, "Authorization": `Bearer ${token}` } });
-        if (!vr.ok) return res.status(401).json({ error: "Session expired.", code: "SESSION_EXPIRED" });
-        const ud = await vr.json();
-        if (!ud?.id) return res.status(401).json({ error: "Session expired.", code: "SESSION_EXPIRED" });
-        viewerId = ud.id;
-        const profs = await sbGet(`profiles?id=eq.${viewerId}&select=role`);
-        viewerRole = profs[0]?.role || null;
-      } catch (e) { return res.status(401).json({ error: "Could not verify session." }); }
-
-      // Never select=* — only columns needed to compute the allowlisted view and can_flag.
-      const REPORT_COLS = "id,property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,created_at,completed_at,status,submitted_by,year_built,property_type";
-      let query = `inspection_reports?select=${REPORT_COLS}&order=created_at.desc&limit=100`;
-      if (filterYear) query += `&report_year=eq.${filterYear}`;
-      if (filterRisk) query += `&fraud_risk=eq.${filterRisk}`;
+      // Never select=* — only the columns needed for the allowlisted view (and, for staff, search).
+      // Non-staff queries never even read fraud_risk / inspector_grade (legal ruling: staff-only).
+      const REPORT_COLS = "id,property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,created_at,completed_at,status,submitted_by,year_built,property_type";
+      const STAFF_COLS = `${REPORT_COLS},inspector_grade,fraud_risk,inspector_name,company_name,license_no`;
+      let query = `inspection_reports?select=${isAdmin ? STAFF_COLS : REPORT_COLS}&order=created_at.desc&limit=100`;
+      if (!isAdmin) query += `&submitted_by=eq.${encodeURIComponent(viewerId)}`;
+      if (filterYear && /^\d{4}$/.test(String(filterYear))) query += `&report_year=eq.${filterYear}`;
+      if (isAdmin && filterRisk && /^(Low|Moderate|High)$/.test(String(filterRisk))) query += `&fraud_risk=eq.${filterRisk}`;
 
       const reports = await sbGet(query);
 
-      const view = (r) => {
-        const out = toLegacyReportView(r) || {};
-        out.can_flag = viewerRole === "admin" || (viewerRole === "realtor" && !!viewerId && r.submitted_by === viewerId);
-        return out;
-      };
-      let filtered = reports.map(view);
+      if (!isAdmin) {
+        // Defense in depth: re-check ownership even though the query is scoped.
+        // Own reports only, through the privacy allowlist (coarse location, no identity, emails,
+        // license, fraud risk or grade). The owner's own report id is kept so they can share/flag it.
+        const own = reports.filter(r => r && r.submitted_by === viewerId);
+        let view = own.map(r => ({ ...(toLegacyReportView(r) || {}), id: r.id, can_flag: viewerRole === "realtor" }));
+        if (search) {
+          const q = String(search).toLowerCase();
+          view = view.filter(r =>
+            String(r.state || "").toLowerCase().includes(q) ||
+            String(r.city || "").toLowerCase().includes(q) ||
+            String(r.zip3 || "").includes(q) ||
+            String(r.public_id || "").toLowerCase().includes(q)
+          );
+        }
+        return res.status(200).json({ reports: view, viewerRole });
+      }
+
+      let filtered = reports;
       if (search) {
         const q = String(search).toLowerCase();
-        filtered = filtered.filter(r =>
-          String(r.state||"").toLowerCase().includes(q) ||
-          String(r.city||"").toLowerCase().includes(q) ||
-          String(r.zip3||"").includes(q) ||
-          String(r.public_id||"").toLowerCase().includes(q) ||
-          String(r.inspector_grade||"").toLowerCase() === q
+        filtered = reports.filter(r =>
+          r.inspector_name?.toLowerCase().includes(q) ||
+          r.company_name?.toLowerCase().includes(q) ||
+          r.property_address?.toLowerCase().includes(q) ||
+          r.license_no?.toLowerCase().includes(q)
         );
       }
 
-      return res.status(200).json({ reports: filtered, viewerRole });
+      // DB-verified admin: staff view (admin may flag any report). Fraud risk and grade are staff-only.
+      const enriched = filtered.map(({ report_photos, ...r }) => ({ ...r, can_flag: true }));
+      return res.status(200).json({ reports: enriched, viewerRole });
     }
 
     // ── DELETE REPORT (admin only) ───────────────────────────
@@ -657,7 +678,7 @@ ${reportClean}`,
       if (!r.ok) {
         const detail = await r.text();
         console.error(`delete report ${reportId} FAILED ${r.status}: ${detail}`);
-        return res.status(500).json({ error: "Delete failed.", details: detail });
+        return res.status(500).json({ error: "Delete failed." });
       }
       return res.status(200).json({ success: true });
     }
@@ -714,7 +735,7 @@ ${reportClean}`,
 
   } catch (err) {
     console.error("analyze error:", err.message);
-    return res.status(500).json({ error: "Server error: " + err.message });
+    return res.status(500).json({ error: "Server error." });
   }
 };
 
@@ -757,14 +778,12 @@ async function sendPartyEmail({ to, propertyAddress, inspectorName, role, body, 
   const nl2br = (s) => esc(s).replace(/\n/g, "<br>");
   const a = analysis || {};
   const roleLabel = String(role || "").charAt(0).toUpperCase() + String(role || "").slice(1);
-  const grade = a.inspectorGrade || "—";
-  const gradeColor = grade === "A" ? "#27ae60" : grade === "B" ? "#b8902f" : grade === "C" ? "#e67e22" : "#c0392b";
   const trust = (a.trustScore === undefined || a.trustScore === null || a.trustScore === "") ? "—" : a.trustScore;
   const balance = (a.balanceScore === undefined || a.balanceScore === null || a.balanceScore === "") ? "—" : a.balanceScore;
   const strengths = Array.isArray(a.strengths) ? a.strengths.filter(Boolean) : [];
   const concerns = Array.isArray(a.concerns) ? a.concerns.filter(Boolean) : [];
   const recommendation = a.recommendation || "";
-  const subject = `Inspection analysis${propertyAddress ? ` — ${propertyAddress}` : ""} · Grade ${grade}`;
+  const subject = `Inspection analysis${propertyAddress ? ` — ${propertyAddress}` : ""}`;
   const list = (items) => `<ul style="margin:6px 0 0;padding-left:20px;color:#222;font-size:14px;line-height:1.6;">${items.map(i=>`<li style="margin-bottom:4px;">${esc(i)}</li>`).join("")}</ul>`;
   try {
     const r = await fetch("https://api.resend.com/emails", {
@@ -779,15 +798,11 @@ async function sendPartyEmail({ to, propertyAddress, inspectorName, role, body, 
           <p style="color:#666;font-size:13px;margin:0 0 18px;">Prepared for the ${roleLabel}${propertyAddress ? ` &middot; ${esc(propertyAddress)}` : ""}${inspectorName ? ` &middot; Inspector: ${esc(inspectorName)}` : ""}</p>
           <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border:1px solid #eee;border-radius:10px;margin-bottom:20px;">
             <tr>
-              <td style="padding:16px;text-align:center;border-right:1px solid #eee;width:33%;">
-                <div style="font-size:32px;font-weight:800;color:${gradeColor};line-height:1;">${esc(grade)}</div>
-                <div style="font-size:11px;color:#888;margin-top:4px;text-transform:uppercase;letter-spacing:0.5px;">Grade</div>
-              </td>
-              <td style="padding:16px;text-align:center;border-right:1px solid #eee;width:33%;">
+              <td style="padding:16px;text-align:center;border-right:1px solid #eee;width:50%;">
                 <div style="font-size:24px;font-weight:700;color:#1a1a1a;line-height:1;">${esc(trust)}</div>
                 <div style="font-size:11px;color:#888;margin-top:4px;text-transform:uppercase;letter-spacing:0.5px;">Trust Score</div>
               </td>
-              <td style="padding:16px;text-align:center;width:33%;">
+              <td style="padding:16px;text-align:center;width:50%;">
                 <div style="font-size:24px;font-weight:700;color:#1a1a1a;line-height:1;">${esc(balance)}</div>
                 <div style="font-size:11px;color:#888;margin-top:4px;text-transform:uppercase;letter-spacing:0.5px;">Balance</div>
               </td>
