@@ -99,3 +99,15 @@ revoke all on public.inspection_reports from anon, authenticated;
 
 -- Storage: bucket "inspection-photos" must be PRIVATE (signed URLs only). Objects older than 90 days are
 -- deleted by /api/retention via the Storage API (deleting storage.objects rows directly would orphan files).
+
+-- ── Inspector listing confirm: bind to caller + idempotency (InspectQA low #3) ──────────────────────
+do $$
+begin
+  if to_regclass('public.inspector_profiles') is not null then
+    alter table public.inspector_profiles add column if not exists user_id uuid;
+    alter table public.inspector_profiles add column if not exists stripe_customer_id text;
+    alter table public.inspector_profiles add column if not exists stripe_session_id text;
+    create unique index if not exists inspector_profiles_stripe_session_uidx
+      on public.inspector_profiles (stripe_session_id) where stripe_session_id is not null;
+  end if;
+end $$;

@@ -316,6 +316,7 @@ ${clean}`, 3000, true);
           try { a = decryptJSON(r.analysis_enc, analysisAad(r.id)); } catch (_) { a = null; }
           const known = knownFromIdentity(identityOf(r));
           const candidate = a ? toPublicAnalysis(a, { staff: true }) : null;
+          if (candidate) for (const k of ["emailBuyer", "emailSeller", "emailRealtor"]) if (typeof a[k] === "string") candidate[k] = a[k].slice(0, 2000);
           let gate = [];
           try { if (candidate) assertPublishable(candidate, known); } catch (e) { gate = (e.findings || []).map((f) => ({ path: f.path, type: f.type })); }
           return { public_id: reportPublicId(r), state: r.state || undefined, inspection_year: r.report_year, year_built_decade: decadeLabel(r.year_built),
@@ -341,8 +342,11 @@ ${clean}`, 3000, true);
       try { stored = decryptJSON(row.analysis_enc, analysisAad(row.id)); } catch (_) { stored = null; }
       const candidate = body.analysis && typeof body.analysis === "object" ? body.analysis : stored;
       if (!candidate) return res.status(409).json({ error: "NO_ANALYSIS" });
-      const publishable = toPublicAnalysis(candidate, { staff: true });
+      // Party-email paragraphs are model text too: they go through the same gate and are stored alongside.
       const known = knownFromIdentity(identityOf(row));
+      const emailText = {};
+      for (const k of ["emailBuyer", "emailSeller", "emailRealtor"]) if (typeof candidate[k] === "string") emailText[k] = redactDeep(candidate[k].slice(0, 2000), known);
+      const publishable = { ...toPublicAnalysis(candidate, { staff: true }), ...emailText };
       try { assertPublishable(publishable, known); }
       catch (e) {
         const types = [...new Set((e.findings || []).map((f) => f.type))];
