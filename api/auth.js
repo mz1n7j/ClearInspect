@@ -1,10 +1,11 @@
-const { cors, sendError } = require("../server/http");
-const { billingEnabled } = require("../server/billing");
-const { requireUser } = require("../server/auth");
-const { publicId } = require("../server/privacy/crypto");
+const crypto = require("crypto");
+const { safeSignupRole, requireUser, getRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
-  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -12,33 +13,21 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ error: "Server configuration error." });
   }
   const { action, email, password, name, role, licenseNumber } = req.body || {};
-  // SECURITY: privileged roles (admin, dispute_analyst) are NEVER self-assignable at public signup.
-  const VALID_ROLES = ["buyer", "seller", "realtor", "inspector"];
   try {
-    // ── ME: server-truthful profile for gating UI (role comes from profiles.role, never the client) ──
+    // ── ME: server-truthful profile for gating UI. Role comes from profiles.role, never the client. ──
     if (action === "me") {
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      let role = null;
-      try {
-        const r = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=role`, {
-          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` },
-        });
-        const row = r.ok ? (await r.json())[0] : null;
-        if (row && typeof row.role === "string") role = row.role;
-      } catch (_) {}
-      let publicUserId = null; // HMAC pseudonym; null (fail closed) if the key isn't configured
-      if (process.env.PUBLIC_ID_HMAC_KEY_B64) { try { publicUserId = publicId("usr", user.id); } catch (_) {} }
+      const userRole = await getRole(SUPABASE_URL, SUPABASE_KEY, user.id); // null on any failure (fail closed)
+      let publicUserId = null; // HMAC pseudonym (same scheme as backend-pipeline-hardening); null if key unset
+      const k = Buffer.from(process.env.PUBLIC_ID_HMAC_KEY_B64 || "", "base64");
+      if (k.length === 32) publicUserId = `usr_${crypto.createHmac("sha256", k).update(String(user.id)).digest("base64url").slice(0, 22)}`;
       res.setHeader("Cache-Control", "no-store");
-      return res.status(200).json({
-        role,
-        public_user_id: publicUserId,
-        email: user.email || null,
-      });
+      return res.status(200).json({ role: userRole, public_user_id: publicUserId, email: user.email || null });
     }
-
     if (action === "signup") {
-      const safeRole = VALID_ROLES.includes(role) ? role : "buyer";
+      // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
+      const safeRole = safeSignupRole(role);
       // Realtors and inspectors are licensed professionals — require a license number.
       if ((safeRole === "realtor" || safeRole === "inspector") && !licenseNumber) {
         return res.status(400).json({ error: "Realtors and inspectors must provide a license number." });
@@ -59,7 +48,7 @@ module.exports = async function handler(req, res) {
       const signupData = await signupRes.json();
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
-      // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
+      // Everyone subscribes at signup (checkout runs first), so the account is active.
       await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
@@ -76,7 +65,7 @@ module.exports = async function handler(req, res) {
           license_number: licenseNumber || null,
           trial_started_at: null,
           inspection_count: 0,
-          subscription_status: billingEnabled() ? "active" : "free_beta",
+          subscription_status: "active",
         }),
       });
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
@@ -191,6 +180,6 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return sendError(res, 500, "SERVER_ERROR");
+    return res.status(500).json({ error: "Server error." });
   }
 };
