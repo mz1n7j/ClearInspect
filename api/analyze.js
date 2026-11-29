@@ -477,6 +477,8 @@ ${reportClean}`,
         updateInspectorScores(licenseNo, SB, SK).catch(console.error);
       }
 
+      track("report_analyzed", { userId, role: profile && profile.role, props: { source: "analyze", saved: !!reportId } });
+
       // ── Notify parties: actually email the AI-written summaries via Resend ──
       const notified = [];
       const partyTargets = [
@@ -593,7 +595,7 @@ ${reportClean}`,
 
       // Never select=* — only the columns needed for the allowlisted view (and, for staff, search).
       // Non-staff queries never even read fraud_risk / inspector_grade (legal ruling: staff-only).
-      const REPORT_COLS = "id,property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,created_at,completed_at,status,submitted_by,year_built,property_type";
+      const REPORT_COLS = "id,property_address,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,created_at,completed_at,status,submitted_by"; // year_built/property_type live only on published_reports (migration 0001); selecting them here makes PostgREST 400
       const STAFF_COLS = `${REPORT_COLS},inspector_grade,fraud_risk,inspector_name,company_name,license_no`;
       let query = `inspection_reports?select=${isAdmin ? STAFF_COLS : REPORT_COLS}&order=created_at.desc&limit=100`;
       if (!isAdmin) query += `&submitted_by=eq.${encodeURIComponent(viewerId)}`;
@@ -974,3 +976,6 @@ function normalizeDate(v) {
   if (m) { const mo = months[m[1].toLowerCase()]; if (mo) return `${m[3]}-${mo}-${m[2].padStart(2,"0")}`; }
   return "";
 }
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+const { track } = require("../server/events");

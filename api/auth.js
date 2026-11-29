@@ -1,5 +1,6 @@
 const { billingEnabled } = require("../server/billing");
 const crypto = require("crypto");
+const { safeLog } = require("../server/privacy/log");
 const { safeSignupRole, requireUser, getRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
@@ -50,7 +51,7 @@ module.exports = async function handler(req, res) {
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
       // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
-      await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
+      const profileRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -69,6 +70,13 @@ module.exports = async function handler(req, res) {
           subscription_status: billingEnabled() ? "active" : "free_beta",
         }),
       });
+      if (!profileRes || !profileRes.ok) {
+        // e.g. a CHECK/enum on profiles.subscription_status rejecting "free_beta". Log status + PostgREST error code only:
+        // never the body/message (Postgres "Failing row contains (...)" echoes the email).
+        let code;
+        try { const j = await profileRes.json(); if (j && typeof j.code === "string") code = j.code.slice(0, 12); } catch (_) {}
+        safeLog("error", "signup profile insert failed", { route: "auth", action: "signup", status: profileRes ? profileRes.status : 0, code });
+      }
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
       try {
         await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, {
@@ -77,6 +85,8 @@ module.exports = async function handler(req, res) {
           body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.1" }),
         });
       } catch (_) {}
+      track("signup_completed", { userId, role: safeRole });
+      track("terms_accepted", { userId, role: safeRole, props: { terms_version: "1.1", source: "signup" } });
       return res.status(200).json({ success: true });
     }
     if (action === "signin") {
@@ -122,6 +132,7 @@ module.exports = async function handler(req, res) {
         body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.1" }),
       });
       if (!up.ok) { console.error(`accept_terms PATCH ${up.status}: ${await up.text()}`); return res.status(500).json({ error: "Could not record acceptance. Please try again." }); }
+      track("terms_accepted", { userId: u.id, props: { terms_version: "1.1", source: "accept_terms" } });
       return res.status(200).json({ success: true });
     }
     if (action === "request_password_reset") {
@@ -184,3 +195,6 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ error: "Server error." });
   }
 };
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+const { track } = require("../server/events");
