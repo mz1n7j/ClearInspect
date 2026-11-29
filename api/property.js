@@ -1,4 +1,4 @@
-const { requireUser } = require("../server/auth");
+const { requireUser } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -7,6 +7,7 @@ module.exports = async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
+  // Paid third-party lookup: signed-in users only.
   const user = await requireUser(req, res, { SB: process.env.SUPABASE_URL, SK: process.env.SUPABASE_SERVICE_KEY });
   if (!user) return;
 
@@ -76,6 +77,6 @@ module.exports = async function handler(req, res) {
 
   } catch (err) {
     console.error("property lookup error:", err.message);
-    return res.status(200).json({ found: false, reason: "Lookup failed: " + err.message });
+    return res.status(200).json({ found: false, reason: "Lookup failed." });
   }
 };
