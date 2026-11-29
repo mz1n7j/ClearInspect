@@ -142,7 +142,7 @@ module.exports = async (req, res) => {
       });
       if (!ins.ok) {
         const t = await ins.text();
-        res.status(500).json({ error: "Could not file dispute.", detail: t });
+        res.status(500).json({ error: "Could not file dispute." });
         return;
       }
       const created = await ins.json();
@@ -191,7 +191,7 @@ module.exports = async (req, res) => {
       );
       if (!r.ok) {
         const t = await r.text();
-        res.status(500).json({ error: "Could not load disputes.", detail: t });
+        res.status(500).json({ error: "Could not load disputes." });
         return;
       }
       const disputes = await r.json();
@@ -226,7 +226,7 @@ module.exports = async (req, res) => {
       });
       if (!upd.ok) {
         const t = await upd.text();
-        res.status(500).json({ error: "Could not update dispute.", detail: t });
+        res.status(500).json({ error: "Could not update dispute." });
         return;
       }
       const updated = await upd.json();
@@ -240,6 +240,6 @@ module.exports = async (req, res) => {
 
     res.status(400).json({ error: "Unknown action." });
   } catch (e) {
-    res.status(500).json({ error: "Server error.", detail: String(e && e.message || e) });
+    res.status(500).json({ error: "SERVER_ERROR" });
   }
 };
