@@ -1,11 +1,58 @@
-import { useState, useRef, useEffect } from "react";
-import { DisputeButton, DisputesQueue } from "./DisputeComponents";
+import { useState, useRef, useEffect, lazy, Suspense } from "react";
+import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED } from "./config";
+import { formatCityState, locationGroupKey, reportLabel, present, locationLine } from "./privacyDisplay";
+
+// Staff catalog (grades/risk), rankings, and disputes. Loaded only after a
+// server-verified staff check. There is no /api/auth me endpoint today, so
+// isStaff is always false and this chunk is never fetched at runtime.
+const StaffViews = lazy(() => import("./staffViews"));
+
+const ANALYSIS_PAUSED_MSG = "AI analysis is paused while we complete a privacy review";
+function isAnalysisPaused(res, data){
+  data=data&&typeof data==="object"?data:{};
+  return !!(res&&res.status===503 || data.code==="AI_ANALYSIS_DISABLED" || data.status==="paused" || data.aiAnalysis==="disabled");
+}
+function AnalysisPausedNotice(){
+  return (
+    <div style={{background:"#111111",border:"1px solid #1e1e1e",borderRadius:12,padding:"28px 22px",textAlign:"center"}}>
+      <p style={{color:"#e8e8e8",fontSize:18,fontWeight:800,marginBottom:8}}>AI analysis is paused</p>
+      <p style={{color:"#888888",fontSize:14,lineHeight:1.6}}>{ANALYSIS_PAUSED_MSG}</p>
+    </div>
+  );
+}
 
 const genId = () => Math.random().toString(36).slice(2,10);
 const getSession = () => { try { return JSON.parse(localStorage.getItem("it_s")||"null"); } catch { return null; } };
 const saveSession = s => localStorage.setItem("it_s", JSON.stringify(s));
 const clearSession = () => localStorage.removeItem("it_s");
 const fmt = d => new Date(d).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"});
+
+/** City and state only. Never returns a street, house number, or ZIP. */
+
+
+/** Keep findings and numeric sub-scores. Letter grade and risk keys stay out of the public analysis object. */
+function publicAnalysis(a, r){
+  a=a&&typeof a==="object"?a:{};
+  r=r&&typeof r==="object"?r:{};
+  return {
+    trustScore:a.trustScore??r.trust_score??null,
+    balanceScore:a.balanceScore??r.balance_score??null,
+    completenessScore:a.completenessScore??null,
+    technicalScore:a.technicalScore??null,
+    objectivityScore:a.objectivityScore??null,
+    summary:a.summary||"",
+    dealBreakers:a.dealBreakers||[],
+    notableIssues:a.notableIssues||[],
+    minorObservations:a.minorObservations||[],
+    strengths:a.strengths||[],
+    concerns:a.concerns||[],
+    recommendation:a.recommendation||"",
+    homeAgeContext:a.homeAgeContext||"",
+    emailBuyer:a.emailBuyer||"",
+    emailSeller:a.emailSeller||"",
+    emailRealtor:a.emailRealtor||"",
+  };
+}
 
 const C = {
   gold:"#C8A84B",base:"#0e0e0e",surface:"#111111",surface2:"#161616",border:"#1e1e1e",border2:"#2a2a2a",
@@ -131,11 +178,25 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
         onAuth(data.profile,data.session?.access_token);onClose();
         return;
       }
-      // Sign up — route through Stripe subscription checkout first
+      // Sign up — free early access goes straight to /api/auth (no checkout).
+      // When PAYMENTS_ENABLED is true, the Stripe checkout path below is used.
       if(!form.email||!form.password){setError("Email and password are required.");setLoading(false);return;}
       if((form.role==="realtor"||form.role==="inspector")&&!form.licenseNumber){setError("Realtors and inspectors must provide a license number.");setLoading(false);return;}
-      if((form.role==="realtor"||form.role==="inspector")&&!form.interval){setError("Choose a billing plan — monthly or yearly.");setLoading(false);return;}
+      if(PAYMENTS_ENABLED&&(form.role==="realtor"||form.role==="inspector")&&!form.interval){setError("Choose a billing plan — monthly or yearly.");setLoading(false);return;}
       if(!agreed){setError("Please read and agree to the Terms & Conditions to continue.");setLoading(false);return;}
+      if(!PAYMENTS_ENABLED){
+        const res=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signup",email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber})});
+        const data=await res.json();
+        if(!res.ok||!data.success){setError(data.error||"Signup failed.");setLoading(false);return;}
+        const signinRes=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signin",email:form.email,password:form.password})});
+        const signinData=await signinRes.json();
+        if(!signinRes.ok||!signinData.session){setError(signinData.error||"Account created. Please sign in.");setLoading(false);return;}
+        persistPrefs();
+        saveSession({token:signinData.session.access_token,profile:signinData.profile});
+        onAuth(signinData.profile,signinData.session.access_token,true);
+        onClose();
+        return;
+      }
       const res=await fetch("/api/billing",{
         method:"POST",
         headers:{"Content-Type":"application/json"},
@@ -149,9 +210,26 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
         }),
       });
       const data=await res.json();
+      // Compatible with backend-privacy-foundation: billing may return
+      // 200 {freeBeta:true, billing:"disabled"} and no Stripe URL.
+      if(data?.freeBeta===true||data?.billing==="disabled"){
+        const signupRes=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signup",email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber})});
+        const signupData=await signupRes.json();
+        if(!signupRes.ok||!signupData.success){setError(signupData.error||"Signup failed.");setLoading(false);return;}
+        const signinRes=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"signin",email:form.email,password:form.password})});
+        const signinData=await signinRes.json();
+        if(!signinRes.ok||!signinData.session){setError(signinData.error||"Account created. Please sign in.");setLoading(false);return;}
+        persistPrefs();
+        saveSession({token:signinData.session.access_token,profile:signinData.profile});
+        onAuth(signinData.profile,signinData.session.access_token,true);
+        onClose();
+        return;
+      }
       if(!res.ok||!data.url){setError(data.error||"Could not start checkout.");setLoading(false);return;}
       persistPrefs();
-      // Store password temporarily in sessionStorage for after payment
+      // Known issue: this paid path stores the password in sessionStorage across
+      // the Stripe redirect (it_pending_signup). Do not re-enable payments until
+      // this handoff is replaced with a safer approach. Never used when payments are off.
       sessionStorage.setItem("it_pending_signup",JSON.stringify({email:form.email,password:form.password,name:form.name,role:form.role,licenseNumber:form.licenseNumber}));
       window.location.href=data.url;
     } catch(e){setError("Network error: "+e.message);}
@@ -189,13 +267,14 @@ function AuthModal({onClose,onAuth,initialMode,initialRole}) {
             </div>
           </div>
           {(form.role==="realtor"||form.role==="inspector")&&<div style={{marginBottom:12}}><label style={lbl}>{form.role==="realtor"?"Realtor":"Inspector"} License # *</label><input style={inp} placeholder="TX-12345678" value={form.licenseNumber} onChange={e=>sf("licenseNumber")(e.target.value)}/></div>}
-          {(form.role==="realtor"||form.role==="inspector")&&<div style={{marginBottom:12}}>
+          {PAYMENTS_ENABLED&&(form.role==="realtor"||form.role==="inspector")&&<div style={{marginBottom:12}}>
             <label style={lbl}>Billing plan *</label>
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:6}}>
               {[["monthly","$5 / month"],["yearly","$50 / year"]].map(([k,txt])=><button key={k} onClick={()=>sf("interval")(k)} style={{padding:"10px",borderRadius:8,border:`1.5px solid ${form.interval===k?C.gold:"#222"}`,background:form.interval===k?"rgba(200,168,75,0.1)":"#0a0a0a",color:form.interval===k?C.gold:C.dim,cursor:"pointer",fontSize:13,fontWeight:600,fontFamily:"inherit"}}>{txt}</button>)}
             </div>
           </div>}
-          {(form.role==="buyer"||form.role==="seller")&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>$5 / year — browse all reports & inspector Balance Scores</p></div>}
+          {!PAYMENTS_ENABLED&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>Free during early access — no charges. Help us build the community and collect anonymized inspection data.</p></div>}
+          {PAYMENTS_ENABLED&&(form.role==="buyer"||form.role==="seller")&&<div style={{background:"rgba(46,204,113,0.05)",border:"1px solid rgba(46,204,113,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:12}}><p style={{color:C.green,fontSize:12}}>$5 / year — browse all reports & inspector Balance Scores</p></div>}
         </>}
         {tab==="signup"&&<label style={{display:"flex",alignItems:"flex-start",gap:8,fontSize:12,color:C.dim,marginBottom:12,marginTop:4,cursor:"pointer",lineHeight:1.5}}>
           <input type="checkbox" checked={agreed} onChange={e=>setAgreed(e.target.checked)} style={{accentColor:C.gold,width:15,height:15,cursor:"pointer",marginTop:1,flexShrink:0}}/>
@@ -224,6 +303,7 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
     try {
       const res=await fetch("/api/billing",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${token}`},body:JSON.stringify({action:"checkout",interval:planInterval})});
       const data=await res.json();
+      if(data?.freeBeta===true||data?.billing==="disabled"){showToast("The service is free during early access — no payment needed.");return;}
       if(data.url)window.location.href=data.url;
       else showToast(data.error||"Could not start checkout","error");
     } catch{showToast("Network error","error");}
@@ -266,7 +346,20 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
           {profile?.viewAs&&<p style={{color:C.purple,fontSize:12,marginTop:12,lineHeight:1.5}}>Currently previewing as <strong style={{textTransform:"capitalize"}}>{profile.viewAs}</strong>. Choose “Admin (default)” to restore the admin view.</p>}
         </div>}
         <div style={card}>
-          <div style={cTitle}>Subscription</div>
+          <div style={cTitle}>{PAYMENTS_ENABLED?"Subscription":"Plan"}</div>
+          {!PAYMENTS_ENABLED?<>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:12}}>
+              <span style={{width:10,height:10,borderRadius:"50%",background:C.green,display:"inline-block"}}/>
+              <span style={{color:C.green,fontWeight:700}}>Free during early access</span>
+            </div>
+            <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:12}}>No charges right now. We're focused on building the community and collecting anonymized inspection data. Paid plans will return once there are enough inspections.</p>
+            {(status==="active"||status==="trial"||status==="canceling")&&<>
+              <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:12}}>If you signed up earlier and entered a payment card, Stripe may still charge it — realtor and inspector promo trials convert to paid on January 1, 2027, and buyer/seller plans renew yearly. New early-access accounts are not charged.</p>
+              {status==="canceling"
+                ?<p style={{color:C.dim,fontSize:13,lineHeight:1.6}}>Your existing Stripe subscription is set to cancel at the end of the current billing period.</p>
+                :<button onClick={cancelSub} disabled={loading} style={{...bOut,width:"100%",justifyContent:"center",color:C.red,borderColor:`${C.red}66`,opacity:loading?0.7:1}}>{loading?<><Spinner/> Working...</>:"Cancel existing Stripe subscription (if any)"}</button>}
+            </>}
+          </>:<>
           <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:16}}>
             <span style={{width:10,height:10,borderRadius:"50%",background:statusColor,display:"inline-block"}}/>
             <span style={{color:statusColor,fontWeight:700}}>{statusLabel}</span>
@@ -282,6 +375,7 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
             </div>}
             <button onClick={startCheckout} disabled={loading} style={{...bGold,width:"100%",justifyContent:"center",opacity:loading?0.7:1}}>{loading?<><Spinner/> Loading...</>:"Subscribe →"}</button>
           </>}
+          </>}
         </div>
       </div>
     </div>
@@ -289,42 +383,44 @@ function AccountPage({profile,token,showToast,onStatusChange,onViewAsChange}) {
 }
 
 // ── REPORTS DASHBOARD ────────────────────────────────────────
-// ── LOCKED TEASER (blurred fake preview for logged-out visitors) ──
-// All data here is fake placeholder content — no real report data is ever
-// rendered for logged-out users, so the blur can't be defeated to leak anything.
+// ── LOCKED TEASER (fictional aggregate preview for logged-out visitors) ──
+// Sample / preview only. Do not put real report or identity data in the client bundle.
+// Public location is state or metro by default (Legal anonymization standard).
+function ComingSoonInsights({onSignIn}){
+  return (
+    <div style={{textAlign:"center",padding:"60px 16px"}}>
+      <div style={{...card,maxWidth:480,margin:"0 auto"}}>
+        <p style={{color:"#fff",fontWeight:700,fontSize:18,marginBottom:8}}>Coming soon: aggregate area insights</p>
+        <p style={{color:C.dim,fontSize:14,lineHeight:1.6,marginBottom:onSignIn?18:0}}>Public pages will show state or metro totals only — not individual inspectors or reports.</p>
+        {onSignIn&&<button style={bGold} onClick={onSignIn}>Sign In →</button>}
+      </div>
+    </div>
+  );
+}
+
+// Placeholder only. Approved drafts are at
+// /workspace/inspector-trust-legal/privacy/privacy-policy.md and
+// contact-takedown-page.md. Do not import those files into the client
+// bundle until Legal signs off and PRIVACY_PAGES_ENABLED is turned on
+// with reviewed content.
+function PrivacyPagesPlaceholder({title}){
+  return (
+    <div style={{maxWidth:760,margin:"0 auto",padding:"24px 0"}}>
+      <h2 style={{fontSize:26,fontWeight:800,letterSpacing:"-0.02em",marginBottom:8}}>{title}</h2>
+      <p style={{color:C.dim,fontSize:14,lineHeight:1.7}}>This page is not published yet.</p>
+    </div>
+  );
+}
+
 function LockedTeaser({onUnlock,title,subtitle}) {
-  const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
-  const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
-  const fake=[
-    {name:"Sample Inspector A",company:"Sample Inspections A",lic:"SAMP #00001",addr:"100 Sample St, Springfield, ST",date:"Apr 12, 2026",trust:91,balance:50,grade:"A",risk:"Low",summary:"Thorough inspection covering all major systems. Issues flagged proportionately with no exaggeration."},
-    {name:"Sample Inspector B",company:"Sample Inspections B",lic:"SAMP #00002",addr:"200 Example Ave, Springfield, ST",date:"Apr 9, 2026",trust:64,balance:27,grade:"C",risk:"Moderate",summary:"Heavy emphasis on cosmetic items; several minor observations framed as urgent concerns."},
-    {name:"Sample Inspector C",company:"Sample Inspections C",lic:"SA-00003",addr:"300 Placeholder Rd, Springfield, ST",date:"Apr 3, 2026",trust:37,balance:84,grade:"F",risk:"High",summary:"Sparse documentation. Major systems barely addressed; reads closer to a rubber-stamp than a real inspection."},
-    {name:"Sample Inspector D",company:"Sample Inspections D",lic:"SAMP #00004",addr:"400 Demo Ln, Springfield, ST",date:"Mar 28, 2026",trust:83,balance:57,grade:"B",risk:"Low",summary:"Strong, professional report with a slight lean toward buyer concerns on a few line items."},
-  ];
   return (
     <div style={{position:"relative"}}>
-      <div aria-hidden="true" style={{filter:"blur(6px)",pointerEvents:"none",userSelect:"none",opacity:0.7,display:"flex",flexDirection:"column",gap:10}}>
-        {fake.map((r,i)=>(
-          <div key={i} style={card}>
-            <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
-              <div style={{flex:1,minWidth:0}}>
-                <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4}}>
-                  <span style={{fontWeight:700,fontSize:15,color:"#fff"}}>{r.name}</span>
-                  <span style={{...tag(C.blue),fontSize:10}}>2026</span>
-                </div>
-                <div style={{color:C.dim,fontSize:12,marginBottom:3}}>{r.company} · {r.lic}</div>
-                <div style={{color:C.dim,fontSize:12}}>📍 {r.addr} · {r.date}</div>
-              </div>
-              <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-                <ScoreBadge score={r.trust}/>
-                <span style={tag(riskColor(r.risk))}>{r.risk} Risk</span>
-                <span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(r.grade)}}>{r.grade}</span>
-              </div>
-            </div>
-            <div style={{marginTop:10}}><BalanceBar score={r.balance}/></div>
-            <p style={{color:"#666",fontSize:12,marginTop:10,lineHeight:1.6}}>{r.summary}</p>
-          </div>
-        ))}
+      <div aria-hidden="true" style={{filter:"blur(5px)",pointerEvents:"none",userSelect:"none",opacity:0.7}}>
+        <div style={card}>
+          <div style={cTitle}>Sample / preview</div>
+          <p style={{color:"#fff",fontWeight:700,fontSize:16,marginBottom:6}}>Aggregate area insights</p>
+          <p style={{color:C.dim,fontSize:13,lineHeight:1.6}}>Texas · sample data only. Public views show state or metro totals, not individual inspectors or reports.</p>
+        </div>
       </div>
       <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
         <div style={{...card,maxWidth:400,textAlign:"center",background:"rgba(17,17,17,0.94)"}}>
@@ -343,7 +439,6 @@ function ReportsDashboard({session,showToast}) {
   const [loading,setLoading]=useState(true);
   const [search,setSearch]=useState("");
   const [filterYear,setFilterYear]=useState("");
-  const [filterRisk,setFilterRisk]=useState("");
   const [selected,setSelected]=useState(null);
   const [resending,setResending]=useState(null);
   const [tileFilter,setTileFilter]=useState(null);
@@ -358,7 +453,7 @@ function ReportsDashboard({session,showToast}) {
       const res=await fetch("/api/analyze",{
         method:"POST",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({mode:"get_reports",search,filterYear:filterYear||undefined,filterRisk:filterRisk||undefined}),
+        body:JSON.stringify({mode:"get_reports",filterYear:filterYear||undefined}),
       });
       const data=await res.json();
       setReports(data.reports||[]);
@@ -384,15 +479,20 @@ function ReportsDashboard({session,showToast}) {
     finally{setResending(null);}
   };
 
-  const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
-  const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
-
+  const locMatch=(r,q)=>{
+    if(!q)return true;
+    const loc=formatCityState(r).toLowerCase();
+    const date=r.created_at?fmt(r.created_at).toLowerCase():"";
+    const year=String(r.report_year||(r.created_at?new Date(r.created_at).getFullYear():""));
+    return loc.includes(q)||date.includes(q)||year.includes(q);
+  };
+  const q=(search||"").toLowerCase().trim();
+  const searched=q?reports.filter(r=>locMatch(r,q)):reports;
   const displayedReports =
-    tileFilter==="high" ? reports.filter(r=>r.fraud_risk==="High")
-    : tileFilter==="buyer" ? reports.filter(r=>r.balance_score&&r.balance_score<35)
-    : tileFilter==="seller" ? reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65)
-    : tileFilter==="analyzing" ? reports.filter(r=>r.status!=="complete")
-    : reports;
+    tileFilter==="buyer" ? searched.filter(r=>r.balance_score&&r.balance_score<35)
+    : tileFilter==="seller" ? searched.filter(r=>r.balance_score!==undefined&&r.balance_score>65)
+    : tileFilter==="analyzing" ? searched.filter(r=>r.status!=="complete")
+    : searched;
 
   if(selected){
     const a=selected.analysis_data||{};
@@ -404,15 +504,11 @@ function ReportsDashboard({session,showToast}) {
         <div style={{...card,marginBottom:14}}>
           <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",gap:14}}>
             <div>
-              <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:4}}>{selected.inspector_name}</h2>
-              <p style={{color:C.gold,fontSize:14}}>{selected.company_name||"Independent"} · License {selected.license_no||"N/A"}</p>
-              <p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {selected.property_address} · {fmt(selected.created_at)}</p>
-              {selected.retention_until&&<p style={{color:"#3a3a3a",fontSize:10,fontFamily:"monospace",marginTop:5}}>Retained until: {fmt(selected.retention_until)}</p>}
+              <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:4}}>{reportLabel(selected)}</h2>
+              {locationLine(selected,selected.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,selected.created_at,"Location withheld")}</p>}
             </div>
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
               {a.trustScore&&<ScoreBadge score={a.trustScore}/>}
-              {a.inspectorGrade&&<span style={{fontSize:22,fontFamily:"monospace",fontWeight:800,color:gradeColor(a.inspectorGrade)}}>{a.inspectorGrade}</span>}
-              <span style={{...tag(riskColor(selected.fraud_risk)),fontSize:11}}>{selected.fraud_risk} Risk</span>
             </div>
           </div>
           {a.balanceScore!==undefined&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
@@ -420,8 +516,7 @@ function ReportsDashboard({session,showToast}) {
 
         {a.summary&&<div style={{...card,marginBottom:14}}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>}
 
-        {/* Resend Emails */}
-        <div style={{...card,marginBottom:14}}>
+        {PAYMENTS_ENABLED&&<div style={{...card,marginBottom:14}}>
           <div style={cTitle}>Resend Email Summaries</div>
           {!canResend?<p style={{color:C.dim,fontSize:13}}>This report is older than 5 years and cannot be resent.</p>:(
             <div style={{display:"flex",flexDirection:"column",gap:10}}>
@@ -446,8 +541,8 @@ function ReportsDashboard({session,showToast}) {
                       reportId={selected.id}
                       partyLabel={p.label}
                       defaultEmail={email}
-                      inspectorName={selected.inspector_name}
-                      propertyAddress={selected.property_address}
+                      inspectorName=""
+                      propertyAddress={formatCityState(selected)||""}
                       session={session}
                       showToast={showToast}
                     />
@@ -456,7 +551,7 @@ function ReportsDashboard({session,showToast}) {
               })}
             </div>
           )}
-        </div>
+        </div>}
 
         {/* Tiered Findings */}
         {a.dealBreakers?.length>0&&<div style={{...card,marginBottom:14}}>
@@ -490,16 +585,16 @@ function ReportsDashboard({session,showToast}) {
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20,flexWrap:"wrap",gap:12}}>
         <div>
           <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Reports Dashboard</h2>
-          <p style={{color:C.dim,fontSize:14}}>All inspection reports. Any logged-in user can view.</p>
+          <p style={{color:C.dim,fontSize:14}}>Inspection reports in this catalog, labeled without personal identifiers.</p>
         </div>
         <div style={{...tag(C.green),fontSize:12,padding:"6px 12px"}}>✓ Open Access</div>
       </div>
 
       {/* Search & Filter */}
-      <div style={{...card,marginBottom:20,display:"grid",gridTemplateColumns:"1fr auto auto auto",gap:10,alignItems:"flex-end"}}>
+      <div style={{...card,marginBottom:20,display:"grid",gridTemplateColumns:"1fr auto auto",gap:10,alignItems:"flex-end"}}>
         <div>
           <label style={lbl}>Search</label>
-          <input style={inp} placeholder="Inspector, company, address, license..." value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==="Enter"&&load()}/>
+          <input style={inp} placeholder="City, state, or date..." value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==="Enter"&&load()}/>
         </div>
         <div>
           <label style={lbl}>Year</label>
@@ -508,23 +603,12 @@ function ReportsDashboard({session,showToast}) {
             {years.map(y=><option key={y} value={y}>{y}</option>)}
           </select>
         </div>
-        <div>
-          <label style={lbl}>Risk</label>
-          <select style={{...inp,width:"auto"}} value={filterRisk} onChange={e=>setFilterRisk(e.target.value)}>
-            <option value="">All</option>
-            <option value="Low">Low</option>
-            <option value="Moderate">Moderate</option>
-            <option value="High">High</option>
-          </select>
-        </div>
         <button onClick={load} style={{...bGold,padding:"10px 18px",fontSize:13}}>Search</button>
       </div>
-
       {/* Stats row — click a tile to filter, click again to clear */}
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:20}}>
         {[
           {n:reports.length,l:"Total Reports",k:null},
-          {n:reports.filter(r=>r.fraud_risk==="High").length,l:"High Risk",c:C.red,k:"high"},
           {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Buyer-Biased",c:C.gold,k:"buyer"},
           {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Seller-Biased",c:C.purple,k:"seller"},
           {n:reports.filter(r=>r.status!=="complete").length,l:"Analyzing",c:C.blue,k:"analyzing"},
@@ -547,7 +631,7 @@ function ReportsDashboard({session,showToast}) {
       </div>
 
       {tileFilter&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,fontSize:12,color:C.dim}}>
-        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="high"?"High Risk":tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"Analyzing"}</b></span>
+        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"Analyzing"}</b></span>
         <button onClick={()=>setTileFilter(null)} style={{background:"none",border:`1px solid ${C.border2}`,color:C.muted,fontSize:11,cursor:"pointer",padding:"2px 10px",borderRadius:5,fontFamily:"inherit"}}>Clear ✕</button>
       </div>}
 
@@ -574,16 +658,13 @@ function ReportsDashboard({session,showToast}) {
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4}}>
-                      <span style={{fontWeight:700,fontSize:15,color:"#fff",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.inspector_name}</span>
+                      <span style={{fontWeight:700,fontSize:15,color:"#fff",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{reportLabel(r)}</span>
                       {r.report_year&&<span style={{...tag(C.blue),fontSize:10}}>{r.report_year}</span>}
                     </div>
-                    <div style={{color:C.dim,fontSize:12,marginBottom:3}}>{r.company_name||"Independent"} {r.license_no?`· ${r.license_no}`:""}</div>
-                    <div style={{color:C.dim,fontSize:12}}>📍 {r.property_address||"No address"} · {fmt(r.created_at)}</div>
+                    {locationLine(r,r.created_at,"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,r.created_at,"Location withheld")}</div>}
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                     {r.trust_score&&<ScoreBadge score={r.trust_score}/>}
-                    {r.fraud_risk&&<span style={tag(riskColor(r.fraud_risk))}>{r.fraud_risk} Risk</span>}
-                    {r.inspector_grade&&<span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(r.inspector_grade)}}>{r.inspector_grade}</span>}
                     <span style={{color:r.status==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.status==="complete"?"✓ Complete":"⋯ Analyzing"}</span>
                   </div>
                 </div>
@@ -598,153 +679,6 @@ function ReportsDashboard({session,showToast}) {
   );
 }
 
-// ── YEARLY RANKINGS ──────────────────────────────────────────
-function YearlyRankings({session, reports, onRefresh}) {
-  const all = Array.isArray(reports) ? reports : [];
-  // Only completed analyses with a real trust score can be ranked.
-  const completed = all.filter(r => r.status === "complete" && r.analysis && typeof r.analysis.trustScore === "number");
-
-  // Aggregate a list of reports into per-inspector summaries, sorted best-first.
-  const aggregate = (list) => {
-    const map = {};
-    for (const r of list) {
-      const name = (r.inspectorName || "Unknown").trim() || "Unknown";
-      const t = r.analysis.trustScore;
-      const b = r.analysis.balanceScore;
-      if (!map[name]) map[name] = { name, company: r.companyName || "", license: r.licenseNo || "", count: 0, sumT: 0, sumB: 0, bCount: 0, major: 0, minor: 0 };
-      const m = map[name];
-      m.count++; m.sumT += t;
-      if (typeof b === "number") { m.sumB += b; m.bCount++; }
-      m.major += ((r.analysis.dealBreakers?.length) || 0) + ((r.analysis.notableIssues?.length) || 0);
-      m.minor += (r.analysis.minorObservations?.length) || 0;
-      if (!m.company && r.companyName) m.company = r.companyName;
-      if (!m.license && r.licenseNo) m.license = r.licenseNo;
-    }
-    return Object.values(map).map(m => ({
-      ...m,
-      avgTrust: Math.round(m.sumT / m.count),
-      avgBalance: m.bCount ? Math.round(m.sumB / m.bCount) : null,
-    })).sort((a, b) => b.avgTrust - a.avgTrust || b.count - a.count);
-  };
-
-  const gradeFromTrust = (t) => t >= 88 ? "A" : t >= 72 ? "B" : t >= 50 ? "C" : "F";
-  const gradeColor = g => g === "A" ? C.green : g === "B" ? C.gold : g === "C" ? "#e67e22" : C.red;
-  const medal = (rank) => rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "";
-
-  const ranked = aggregate(completed);
-  const n = ranked.length;
-
-  const now = new Date();
-  const thisMonth = completed.filter(r => { const d = r.createdAt ? new Date(r.createdAt) : null; return d && !isNaN(d) && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
-  const motm = aggregate(thisMonth)[0] || null;
-  const monthName = now.toLocaleDateString("en-US", { month: "long", year: "numeric" });
-
-  return (
-    <div style={{maxWidth:960,margin:"0 auto"}}>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20,flexWrap:"wrap",gap:12}}>
-        <div>
-          <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Rankings</h2>
-          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — updates with every inspection analyzed. Inspectors compete to stay on top.</p>
-        </div>
-        {onRefresh&&<button onClick={onRefresh} style={bGhost}>↻ Refresh</button>}
-      </div>
-
-      {/* Inspector of the Month */}
-      <div style={{...card,marginBottom:20,borderColor:`${C.gold}55`,background:"linear-gradient(135deg,rgba(200,168,75,0.10),rgba(200,168,75,0.02))"}}>
-        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
-          <span style={{fontSize:18}}>🏆</span>
-          <span style={{fontSize:12,fontWeight:700,letterSpacing:"0.5px",textTransform:"uppercase",color:C.gold}}>Inspector of the Month · {monthName}</span>
-        </div>
-        {motm?(
-          <div style={{display:"flex",alignItems:"center",gap:16,flexWrap:"wrap"}}>
-            <div style={{flex:1,minWidth:0}}>
-              <div style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:2}}>{motm.name}</div>
-              <div style={{color:C.dim,fontSize:13}}>{motm.company||"Independent"}{motm.license?` · License ${motm.license}`:""} · {motm.count} inspection{motm.count!==1?"s":""} this month</div>
-            </div>
-            <div style={{display:"flex",gap:18,alignItems:"center"}}>
-              <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:C.gold,fontFamily:"monospace"}}>{motm.avgTrust}</div><div style={{fontSize:10,color:C.dim}}>Avg Trust</div></div>
-              <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:gradeColor(gradeFromTrust(motm.avgTrust)),fontFamily:"monospace"}}>{gradeFromTrust(motm.avgTrust)}</div><div style={{fontSize:10,color:C.dim}}>Grade</div></div>
-            </div>
-          </div>
-        ):(
-          <p style={{color:C.dim,fontSize:13}}>No inspections analyzed yet this month — be the first to claim the spot.</p>
-        )}
-      </div>
-
-      {n===0?(
-        <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
-          <div style={{fontSize:48,marginBottom:14}}>📊</div>
-          <p style={{color:C.dim,marginBottom:6}}>No completed inspections to rank yet.</p>
-          <p style={{color:"#444",fontSize:13}}>Rankings build automatically as inspections are analyzed.</p>
-        </div>
-      ):(
-        <>
-          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:20}}>
-            {[
-              {n:n,l:"Inspectors Ranked"},
-              {n:completed.length,l:"Total Inspections"},
-              {n:ranked[0]?.name?.split(" ")[0]||"—",l:"Top Inspector",c:C.gold},
-              {n:ranked[0]?.avgTrust||"—",l:"Top Score",c:C.green},
-            ].map(s=>(
-              <div key={s.l} style={{...cardSm,textAlign:"center"}}>
-                <div style={{fontSize:20,fontWeight:800,color:s.c||C.gold,fontFamily:"monospace",marginBottom:2}}>{s.n}</div>
-                <div style={{fontSize:11,color:C.dim}}>{s.l}</div>
-              </div>
-            ))}
-          </div>
-          <div style={{display:"flex",flexDirection:"column",gap:10}}>
-            {ranked.map((d,i)=>{
-              const rank=i+1;
-              const percentile=n>1?Math.round(((n-rank)/(n-1))*100):100;
-              const grade=gradeFromTrust(d.avgTrust);
-              return (
-              <div key={d.name} style={{...card,borderColor:rank<=3?`${C.gold}40`:C.border}}>
-                <div style={{display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
-                  <div style={{fontSize:28,fontFamily:"monospace",fontWeight:800,color:rank<=3?C.gold:C.dim,minWidth:40}}>
-                    {medal(rank)||`#${rank}`}
-                  </div>
-                  <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontWeight:700,fontSize:16,color:"#fff",marginBottom:2}}>{d.name}</div>
-                    <div style={{color:C.dim,fontSize:12}}>{d.count} inspection{d.count!==1?"s":""}{d.license?` · License ${d.license}`:""}</div>
-                  </div>
-                  <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
-                    <div style={{textAlign:"center"}}>
-                      <div style={{fontSize:20,fontWeight:800,color:C.gold,fontFamily:"monospace"}}>{d.avgTrust}</div>
-                      <div style={{fontSize:10,color:C.dim}}>Trust Score</div>
-                    </div>
-                    <div style={{textAlign:"center"}}>
-                      <div style={{fontSize:20,fontWeight:800,color:gradeColor(grade),fontFamily:"monospace"}}>{grade}</div>
-                      <div style={{fontSize:10,color:C.dim}}>Grade</div>
-                    </div>
-                    <div style={{textAlign:"center"}}>
-                      <div style={{fontSize:16,fontWeight:700,color:C.green,fontFamily:"monospace"}}>{percentile}th</div>
-                      <div style={{fontSize:10,color:C.dim}}>Percentile</div>
-                    </div>
-                  </div>
-                </div>
-                <div style={{marginTop:12,paddingTop:12,borderTop:`1px solid ${C.border}`,display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10}}>
-                  <div style={{textAlign:"center"}}>
-                    <div style={{fontSize:13,color:C.gold,fontFamily:"monospace",fontWeight:700}}>{d.avgBalance??"—"}</div>
-                    <div style={{fontSize:10,color:C.dim}}>Balance Score</div>
-                  </div>
-                  <div style={{textAlign:"center"}}>
-                    <div style={{fontSize:13,color:C.red,fontFamily:"monospace",fontWeight:700}}>{d.major}</div>
-                    <div style={{fontSize:10,color:C.dim}}>Major Findings</div>
-                  </div>
-                  <div style={{textAlign:"center"}}>
-                    <div style={{fontSize:13,color:C.muted,fontFamily:"monospace",fontWeight:700}}>{d.minor}</div>
-                    <div style={{fontSize:10,color:C.dim}}>Minor Obs.</div>
-                  </div>
-                </div>
-              </div>
-              );
-            })}
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
 
 function Disclaimer() {
   return (
@@ -757,7 +691,7 @@ function Disclaimer() {
           <a href={`mailto:${CONTACT_EMAIL}`} style={{color:"#6a6a6a",fontSize:12,textDecoration:"none"}}>Questions or feedback? {CONTACT_EMAIL}</a>
         </div>
         <p style={{color:"#2a2a2a",fontSize:10,fontFamily:"monospace",lineHeight:1.8}}>
-          <span style={{color:"#3a3a3a",fontWeight:700}}>AI-GENERATED ANALYSIS DISCLOSURE:</span>{" "}All inspector scores, Balance Scores, fraud risk ratings, and summaries are generated by artificial intelligence based solely on submitted inspection report content. These assessments represent automated, opinion-based analysis and do not constitute verified facts, legal findings, background check results, or official determinations by any licensing board or regulatory authority. Users should independently verify all information before making real estate or financial decisions. Buyer/seller email addresses are not publicly exposed — they are gated behind login per CAN-SPAM and privacy guidelines. © {new Date().getFullYear()} InspectorTrust. <a href="?view=terms" style={{color:"#5a5a5a",textDecoration:"underline"}}>Terms &amp; Conditions</a>
+          <span style={{color:"#3a3a3a",fontWeight:700}}>AI-GENERATED ANALYSIS DISCLOSURE:</span>{" "}All inspector scores, Balance Scores, report completeness flags, and summaries are generated by artificial intelligence based solely on submitted inspection report content. These assessments represent automated, opinion-based analysis and do not constitute verified facts, legal findings, background check results, or official determinations by any licensing board or regulatory authority. Users should independently verify all information before making real estate or financial decisions. Buyer/seller email addresses are not publicly exposed — they are gated behind login per CAN-SPAM and privacy guidelines. © {new Date().getFullYear()} InspectorTrust. <a href="?view=terms" style={{color:"#5a5a5a",textDecoration:"underline"}}>Terms &amp; Conditions</a>
         </p>
       </div>
     </div>
@@ -768,7 +702,7 @@ function Disclaimer() {
 function TermsPage() {
   const sections=[
     ["1. Acceptance of Terms","By accessing or using InspectorTrust (the \"Service\"), creating an account, or submitting any content, you agree to these Terms & Conditions and the disclaimers below. If you do not agree, do not use the Service."],
-    ["2. Nature of the Service; AI-Generated Opinions","InspectorTrust uses automated artificial-intelligence systems to analyze inspection-report content submitted by users and to generate scores, Balance Scores, letter grades, fraud-risk ratings, rankings, and written summaries. All such outputs are automated, algorithmically generated opinions and commentary. They are NOT statements of fact, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board, government authority, or the operator of the Service. The operator does not personally review, author, endorse, or vouch for any individual rating and makes no human determination about any inspector or report."],
+    ["2. Nature of the Service; AI-Generated Opinions","InspectorTrust uses automated artificial-intelligence systems to analyze inspection-report content submitted by users and to generate scores, Balance Scores, letter grades, report completeness flags, rankings, and written summaries. All such outputs are automated, algorithmically generated opinions and commentary. They are NOT statements of fact, professional judgments, legal conclusions, accusations of wrongdoing, or determinations by any licensing board, government authority, or the operator of the Service. The operator does not personally review, author, endorse, or vouch for any individual rating and makes no human determination about any inspector or report."],
     ["3. No Professional Advice","The Service does not provide legal, financial, real-estate, engineering, or professional home-inspection advice. All outputs are informational only. You must independently verify all information and consult qualified professionals before making any decision. Any reliance on the Service or its outputs is at your sole risk."],
     ["4. Disclaimer of Warranties","THE SERVICE AND ALL CONTENT ARE PROVIDED \"AS IS\" AND \"AS AVAILABLE,\" WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, RELIABILITY, AND NON-INFRINGEMENT. THE OPERATOR DOES NOT WARRANT THAT OUTPUTS ARE CORRECT OR COMPLETE OR THAT THE SERVICE WILL BE UNINTERRUPTED OR ERROR-FREE."],
     ["5. Limitation of Liability","TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE OPERATOR AND ITS OWNERS, MEMBERS, OFFICERS, EMPLOYEES, CONTRACTORS, AND AFFILIATES SHALL NOT BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, OR PUNITIVE DAMAGES, OR FOR ANY LOSS OF PROFITS, DATA, GOODWILL, OR REPUTATION, ARISING OUT OF OR RELATED TO THE SERVICE OR ANY AI-GENERATED OUTPUT, WHETHER BASED IN CONTRACT, TORT (INCLUDING NEGLIGENCE), DEFAMATION, OR ANY OTHER THEORY, EVEN IF ADVISED OF THE POSSIBILITY. THE OPERATOR'S TOTAL AGGREGATE LIABILITY FOR ALL CLAIMS SHALL NOT EXCEED THE GREATER OF (A) THE TOTAL FEES YOU PAID IN THE TWELVE (12) MONTHS PRECEDING THE CLAIM, OR (B) ONE HUNDRED U.S. DOLLARS ($100)."],
@@ -806,6 +740,7 @@ function TermsGate({token, view, onAccepted, onSignOut, showToast}) {
   const [agreed,setAgreed]=useState(false);
   const [loading,setLoading]=useState(false);
   if(view==="terms")return null; // let the full-terms tab render uncovered
+  if(PRIVACY_PAGES_ENABLED&&(view==="privacy"||view==="contact"))return null;
   const accept=async()=>{
     if(!agreed||loading)return;
     setLoading(true);
@@ -972,7 +907,7 @@ function AdminOutreachView({session, showToast}) {
   const MEMBER={
     inspector:{
       subject:"Thought you'd want to see this — InspectorTrust",
-      body:`Hi there,\n\nI wanted to pass along InspectorTrust — a platform that brings transparency to home inspections. Inspectors get an objective Trust Score and Balance Score from their reports, and there's a public registry where buyers and realtors can find and verify good inspectors.\n\nI thought of you since you work in the field. Getting listed early as a verified inspector could send referrals your way, and I'd be curious what someone who does this daily makes of it.\n\nWorth a look.`,
+      body:`Hi there,\n\nI wanted to pass along InspectorTrust — a platform that brings transparency to home inspections. Inspectors get an objective Trust Score and Balance Score from their reports, and there's a public registry where buyers and realtors can find and verify good inspectors.\n\nI thought of you since you work in the field. I'd be curious what someone who does this daily makes of the scoring and the summaries.\n\nWorth a look.`,
     },
     realtor:{
       subject:"A tool that might help your clients — InspectorTrust",
@@ -1124,18 +1059,25 @@ function ResetPasswordModal({token, onDone, showToast}) {
 
 // ── MAIN APP ─────────────────────────────────────────────────
 export default function App() {
-  const [view,setView]=useState(()=>{try{return new URLSearchParams(window.location.search).get("view")==="terms"?"terms":"home";}catch{return "home";}});
+  const [view,setView]=useState(()=>{try{
+    const v=new URLSearchParams(window.location.search).get("view");
+    if(v==="terms")return "terms";
+    if(PRIVACY_PAGES_ENABLED&&(v==="privacy"||v==="contact"))return v;
+    return "home";
+  }catch{return "home";}});
   const [uploadStep,setUploadStep]=useState(0);
   const [reports,setReports]=useState([]);
   const [uploading,setUploading]=useState(false);
   const [parsing,setParsing]=useState(false);
   const [analysisResult,setAnalysisResult]=useState(null);
+  const [ownUploadId,setOwnUploadId]=useState(null);
   const [emailSending,setEmailSending]=useState(false);
   const [emailSent,setEmailSent]=useState(false);
   const [toast,setToast]=useState(null);
   const [dragOver,setDragOver]=useState(false);
   const [showAuth,setShowAuth]=useState(false);
   const [authIntent,setAuthIntent]=useState(null);
+  const [communityNudge,setCommunityNudge]=useState(false);
   const [recoveryToken,setRecoveryToken]=useState(()=>{try{const h=new URLSearchParams(window.location.hash.replace(/^#/,""));return h.get("type")==="recovery"?h.get("access_token"):null;}catch{return null;}});
   const [session,setSession]=useState(null);
   const [mobileMenu,setMobileMenu]=useState(false);
@@ -1143,20 +1085,31 @@ export default function App() {
   const [sharedReport,setSharedReport]=useState(null);
   const [sharedLoading,setSharedLoading]=useState(false);
   const [sharedError,setSharedError]=useState("");
+  const [sharedEmailMismatch,setSharedEmailMismatch]=useState(false);
+  const [propertyLookupError,setPropertyLookupError]=useState("");
+  const [analysisPaused,setAnalysisPaused]=useState(false);
   const [registrySearch,setRegistrySearch]=useState("");
   const [propertyData,setPropertyData]=useState(null);
-  const [lookingUp,setLookingUp]=useState(false);   const [disputingIds,setDisputingIds]=useState(()=>new Set());   const [modifiedGrades,setModifiedGrades]=useState(()=>new Map());    const loadDisputes=async(token)=>{     const t=token||session?.token;     if(!t)return;     try{       const res=await fetch("/api/disputes",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${t}`},body:JSON.stringify({action:"active"})});       const data=await res.json();       if(res.ok){setDisputingIds(new Set((data.reportIds||[]).map(String)));setModifiedGrades(new Map(Object.entries(data.modifiedGrades||{})));}     }catch(e){console.error("Failed to load disputes:",e);}   };
+  const [lookingUp,setLookingUp]=useState(false);   const [disputingIds,setDisputingIds]=useState(()=>new Set());   const [modifiedGrades,setModifiedGrades]=useState(()=>new Map());    const loadDisputes=async(token)=>{     const t=token||session?.token;     if(!t)return;     try{       const res=await fetch("/api/disputes",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${t}`},body:JSON.stringify({action:"active"})});       const data=await res.json();       if(res.ok){setDisputingIds(new Set((Array.isArray(data.reportIds)?data.reportIds:[]).map(String)));const mg=data.modifiedGrades;setModifiedGrades(new Map((mg&&typeof mg==="object"&&!Array.isArray(mg))?Object.entries(mg):[]));}     }catch(e){console.error("Failed to load disputes:",e);}   };
 
   const lookupProperty=async(street,city,state,zip)=>{
     if(!street||!city||!state)return;
-    setLookingUp(true);setPropertyData(null);
+    setLookingUp(true);setPropertyData(null);setPropertyLookupError("");
     try{
+      const headers={"Content-Type":"application/json"};
+      if(session?.token)headers.Authorization=`Bearer ${session.token}`;
       const res=await fetch("/api/property",{
         method:"POST",
-        headers:{"Content-Type":"application/json"},
+        headers,
         body:JSON.stringify({street,city,state,zip}),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
+      if(res.status===401){
+        setPropertyData(null);
+        setPropertyLookupError("Sign in to look up property data");
+        setShowAuth(true);
+        return;
+      }
       if(data.found){
         setPropertyData(data);
         showToast(`Property found: Built ${data.yearBuilt} · ${data.homeAge} years old ✓`);
@@ -1184,16 +1137,20 @@ export default function App() {
 
   useEffect(()=>{
     const s=getSession();
-    if(s){setSession(s);loadRegistryReports(s.token);loadDisputes(s.token);}
+    if(s){setSession(s);loadRegistryReports(s.token);}
 
-    // Handle return from Stripe signup checkout
+    // Handle return from Stripe signup checkout (paid path only).
     const params=new URLSearchParams(window.location.search);
     if(params.get("shared")){
       setSharedToken(params.get("shared"));
       sessionStorage.setItem("it_shared_token",params.get("shared"));
       setView("shared");
     }
-    if(params.get("signup_success")==="true"){
+    // Free mode: never complete signup from a stored password, and drop any leftover.
+    if(!PAYMENTS_ENABLED){
+      try{sessionStorage.removeItem("it_pending_signup");}catch{}
+    }
+    if(PAYMENTS_ENABLED&&params.get("signup_success")==="true"){
       const pending=sessionStorage.getItem("it_pending_signup");
       if(pending){
         const {email,password,name,role,licenseNumber}=JSON.parse(pending);
@@ -1240,13 +1197,12 @@ export default function App() {
         // Normalize DB reports to match local report shape
         const normalized=data.reports.map(r=>({
           id:r.id,
-          inspectorName:r.inspector_name||"Unknown",
+          public_id:r.public_id||null,
+          inspectorName:r.inspector_name||"",
           companyName:r.company_name||"",
           licenseNo:r.license_no||"",
-          propertyAddress:r.property_address||"",
-          buyerEmail:r.buyer_email||"",
-          sellerEmail:r.seller_email||"",
-          realtorEmail:r.realtor_email||"",
+          city:r.city||"",
+          state:r.state||"",
           savedToDb:true,
           submittedBy:r.submitted_by||null,
           impactedSale:!!r.impacted_sale,
@@ -1254,22 +1210,7 @@ export default function App() {
           date:r.created_at?new Date(r.created_at).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"}):"",
           createdAt:r.created_at||null,
           status:r.status||"complete",
-          analysis:(r.analysis_data&&Object.keys(r.analysis_data).length)?{
-            ...r.analysis_data,
-            trustScore:r.analysis_data.trustScore??r.trust_score??null,
-            fraudRisk:r.analysis_data.fraudRisk||r.fraud_risk||null,
-            balanceScore:r.analysis_data.balanceScore??r.balance_score??null,
-            inspectorGrade:r.analysis_data.inspectorGrade||r.inspector_grade||null,
-          }:{
-            trustScore:r.trust_score??null,
-            fraudRisk:r.fraud_risk||null,
-            balanceScore:r.balance_score??null,
-            inspectorGrade:r.inspector_grade||null,
-            summary:"",
-            dealBreakers:[],notableIssues:[],minorObservations:[],
-            strengths:[],concerns:[],biasIndicators:[],redFlags:[],
-            recommendation:"",emailBuyer:"",emailSeller:"",emailRealtor:"",
-          },
+          analysis:publicAnalysis(r.analysis_data,r),
         }));
         setReports(normalized);
       }
@@ -1280,26 +1221,30 @@ export default function App() {
     const s=sess||session;
     if(!token)return;
     if(!s?.token){setShowAuth(true);return;}
-    setSharedLoading(true);setSharedError("");
+    setSharedLoading(true);setSharedError("");setSharedEmailMismatch(false);
     try{
       const res=await fetch("/api/share",{
         method:"POST",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${s.token}`},
         body:JSON.stringify({action:"verify",token}),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
       if(res.status===401){setShowAuth(true);setSharedError("Please sign in or create an account to view this report.");return;}
+      if(res.status===403&&(data.code==="EMAIL_MISMATCH"||data.error==="EMAIL_MISMATCH")){
+        setSharedEmailMismatch(true);
+        setSharedError("This report was shared with a different email. Sign in with the invited email to view it.");
+        return;
+      }
       if(!res.ok)throw new Error(data.error||"Could not open this report.");
       const r=data.report||{};
       setSharedReport({
         id:r.id,
-        inspectorName:r.inspector_name||"Unknown",
-        companyName:r.company_name||"",
-        licenseNo:r.license_no||"",
-        propertyAddress:r.property_address||"",
+        public_id:r.public_id||null,
+        city:r.city||"",
+        state:r.state||"",
         date:r.created_at?fmt(r.created_at):"",
         savedToDb:true,
-        analysis:r.analysis_data||{},
+        analysis:publicAnalysis(r.analysis_data,r),
       });
     }catch(e){setSharedError(e.message);}
     finally{setSharedLoading(false);}
@@ -1357,7 +1302,7 @@ export default function App() {
 
   const showToast=(msg,type="success")=>{setToast({msg,type});setTimeout(()=>setToast(null),4000);};
   const setField=k=>v=>setForm(f=>({...f,[k]:v}));
-  const onAuth=(profile,token)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);loadDisputes(token);};
+  const onAuth=(profile,token,isNewSignup)=>{const s={token,profile};saveSession(s);setSession(s);loadRegistryReports(token);if(isNewSignup){setCommunityNudge(true);showToast("Welcome to Inspector Trust — free during early access.");}};
   const signOut=()=>{clearSession();setSession(null);setView("home");showToast("Signed out.");setMobileMenu(false);};
   const navTo=v=>{setView(v);setMobileMenu(false);if(v==="upload")setUploadStep(0);};
 
@@ -1391,11 +1336,30 @@ export default function App() {
   };
 
   const parseReport=async(text,fileName)=>{
+    if(!session?.token){setShowAuth(true);setParsing(false);return;}
     setParsing(true);
     try{
-      const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:"parse",reportText:text})});
-      const data=await res.json();
-      const p=data.parsed||{};
+      const headers={"Content-Type":"application/json"};
+      // Send the session token when present so parse works after
+      // backend-privacy-foundation (parse will require Authorization).
+      // Before that PR merges, a missing token is still accepted.
+      if(session?.token)headers.Authorization=`Bearer ${session.token}`;
+      const res=await fetch("/api/analyze",{method:"POST",headers,body:JSON.stringify({mode:"parse",reportText:text})});
+      const data=await res.json().catch(()=>({}));
+      if(isAnalysisPaused(res,data)){
+        setAnalysisPaused(true);
+        showToast(ANALYSIS_PAUSED_MSG,"error");
+        return;
+      }
+      if(!res.ok){
+        if(res.status===401||data.code==="AUTH_REQUIRED"||data.code==="SESSION_EXPIRED"){
+          setShowAuth(true);
+          showToast(data.error||"Sign in to parse inspection reports.","error");
+          return;
+        }
+        throw new Error(data.error||"Parse failed");
+      }
+      const p=data.parsed&&typeof data.parsed==="object"?data.parsed:{};
       // Pre-fill with extracted values — empty string means not found
       const nf={
         inspectorName:p.inspectorName||"",
@@ -1421,8 +1385,8 @@ zip:p.zip||"",
       setMissing(m);
       setUploadStep(1);
       // Show what was found vs missing
-      const found=Object.entries(nf).filter(([k,v])=>v&&v.trim()&&k!=="reportText"&&k!=="fileName").map(([k])=>k);
-      const notFound=["inspectorName","companyName","street","city","state","zip"].filter(k=>!nf[k]);
+      const found=Object.entries(nf).filter(([k,v])=>String(v||"").trim()&&k!=="reportText"&&k!=="fileName").map(([k])=>k);
+      const notFound=["inspectorName","companyName","street","city","state","zip"].filter(k=>!String(nf[k]||"").trim());
       if(notFound.length>0) showToast(`Found: ${found.length} fields. Missing: ${notFound.join(", ")}. Please fill in.`,"error");
       else showToast("All fields extracted successfully ✓");
     }catch(e){
@@ -1434,7 +1398,9 @@ zip:p.zip||"",
   };
 
   const handleFile=async(file)=>{
-    if(!file)return;setParsing(true);
+    if(!file)return;
+    if(!session?.token){setShowAuth(true);return;}
+    setParsing(true);
     try{
       let text="";
       if(file.type==="application/pdf"||file.name.endsWith(".pdf"))text=await extractPdfText(file);
@@ -1459,17 +1425,24 @@ zip:p.zip||"",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
         body:JSON.stringify({mode:"analyze",inspectorName:form.inspectorName,companyName:form.companyName,licenseNo:form.licenseNo,propertyAddress:addr,reportText:form.reportText,yearBuilt:propertyData?.yearBuilt||null,homeAge:propertyData?.homeAge||null,propertyType:propertyData?.propertyType||null,sqft:propertyData?.sqft||null,buyerEmail:form.buyerEmail,sellerEmail:form.sellerEmail,realtorEmail:form.realtorEmail}),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
+      if(isAnalysisPaused(res,data)){
+        setAnalysisPaused(true);
+        setUploadStep(1);
+        showToast(data.message||ANALYSIS_PAUSED_MSG,"error");
+        return;
+      }
       if(!res.ok){
         if(data.code==="TRIAL_EXPIRED"||data.code==="SUBSCRIPTION_REQUIRED"){setView("account");showToast(data.message,"error");return;}
         if(res.status===401){clearSession();setSession(null);setUploadStep(1);setShowAuth(true);showToast("Session expired — sign in again, your report is still here.","error");return;}
-        throw new Error(data.error||"Analysis failed");
+        throw new Error(data.error||data.message||"Analysis failed");
       }
-      const nr={id:data.reportId||genId(),...form,propertyAddress:addr,analysis:data.analysis,savedToDb:data.saved,date:fmt(new Date())};
-      setReports(r=>[nr,...r]);setAnalysisResult(nr);
+      setAnalysisPaused(false);
+      const nr={id:data.reportId||genId(),...form,propertyAddress:addr,city:form.city,state:form.state,submittedBy:session?.profile?.id||null,analysis:(data.analysis&&typeof data.analysis==="object")?data.analysis:{},savedToDb:data.saved,date:fmt(new Date())};
+      setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);
       setView("report");setUploadStep(0);
       setForm({inspectorName:"",companyName:"",licenseNo:"",street:"",city:"",state:"",zip:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",reportText:"",fileName:""});
-      showToast(data.saved?"Report analyzed and saved permanently ✓":"Report analyzed.");
+      showToast(data.saved?"Report analyzed and saved ✓":"Report analyzed.");
       if(data.saved&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);
       if(session.profile){const up={...session.profile,inspection_count:(session.profile.inspection_count||0)+1};const ns={...session,profile:up};saveSession(ns);setSession(ns);}
     }catch(err){showToast("Analysis failed: "+err.message,"error");setUploadStep(1);}
@@ -1489,23 +1462,34 @@ zip:p.zip||"",
     }catch(e){setEmailSending(false);showToast("Network error sending emails.","error");}
   };
   const viewReport=r=>{setAnalysisResult(r);setEmailSent(false);setView("report");};
-  const onTemplateAnalyzed=(nr)=>{setReports(r=>[nr,...r]);setAnalysisResult(nr);setEmailSent(false);setView("report");if(nr.savedToDb&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);};
+  const onTemplateAnalyzed=(nr)=>{setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);setEmailSent(false);setView("report");if(nr.savedToDb&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);};
 
+  // /api/auth has no me/session/profile action (signup, signin, accept_terms,
+  // request_password_reset, update_password only). Sign-in returns a profile
+  // including role once; the client stores it in localStorage key it_s, which
+  // anyone can edit (e.g. role=admin). Do not use that copy for a staff gate.
+  // Until a server profile endpoint exists, treat every user as non-staff.
   const realRole=session?.profile?.role;
-  const isAdmin=realRole==="admin";
-  const role=(isAdmin&&session?.profile?.viewAs)?session.profile.viewAs:realRole;
-const isInspector=role==="inspector";
-  const isAnalyst=role==="dispute_analyst";
+  const isStaff=false;
+  const isAdmin=false;
+  const isAnalyst=false;
+  const role=realRole;
+  const isInspector=role==="inspector";
+  // Signup is free, so a signed-in session is not private. Catalog views stay
+  // off for everyone until PUBLIC_REGISTRY_ENABLED is on.
+  const publicCatalog=PUBLIC_REGISTRY_ENABLED||isStaff;
   const navLinks=[
     ...((isAdmin||isAnalyst)?[["disputes","Disputes"]]:[]),
     ["upload","Upload"],
     ...(session?[["outreach","Outreach"]]:[]),
     ...(isAdmin&&!session?.profile?.viewAs?[["metrics","Insights"]]:[]),
-    ...(isInspector?[["template","Template"]]:[]),
-    ["database",`Registry (${reports.length})`],
-    ["reports","Reports"],
-    isInspector?["myinspections","My Inspections"]:["directory","Find Inspectors"],
-    ["rankings","Rankings"],
+    ...(isInspector?[["template","Template"],["myinspections","My Inspections"]]:[]),
+    ...(publicCatalog?[
+      ["database",`Registry (${reports.length})`],
+      ["reports","Reports"],
+      ...(!isInspector?[["directory","Find Inspectors"]]:[]),
+      ...(isStaff?[["rankings","Rankings"]]:[]),
+    ]:[]),
   ];
 
   return (
@@ -1525,6 +1509,18 @@ const isInspector=role==="inspector";
 
       {toast&&<div style={{position:"fixed",top:16,right:16,zIndex:9999,background:C.surface,border:`1px solid ${toast.type==="error"?C.red:C.gold}`,color:toast.type==="error"?C.red:C.gold,padding:"12px 18px",borderRadius:8,fontSize:12,fontFamily:"monospace",maxWidth:320,animation:"fadeIn 0.3s ease",boxShadow:"0 4px 20px rgba(0,0,0,0.4)"}}>{toast.msg}</div>}
       {showAuth&&<AuthModal onClose={()=>{setShowAuth(false);setAuthIntent(null);}} onAuth={onAuth} initialMode={authIntent?.mode} initialRole={authIntent?.role}/>}
+      {communityNudge&&session&&(
+        <div style={{maxWidth:960,margin:"0 auto",padding:"12px 16px 0"}}>
+          <div style={{display:"flex",alignItems:"flex-start",gap:12,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.25)",borderRadius:10,padding:"12px 14px",flexWrap:"wrap"}}>
+            <div style={{flex:1,minWidth:200}}>
+              <div style={{color:"#fff",fontWeight:700,fontSize:14,marginBottom:4}}>Welcome to Inspector Trust</div>
+              <p style={{color:C.dim,fontSize:13,lineHeight:1.5,margin:0}}>Share an inspection experience (anonymized). Your report helps the community without making personal data public.</p>
+            </div>
+            <button style={{...bGold,flexShrink:0}} onClick={()=>{setCommunityNudge(false);navTo("upload");}}>Share a report →</button>
+            <button onClick={()=>setCommunityNudge(false)} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:16,padding:"4px 6px"}} aria-label="Dismiss">✕</button>
+          </div>
+        </div>
+      )}
       {session&&session.profile&&(!session.profile.terms_accepted_at||session.profile.terms_version!==TERMS_VERSION)&&<TermsGate token={session.token} view={view} showToast={showToast} onSignOut={signOut} onAccepted={()=>{const ns={...session,profile:{...session.profile,terms_accepted_at:new Date().toISOString(),terms_version:TERMS_VERSION}};saveSession(ns);setSession(ns);}}/>}
       {recoveryToken&&<ResetPasswordModal token={recoveryToken} showToast={showToast} onDone={()=>{setRecoveryToken(null);try{window.history.replaceState(null,"",window.location.pathname);}catch{}setShowAuth(true);}}/>}
 
@@ -1563,10 +1559,10 @@ const isInspector=role==="inspector";
           </div>
           <div style={pill}>AI-Powered · Real Estate Transparency</div>
           <h1 style={{fontSize:"clamp(28px,6vw,52px)",fontWeight:800,letterSpacing:"-0.03em",color:"#fff",margin:"14px 0 12px",lineHeight:1.1}}>Know Who's Really<br/><span style={{color:C.gold}}>Inspecting Your Home.</span></h1>
-          <p style={{fontSize:"clamp(13px,2vw,15px)",color:"#666",maxWidth:500,margin:"0 auto 22px",lineHeight:1.7}}>The first transparent inspection platform scoring every inspector on fairness, balance, and accuracy — separating real defects from negotiation tactics.</p>
+          <p style={{fontSize:"clamp(13px,2vw,15px)",color:"#666",maxWidth:500,margin:"0 auto 22px",lineHeight:1.7}}>Know what your inspection really covered. Inspector Trust reviews reports for completeness and balance so buyers can ask better questions.</p>
           <div style={{display:"flex",gap:12,justifyContent:"center",flexWrap:"wrap"}}>
             <button style={bGold} onClick={()=>session?navTo("upload"):setShowAuth(true)}>{session?"Analyze a Report →":"Get Started →"}</button>
-            <button style={bOut} onClick={()=>navTo("reports")}>View Reports Dashboard</button>
+            {publicCatalog&&<button style={bOut} onClick={()=>navTo("reports")}>View Reports Dashboard</button>}
           </div>
         </div>
 
@@ -1579,19 +1575,23 @@ const isInspector=role==="inspector";
         </div>
 
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10,marginBottom:32}}>
-          {[{n:"1 in 4",l:"inspectors flagged"},{n:"$5/yr",l:"buyers & sellers"},{n:"Free",l:"realtors & inspectors · thru 2026"},{n:"10 yrs",l:"data retention"}].map(s=>(
+          {(PAYMENTS_ENABLED?[{n:"$5/yr",l:"buyers & sellers"},{n:"Free",l:"realtors & inspectors · thru 2026"}]:[{n:"Private",l:"no personal data shown"},{n:"Free",l:"during early access"},{n:"Anonymized",l:"community data"}]).map(s=>(
             <div key={s.l} style={{...cardSm,textAlign:"center"}}><div style={{fontSize:"clamp(18px,3vw,24px)",fontWeight:800,color:C.gold,fontFamily:"monospace",marginBottom:3}}>{s.n}</div><div style={{fontSize:11,color:C.dim}}>{s.l}</div></div>
           ))}
         </div>
 
-        <h2 style={{fontSize:"clamp(18px,3vw,22px)",fontWeight:700,letterSpacing:"-0.02em",marginBottom:6}}>Simple Pricing</h2>
-        <p style={{color:C.dim,fontSize:14,marginBottom:18}}>For buyers, sellers, realtors, and inspectors.</p>
+        <h2 style={{fontSize:"clamp(18px,3vw,22px)",fontWeight:700,letterSpacing:"-0.02em",marginBottom:6}}>{PAYMENTS_ENABLED?"Simple Pricing":"Free during early access"}</h2>
+        <p style={{color:C.dim,fontSize:14,marginBottom:18}}>{PAYMENTS_ENABLED?"For buyers, sellers, realtors, and inspectors.":"All roles are free while we build the community and collect anonymized inspection data. Pricing will return once there are enough inspections."}</p>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(220px,1fr))",gap:14,marginBottom:40}}>
-                    {[
-            {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","View inspector Balance Scores","Search reports by property address","$5 per year"],btn:"green",lbl:"Sign Up →"},
-            {title:"Realtor",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report","Auto email buyer, seller & agent","PDF export · 10-year storage","Free for the rest of 2026"],btn:"gold",lbl:"Sign Up →"},
-            {title:"Inspector",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.blue,features:["Listed in verified inspector directory","Verified badge on your profile","Aggregate scores from all your reports","Realtors & buyers can find you","Yearly performance rankings","Free for the rest of 2026"],btn:"blue",lbl:"Sign Up →"},
-          ].map(p=>(
+                    {(PAYMENTS_ENABLED?[
+            {title:"Buyer / Seller",price:"$5/yr",color:C.green,features:["Browse all inspection reports","View inspector Balance Scores","Search by city, region, or ZIP3","$5 per year"],btn:"green",lbl:"Sign Up →"},
+            {title:"Realtor",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report","Free for the rest of 2026"],btn:"gold",lbl:"Sign Up →"},
+            {title:"Inspector",price:"Free",sub:"through 2026 · then $5/mo or $50/yr",color:C.blue,features:["Aggregate scores from all your reports","Yearly performance rankings","Free for the rest of 2026"],btn:"blue",lbl:"Sign Up →"},
+          ]:[
+            {title:"Buyer / Seller",price:"Free",sub:"during early access",color:C.green,features:["Browse anonymized inspection reports","View inspector Balance Scores","Look up inspections with privacy-safe fields","Help grow anonymized community data"],btn:"green",lbl:"Sign Up →"},
+            {title:"Realtor",price:"Free",sub:"during early access",color:C.gold,features:["Upload & analyze inspection reports","Full AI performance reviews","Balance Score on every report"],btn:"gold",lbl:"Sign Up →"},
+            {title:"Inspector",price:"Free",sub:"during early access",color:C.blue,features:["Aggregate scores from all your reports","Yearly performance rankings"],btn:"blue",lbl:"Sign Up →"},
+          ]).map(p=>(
             <div key={p.title} style={{...card,borderColor:`${p.color}30`,display:"flex",flexDirection:"column"}}>
               <div style={{color:p.color,fontSize:10,fontFamily:"monospace",letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:7}}>{p.title}</div>
               <div style={{fontSize:"clamp(20px,3vw,24px)",fontWeight:800,color:"#fff",marginBottom:p.sub?2:12}}>{p.price}</div>
@@ -1610,7 +1610,7 @@ const isInspector=role==="inspector";
             {n:"01",t:"Drop Your Report",b:"Upload any PDF. AI reads it instantly — up to 40 pages extracted automatically."},
             {n:"02",t:"Confirm Details",b:"We auto-fill everything found. You only fill in what's missing."},
             {n:"03",t:"Get Balanced Review",b:"Tiered findings: deal breakers, notable issues, and minor observations separately."},
-            {n:"04",t:"Notify All Parties",b:"Buyer, seller, and realtor each get a tailored AI-written email summary."},
+            {n:"04",t:"Ask Better Questions",b:"Use the review to see what the report covered and what to ask next."},
           ].map(s=>(
             <div key={s.n} style={card}><div style={{fontSize:22,fontWeight:800,color:C.gold,fontFamily:"monospace",opacity:0.6,marginBottom:10}}>{s.n}</div><h3 style={{fontSize:14,fontWeight:700,color:"#fff",marginBottom:6}}>{s.t}</h3><p style={{fontSize:12,color:"#666",lineHeight:1.6}}>{s.b}</p></div>
           ))}
@@ -1618,10 +1618,10 @@ const isInspector=role==="inspector";
       </main>}
 
       {/* UPLOAD */}
-      {view==="upload"&&<main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
+      {view==="upload"&&(session?<main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
         <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:6}}>Submit Inspection Report</h2>
         <p style={{color:C.dim,fontSize:14,marginBottom:20}}>{uploadStep===0?"Drop your report — AI extracts everything automatically.":uploadStep===1?"Fill in anything we couldn't find in the report.":"Analyzing — this takes 20–40 seconds..."}</p>
-        {session?.profile?.subscription_status==="trial"&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:18,fontSize:13}}><span>🕐</span><span style={{color:C.gold}}>Trial — {trialDays} days remaining.</span><button onClick={()=>navTo("account")} style={{marginLeft:"auto",background:"none",border:"none",color:C.gold,fontSize:12,cursor:"pointer",textDecoration:"underline",fontFamily:"inherit"}}>Manage →</button></div>}
+        {PAYMENTS_ENABLED&&session?.profile?.subscription_status==="trial"&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:18,fontSize:13}}><span>🕐</span><span style={{color:C.gold}}>Trial — {trialDays} days remaining.</span><button onClick={()=>navTo("account")} style={{marginLeft:"auto",background:"none",border:"none",color:C.gold,fontSize:12,cursor:"pointer",textDecoration:"underline",fontFamily:"inherit"}}>Manage →</button></div>}
         <StepIndicator step={uploadStep}/>
 
         {uploadStep===0&&<div>
@@ -1657,8 +1657,10 @@ const isInspector=role==="inspector";
             </div>
             {/* Property data banner */}
             {lookingUp&&<div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.15)",borderRadius:8,fontSize:12,color:C.gold,marginTop:4}}><Spinner/> Looking up property data...</div>}
+            {propertyLookupError&&<div style={{background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginTop:8,fontSize:13,color:C.gold}}>{propertyLookupError}</div>}
+            {analysisPaused&&<div style={{marginTop:10}}><AnalysisPausedNotice/></div>}
             {propertyData&&<div style={{background:"rgba(52,152,219,0.06)",border:"1px solid rgba(52,152,219,0.2)",borderRadius:8,padding:"10px 14px",marginTop:4}}>
-              <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><span style={{fontSize:14}}>🏠</span><span style={{color:"#7fb3d3",fontWeight:700,fontSize:13}}>Property Found via ATTOM</span><span style={{...tag(C.green),fontSize:10}}>Verified</span></div>
+              <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><span style={{fontSize:14}}>🏠</span><span style={{color:"#7fb3d3",fontWeight:700,fontSize:13}}>Property data from ATTOM</span></div>
               <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(120px,1fr))",gap:8}}>
                 {[
                   ["Year Built",propertyData.yearBuilt||"—"],
@@ -1677,14 +1679,14 @@ const isInspector=role==="inspector";
               {propertyData.homeAge&&<p style={{color:"#555",fontSize:11,marginTop:8,fontStyle:"italic"}}>AI will use home age ({propertyData.homeAge} years) to calibrate what findings are age-appropriate vs genuine defects.</p>}
             </div>}
           </div>
-          <div style={{...card,marginTop:14}}>
+          {PAYMENTS_ENABLED&&<div style={{...card,marginTop:14}}>
             <div style={cTitle}>Notify Parties <span style={{color:"#444",fontWeight:400}}>(optional)</span></div>
             <p style={{color:C.dim,fontSize:12,marginBottom:14}}>Each party receives an AI-written email that clearly separates major findings from cosmetic observations.</p>
             {[["Buyer Email","buyerEmail","buyer@email.com"],["Seller Email","sellerEmail","seller@email.com"],["Realtor Email","realtorEmail","agent@realty.com"]].map(([l,k,ph])=>(
               <div key={k} style={{marginBottom:12}}><label style={lbl}>{l}</label><input style={inp} type="email" placeholder={ph} value={form[k]} onChange={e=>setField(k)(e.target.value)}/></div>
             ))}
             <p style={{color:"#333",fontSize:10,marginTop:6}}>By providing emails, you confirm consent to contact these parties (CAN-SPAM compliance).</p>
-          </div>
+          </div>}
           <div style={{display:"flex",gap:12,marginTop:18,flexWrap:"wrap"}}>
             <button style={bOut} onClick={()=>setUploadStep(0)}>← Start Over</button>
             <button style={{...bGold,flex:1,justifyContent:"center",opacity:uploading?0.7:1}} onClick={handleAnalyze} disabled={uploading}>{uploading?<><Spinner/> Analyzing...</>:"Run AI Analysis →"}</button>
@@ -1694,20 +1696,35 @@ const isInspector=role==="inspector";
         {uploadStep===2&&<div style={{textAlign:"center",padding:"60px 0",animation:"fadeIn 0.2s ease"}}>
           <span style={{display:"block",width:44,height:44,margin:"0 auto 22px",border:"3px solid rgba(200,168,75,0.2)",borderTopColor:C.gold,borderRadius:"50%",animation:"spin 0.8s linear infinite"}}/>
           <p style={{color:C.gold,fontFamily:"monospace",fontSize:15,marginBottom:10}}>Analyzing report with AI...</p>
-          <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Scoring balance, completeness, and fraud risk. Categorizing deal breakers vs minor observations.</p>
+          <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Scoring balance and completeness. Categorizing deal breakers vs minor observations.</p>
           <p style={{color:"#333",fontSize:11}}>Typically 20–40 seconds for full reports</p>
         </div>}
-      </main>}
+      </main>:(
+        <main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
+          <div style={{...card,maxWidth:480,margin:"40px auto 0",textAlign:"center"}}>
+            <h2 style={{fontSize:22,fontWeight:800,color:"#fff",letterSpacing:"-0.02em",marginBottom:10}}>Sign in to analyze a report</h2>
+            <p style={{color:C.dim,fontSize:14,lineHeight:1.7,marginBottom:20}}>Sign in is required to analyze a report. It is free during early access — no charges.</p>
+            <div style={{display:"flex",gap:10,justifyContent:"center",flexWrap:"wrap"}}>
+              <button style={bGold} onClick={()=>{setAuthIntent({mode:"signin"});setShowAuth(true);}}>Sign In →</button>
+              <button style={bOut} onClick={()=>{setAuthIntent({mode:"signup"});setShowAuth(true);}}>Create account →</button>
+            </div>
+          </div>
+        </main>
+      ))}
 
       {/* REPORT VIEW */}
-      {view==="report"&&analysisResult&&<ReportView report={analysisResult} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo("database")} token={session?.token}/>}
+      {view==="report"&&analysisResult&&((publicCatalog||analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id)
+        ?<ReportView report={analysisResult} analysisPaused={analysisPaused} allowPdf={analysisResult.id===ownUploadId} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo(analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id?(isInspector?"myinspections":"upload"):"database")} token={session?.token}/>
+        :<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
 
-      {/* REGISTRY */}
-      {(view==="database"||view==="myinspections")&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+      {/* REGISTRY / MY INSPECTIONS */}
+      {(view==="database"||view==="myinspections")&&((view==="database"&&!publicCatalog)||(view==="myinspections"&&!session)
+        ?<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>
+        :<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16,flexWrap:"wrap",gap:10}}>
           <div>
             <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>{view==="myinspections"?"My Inspections":"Inspector Registry"}</h2>
-            <p style={{color:C.dim,fontSize:14}}>{view==="myinspections"?"The inspection reports you've submitted, grouped by property.":"Organized by property address. Multiple inspections per property are grouped together."}</p>
+            <p style={{color:C.dim,fontSize:14}}>{view==="myinspections"?"The inspection reports you've submitted, grouped by city and state.":"Organized by city and state. Multiple inspections in the same area are grouped together."}</p>
           </div>
           <button onClick={()=>loadRegistryReports(session?.token)} style={bGhost}>↻ Refresh</button>
         </div>
@@ -1717,7 +1734,7 @@ const isInspector=role==="inspector";
           <span style={{fontSize:16}}>🔍</span>
           <input
             style={{...inp,flex:1,fontSize:14,border:"none",background:"transparent",padding:"4px 0"}}
-            placeholder="Search by property address, inspector name, or company..."
+            placeholder="Search by city, state, or date..."
             value={registrySearch}
             onChange={e=>setRegistrySearch(e.target.value)}
           />
@@ -1731,12 +1748,11 @@ const isInspector=role==="inspector";
             <button style={{...bGold,marginTop:14}} onClick={()=>session?navTo("upload"):setShowAuth(true)}>{session?"Submit a Report":"Sign In to View"}</button>
           </div>
         ):(()=>{
-          const src=view==="myinspections"?reports.filter(r=>r.submittedBy===session?.profile?.id):reports;
+          const ownOnly=view==="myinspections";
+          const src=ownOnly?reports.filter(r=>r.submittedBy===session?.profile?.id):reports;
           const q=(registrySearch||"").toLowerCase();
           const filtered=q?src.filter(r=>
-            (r.propertyAddress||"").toLowerCase().includes(q)||
-            (r.inspectorName||"").toLowerCase().includes(q)||
-            (r.companyName||"").toLowerCase().includes(q)
+            formatCityState(r).toLowerCase().includes(q)||(r.date||"").toLowerCase().includes(q)
           ):src;
 
           if(filtered.length===0)return(
@@ -1746,10 +1762,10 @@ const isInspector=role==="inspector";
             </div>
           );
 
-          // Group by property address
+          // Group by city/state (or date). Never by street address.
           const grouped={};
           filtered.forEach(r=>{
-            const key=(r.propertyAddress||"Unknown Property").trim();
+            const key=locationGroupKey(r);
             if(!grouped[key])grouped[key]=[];
             grouped[key].push(r);
           });
@@ -1769,35 +1785,24 @@ const isInspector=role==="inspector";
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(300px,1fr))",gap:14}}>
                     {propReports.map(r=>{
-                      const a=r.analysis||{};
-                      const grade=a.inspectorGrade&&a.inspectorGrade!=="?"?a.inspectorGrade:null;
-                      const analyzed=r.status==="complete"&&!!grade;
-                      const gc=grade==="A"?C.green:grade==="B"?C.gold:grade==="C"?"#e67e22":C.red;
+                      const a=(r.analysis&&typeof r.analysis==="object")?r.analysis:{};
+                      const analyzed=r.status==="complete"&&(typeof a.trustScore==="number"||!!a.summary);
                       return (
                       <div key={r.id} style={{...card,position:"relative"}}>
                         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
                           <div style={{flex:1,minWidth:0,marginRight:10}}>
-                            <div style={{fontWeight:700,fontSize:15,color:"#fff",marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.inspectorName}</div>
-                            <div style={{color:C.dim,fontSize:12}}>{r.companyName||"Independent"} · {r.date}</div>
+                            <div style={{fontWeight:700,fontSize:15,color:"#fff",marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{(view==="myinspections"&&present(r.inspectorName))||reportLabel(r)}</div>
+                            {locationLine(r,r.date||r.createdAt||r.created_at)&&<div style={{color:C.dim,fontSize:12}}>{locationLine(r,r.date||r.createdAt||r.created_at)}</div>}
                           </div>
-{disputingIds.has(String(r.id))
-                            ? <span style={{...tag(C.blue),fontSize:13,fontWeight:800,padding:"3px 12px"}}>Disputing</span>
-                            : analyzed
-                            ? (()=>{const mg=modifiedGrades.get(String(r.id));const mc=mg==="A"?C.green:mg==="B"?C.gold:mg==="C"?"#e67e22":C.red;return (
-                                <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:4}}>
-                                  <span style={{...tag(gc),fontSize:16,fontWeight:800,padding:"3px 12px",fontFamily:"monospace"}}>{grade}</span>
-                                  {mg&&<span title="Modified grade from an approved dispute" style={{...tag(mc),fontSize:11,fontWeight:800,padding:"2px 8px",fontFamily:"monospace",whiteSpace:"nowrap"}}>Modified: {mg}</span>}
-                                </div>
-                              );})()
+                            {analyzed
+                            ? (typeof a.trustScore==="number"?<ScoreBadge score={a.trustScore}/>:null)
                             : <span style={{...tag(C.gold),fontSize:10,fontWeight:700,padding:"4px 10px",whiteSpace:"nowrap"}}>⋯ Work in Progress</span>}
                         </div>
-                        {analyzed&&a.balanceScore!==undefined&&a.balanceScore!==null&&<div style={{marginBottom:10}}><BalanceBar score={a.balanceScore}/></div>}
+                        {analyzed&&typeof a.balanceScore==="number"&&<div style={{marginBottom:10}}><BalanceBar score={a.balanceScore}/></div>}
                         {analyzed
-                          ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{a.summary.slice(0,120)}…</p>:null)
-                          : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the grade appears once it finishes.</p>}
+                          ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{String(a.summary).slice(0,120)}…</p>:null)
+                          : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the review appears once it finishes.</p>}
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",alignItems:"center",gap:8,marginTop:4}}>
-                          {analyzed&&a.fraudRisk&&a.fraudRisk!=="Unknown"&&<span style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),whiteSpace:"nowrap"}}>{a.fraudRisk} Risk</span>}
-                          <DisputeButton report={r} session={session} role={role} disputing={disputingIds.has(String(r.id))} onFiled={()=>loadDisputes(session?.token)} showToast={showToast}/>
                           <ShareToEmailButton report={r} session={session} showToast={showToast}/>
                           <button style={{background:"none",border:"none",color:C.gold,fontSize:13,cursor:"pointer",fontWeight:600,fontFamily:"inherit",whiteSpace:"nowrap",padding:"5px 4px"}} onClick={()=>viewReport(r)}>Full Review →</button>
                         </div>
@@ -1814,7 +1819,7 @@ const isInspector=role==="inspector";
                             )}
                           </div>
                         )}
-                        {r.savedToDb&&<div style={{color:C.green,fontSize:10,fontFamily:"monospace",marginTop:6,paddingRight:28}}>✓ Saved · 10yr retention</div>}
+                        
                         {session?.profile?.role==="admin"&&r.id&&r.id.includes("-")&&(
                           <button
                             title="Delete report"
@@ -1841,10 +1846,16 @@ const isInspector=role==="inspector";
             </div>
           );
         })()}
-      </main>}
+      </main>)}
 
       {/* REPORTS DASHBOARD */}
-      {view==="reports"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><ReportsDashboard session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:16}}>Reports Dashboard</h2><LockedTeaser onUnlock={()=>setShowAuth(true)} title="Sign in to unlock the reports dashboard" subtitle="See every inspector's Trust Score, Balance Score, letter grade, and fraud-risk rating across all analyzed reports."/></main>)}
+      {view==="reports"&&(isStaff?(
+        <main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+          <Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}>
+            <StaffViews view="reports" session={session} showToast={showToast}/>
+          </Suspense>
+        </main>
+      ):(publicCatalog?(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><ReportsDashboard session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:16}}>Reports Dashboard</h2><LockedTeaser onUnlock={()=>setShowAuth(true)} title="Sign in to continue" subtitle="Public pages show state or metro totals only, not individual inspectors or reports."/></main>):<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>))}
 
       {/* SHARED REPORT (account-gated open) */}
       {view==="shared"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
@@ -1861,11 +1872,16 @@ const isInspector=role==="inspector";
           <div style={{textAlign:"center",padding:"60px 16px"}}>
             <div style={{fontSize:48,marginBottom:14}}>⚠️</div>
             <p style={{color:C.red,fontSize:15,marginBottom:16}}>{sharedError}</p>
-            <button style={bOut} onClick={()=>{setView("home");setSharedToken(null);setSharedReport(null);window.history.replaceState({},"","/");}}>← Go Home</button>
+            <div style={{display:"flex",gap:10,justifyContent:"center",flexWrap:"wrap"}}>
+              {sharedEmailMismatch&&<button style={bGold} onClick={()=>{clearSession();setSession(null);setShowAuth(true);}}>Sign In</button>}
+              <button style={bOut} onClick={()=>{setView("home");setSharedToken(null);setSharedReport(null);setSharedEmailMismatch(false);window.history.replaceState({},"","/");}}>← Go Home</button>
+            </div>
           </div>
         ):sharedReport?(
           <ReportView
             report={sharedReport}
+            analysisPaused={false}
+            allowPdf={false}
             onSendEmails={sendEmails}
             emailSending={emailSending}
             emailSent={emailSent}
@@ -1880,27 +1896,37 @@ const isInspector=role==="inspector";
       {/* RANKINGS */}
       {view==="template"&&(session?<main style={{maxWidth:860,margin:"0 auto",padding:"24px 16px 80px"}}><InspectionTemplateView session={session} showToast={showToast} onAnalyzed={onTemplateAnalyzed}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to use the inspection template.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
 
-      {view==="rankings"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><YearlyRankings session={session} reports={reports} onRefresh={()=>loadRegistryReports(session?.token)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to view inspector rankings.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
+      {view==="rankings"&&(isStaff?(
+        <main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+          <Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}>
+            <StaffViews view="rankings" session={session} showToast={showToast} reports={reports} onRefresh={()=>loadRegistryReports(session?.token)}/>
+          </Suspense>
+        </main>
+      ):<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
 
       {/* ACCOUNT */}
       {view==="terms"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><TermsPage/></main>}
+      {PRIVACY_PAGES_ENABLED&&view==="privacy"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Privacy Policy"/></main>}
+      {PRIVACY_PAGES_ENABLED&&view==="contact"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Contact and takedown"/></main>}
 {view==="metrics"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminMetricsView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
-      {view==="disputes"&&((isAdmin||isAnalyst)?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><DisputesQueue session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
+      {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
       {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} onStatusChange={(s)=>{const ns={...session,profile:{...session.profile,subscription_status:s}};saveSession(ns);setSession(ns);}} onViewAsChange={(r)=>{const ns={...session,profile:{...session.profile,viewAs:r||null}};saveSession(ns);setSession(ns);showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
 
       {/* DIRECTORY */}
-      {view==="directory"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
+      {view==="directory"&&(!publicCatalog
+        ?<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>
+        :<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20,flexWrap:"wrap",gap:12}}>
-          <div><h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Directory</h2><p style={{color:C.dim,fontSize:14}}>Find verified, rated inspectors in your area.</p></div>
-          <button style={bGold} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register as Inspector — Free through 2026 →</button>
+          <div><h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Directory</h2><p style={{color:C.dim,fontSize:14}}>Find inspectors in your area.</p></div>
+          <button style={bGold} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register as Inspector — Free during early access →</button>
         </div>
         <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
           <div style={{fontSize:48,marginBottom:14}}>🔍</div>
-          <p style={{color:C.dim,marginBottom:6}}>No verified inspectors listed yet.</p>
+          <p style={{color:C.dim,marginBottom:6}}>No inspectors listed yet.</p>
           <p style={{color:"#444",fontSize:13}}>Be the first to register.</p>
           <button style={{...bGold,marginTop:18}} onClick={()=>{setAuthIntent({mode:"signup",role:"inspector"});setShowAuth(true);}}>Register Now →</button>
         </div>
-      </main>}
+      </main>)}
 
       <Disclaimer/>
     </div>
@@ -1926,8 +1952,8 @@ function ShareToEmailButton({report,session,showToast}){
           action:"send",
           reportId:report.id,
           recipientEmail:email,
-          inspectorName:report.inspectorName,
-          propertyAddress:report.propertyAddress,
+          inspectorName:"",
+          propertyAddress:formatCityState(report)||"",
         }),
       });
       const data=await res.json();
@@ -2214,10 +2240,11 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
       const photos=[];
       for(const sec of sections){for(const it of sec.items){const f=fills[it.id];if(f?.photos?.length){for(const p of f.photos){if(p?.path)photos.push({path:p.path,section:sec.title,item:it.label,weight:it.weight,condition:f.condition||""});}}}}
       const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},body:JSON.stringify({mode:"analyze",inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,reportText:serialize(),yearBuilt:basic.yearBuilt||null,homeAge:basic.yearBuilt?(new Date().getFullYear()-Number(basic.yearBuilt)):null,propertyType:null,sqft:null,buyerEmail:basic.buyerEmail,sellerEmail:basic.sellerEmail,realtorEmail:basic.realtorEmail,photos})});
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
       if(res.status===401){showToast("Session expired — sign in again.","error");return;}
-      if(!res.ok)throw new Error(data.error||"Analysis failed");
-      const nr={id:data.reportId||tplId(),inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,buyerEmail:"",sellerEmail:"",realtorEmail:"",analysis:data.analysis,savedToDb:data.saved,date:fmt(new Date())};
+      if(isAnalysisPaused(res,data)){showToast(data.message||ANALYSIS_PAUSED_MSG,"error");return;}
+      if(!res.ok)throw new Error(data.error||data.message||"Analysis failed");
+      const nr={id:data.reportId||tplId(),inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,city:basic.city,state:basic.state,submittedBy:session?.profile?.id||null,buyerEmail:"",sellerEmail:"",realtorEmail:"",analysis:(data.analysis&&typeof data.analysis==="object")?data.analysis:{},savedToDb:data.saved,date:fmt(new Date())};
       if(onAnalyzed)onAnalyzed(nr);
       try{localStorage.removeItem(AUTOSAVE_KEY);}catch{}
       setRestored(false);setLastSaved(null);
@@ -2298,9 +2325,11 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
           <div><label style={lbl}>Client</label><input style={inp} value={basic.client} onChange={e=>setBf("client",e.target.value)} placeholder="Buyer name"/></div>
           <div><label style={lbl}>Year Built</label><input style={inp} value={basic.yearBuilt} onChange={e=>setBf("yearBuilt",e.target.value)} placeholder="2014"/></div>
           <div><label style={lbl}>Weather / Conditions</label><input style={inp} value={basic.weather} onChange={e=>setBf("weather",e.target.value)} placeholder="Clear, 72°F, dry"/></div>
+          {PAYMENTS_ENABLED&&<>
           <div><label style={lbl}>Buyer email <span style={{color:C.faint}}>(photo access)</span></label><input style={inp} value={basic.buyerEmail} onChange={e=>setBf("buyerEmail",e.target.value)} placeholder="buyer@email.com"/></div>
           <div><label style={lbl}>Seller email <span style={{color:C.faint}}>(photo access)</span></label><input style={inp} value={basic.sellerEmail} onChange={e=>setBf("sellerEmail",e.target.value)} placeholder="seller@email.com"/></div>
           <div><label style={lbl}>Realtor email</label><input style={inp} value={basic.realtorEmail} onChange={e=>setBf("realtorEmail",e.target.value)} placeholder="realtor@email.com"/></div>
+          </>}
         </div>
       </div>
 
@@ -2400,7 +2429,7 @@ function ReportPhotos({reportId,token}){
 
   if(state.loading)return <div style={{textAlign:"center",padding:"40px 0"}}><Spinner lg/><p style={{color:C.dim,marginTop:12,fontSize:13}}>Loading photos…</p></div>;
   if(state.error)return <div style={{...card,textAlign:"center",color:C.dim}}>🔒 {state.error}</div>;
-  if(!state.photos.length)return <div style={{...card,textAlign:"center",color:C.dim}}>No photos attached to this inspection.</div>;
+  if(!state.photos.length)return null;
   return (
     <div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(150px,1fr))",gap:12}}>
@@ -2420,12 +2449,17 @@ function ReportPhotos({reportId,token}){
 }
 
 // ── REPORT VIEW ──────────────────────────────────────────────
-function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token}) {
-  const a=report.analysis;
+function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,allowPdf,analysisPaused}) {
+  const a=(report&&report.analysis&&typeof report.analysis==="object")?report.analysis:{};
+  const hasTrust=typeof a.trustScore==="number";
+  const hasBalance=typeof a.balanceScore==="number";
+  const hasSummary=!!(a.summary&&String(a.summary).trim());
+  const analysisEmpty=!hasTrust&&!hasBalance&&!hasSummary&&!(a.dealBreakers||[]).length&&!(a.notableIssues||[]).length&&!(a.minorObservations||[]).length&&!(a.strengths||[]).length&&!(a.concerns||[]).length;
   const [tab,setTab]=useState("overview");
   const [pdfExp,setPdfExp]=useState(false);
 
   const exportPDF=async()=>{
+    if(!allowPdf)return;
     setPdfExp(true);
     try{
       // Validate data before attempting PDF
@@ -2445,64 +2479,63 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token}) {
       y=50;doc.setFontSize(9);doc.setFont("helvetica","normal");sc("#C8A84B");
       doc.text("INSPECTORTRUST · INSPECTOR PERFORMANCE REVIEW",W/2,y,{align:"center"});
       y=68;doc.setFontSize(22);doc.setFont("helvetica","bold");sc("#f0f0f0");
-      const inspName=(report.inspectorName||"Unknown Inspector").toUpperCase();
+      const inspName="INSPECTION ANALYSIS";
       const nL=doc.splitTextToSize(inspName,cW);doc.text(nL,W/2,y,{align:"center"});y+=nL.length*10;
-      doc.setFontSize(11);sc("#C8A84B");doc.text(String(report.companyName||"Independent"),W/2,y+4,{align:"center"});
+      const locLine=formatCityState(report)||"Location withheld";
+      doc.setFontSize(11);sc("#C8A84B");doc.text(String(locLine),W/2,y+4,{align:"center"});
       const cx=W/2,cy2=152,sc2=(a.trustScore||0)>=80?"#2ecc71":(a.trustScore||0)>=55?"#C8A84B":"#e74c3c";
       sc("#1a1a1a","fill");sc(sc2,"draw");doc.setLineWidth(1.5);doc.circle(cx,cy2,22,"FD");
       doc.setFontSize(22);doc.setFont("helvetica","bold");sc(sc2);doc.text(String(a.trustScore||0),cx,cy2+3,{align:"center"});
       doc.setFontSize(7);sc("#888");doc.text("TRUST SCORE",cx,cy2+10,{align:"center"});
       sc("#111","fill");sc("#2a2a2a","draw");doc.setLineWidth(0.3);doc.roundedRect(m,185,cW,30,3,3,"FD");
       doc.setFontSize(8);sc("#888");
-      doc.text("PROPERTY",m+6,196);doc.text("LICENSE",m+6,204);doc.text("DATE",m+6,212);
-      sc("#ccc");doc.text(String(report.propertyAddress||"N/A"),m+42,196);doc.text(String(report.licenseNo||"N/A"),m+42,204);doc.text(String(report.date||new Date().toLocaleDateString()),m+42,212);
+      doc.text("LOCATION",m+6,196);doc.text("DATE",m+6,204);
+      sc("#ccc");doc.text(String(locLine),m+42,196);doc.text(String(report.date||new Date().toLocaleDateString()),m+42,204);
       doc.setFontSize(6);doc.setFont("helvetica","italic");sc("#333");
       doc.text(doc.splitTextToSize("DISCLAIMER: AI-generated analysis. Not a legal determination or official licensing board finding.",cW),W/2,252,{align:"center"});
       sc("#C8A84B","fill");doc.rect(0,277,W,2,"F");
       ap();
       const sh=title=>{cy(14);sc("#C8A84B","fill");doc.rect(m,y-4,3,10,"F");doc.setFontSize(8);doc.setFont("helvetica","bold");sc("#C8A84B");doc.text(title,m+6,y+3);y+=12;sc("#1e1e1e","draw");doc.setLineWidth(0.2);doc.line(m,y-2,W-m,y-2);y+=4;};
-      doc.setFontSize(7);sc("#444");doc.text("INSPECTORTRUST",m,y);doc.text(String(`${report.inspectorName||"Inspector"} · ${report.date||""}`),W-m,y,{align:"right"});
+      doc.setFontSize(7);sc("#444");doc.text("INSPECTORTRUST",m,y);doc.text(String(report.date?`Report · ${report.date}`:"Report"),W-m,y,{align:"right"});
       sc("#C8A84B","fill");doc.rect(m,y+2,cW,0.4,"F");y+=10;
       sh("AI SUMMARY");doc.setFontSize(10);doc.setFont("helvetica","italic");sc("#aaa");
       const sL=doc.splitTextToSize(String(a.summary||"No summary available."),cW);doc.text(sL,m,y);y+=sL.length*5.5+8;
       if(a.dealBreakers?.length){sh("DEAL BREAKERS / MAJOR CONCERNS");a.dealBreakers.forEach(f=>{cy(10);sc("#e74c3c","fill");doc.rect(m,y-3,2.5,2.5,"F");doc.setFontSize(9);doc.setFont("helvetica","normal");sc("#ddd");const ls=doc.splitTextToSize(String(`${f.item||""}${f.recommendation?" — "+f.recommendation:""}`),cW-8);doc.text(ls,m+6,y);y+=ls.length*5+3;});y+=4;}
       if(a.notableIssues?.length){sh("NOTABLE ISSUES");a.notableIssues.forEach(f=>{cy(10);sc("#C8A84B","fill");doc.rect(m,y-3,2.5,2.5,"F");doc.setFontSize(9);doc.setFont("helvetica","normal");sc("#bbb");const ls=doc.splitTextToSize(String(f.item||""),cW-8);doc.text(ls,m+6,y);y+=ls.length*5+3;});}
       if(a.minorObservations?.length){sh("MINOR OBSERVATIONS");a.minorObservations.filter(f=>f.isCosmeticOverreach).forEach(f=>{cy(10);sc("#e74c3c","fill");doc.rect(m,y-3,2.5,2.5,"F");doc.setFontSize(9);doc.setFont("helvetica","normal");sc("#888");const ls=doc.splitTextToSize(String((f.item||"")+" [OVERREACH]"),cW-8);doc.text(ls,m+6,y);y+=ls.length*5+3;});}
-      doc.save(`InspectorTrust_${(report.inspectorName||"Report").replace(/\s+/g,"_")}.pdf`);
+      doc.save("InspectorTrust_Report.pdf");
     }catch(e){alert("PDF failed: "+e.message);}
     finally{setPdfExp(false);}
   };
 
-  const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
-
   return (
     <main style={{maxWidth:960,margin:"0 auto",padding:"20px 16px 80px"}}>
       <button onClick={onBack} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:14,marginBottom:18,fontFamily:"inherit"}}>← Back to Registry</button>
+      {analysisPaused&&<div style={{marginBottom:14}}><AnalysisPausedNotice/></div>}
       <div style={{...card,marginBottom:12}}>
         <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:14}}>
           <div style={{flex:1,minWidth:0}}>
-            <h1 style={{fontSize:"clamp(18px,4vw,24px)",fontWeight:800,color:"#fff",letterSpacing:"-0.02em",marginBottom:4}}>{report.inspectorName}</h1>
-            <p style={{color:C.gold,fontSize:14}}>{report.companyName||"Independent"} · License {report.licenseNo||"N/A"}</p>
-            <p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {report.propertyAddress} · {report.date}</p>
-            {report.savedToDb&&<p style={{color:C.green,fontSize:10,fontFamily:"monospace",marginTop:5}}>✓ Saved permanently · 10-year retention</p>}
+            <h1 style={{fontSize:"clamp(18px,4vw,24px)",fontWeight:800,color:"#fff",letterSpacing:"-0.02em",marginBottom:4}}>{allowPdf?(present(report.inspectorName)||"Your inspection"):"Inspection analysis"}</h1>
+            {locationLine(report,report.date||report.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(report,report.date||report.created_at,"Location withheld")}</p>}
           </div>
           <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
-            <ScoreBadge score={a.trustScore}/>
-            <span style={{fontSize:24,fontFamily:"monospace",fontWeight:800,color:gradeColor(a.inspectorGrade)}}>{a.inspectorGrade}</span>
-            <button onClick={exportPDF} disabled={pdfExp} style={bGhost}>{pdfExp?<><Spinner/> Exporting...</>:"↓ PDF"}</button>
+            {hasTrust&&<ScoreBadge score={a.trustScore}/>}
+            {allowPdf&&hasSummary&&<button onClick={exportPDF} disabled={pdfExp} style={bGhost}>{pdfExp?<><Spinner/> Exporting...</>:"↓ PDF"}</button>}
           </div>
         </div>
-        <div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore||50}/></div>
+        {hasBalance&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
       </div>
 
+      {analysisEmpty&&!analysisPaused&&<div style={{...card,marginBottom:18,textAlign:"center"}}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Analysis is not available for this report yet.</p></div>}
+
       <div style={{display:"flex",borderBottom:`1px solid ${C.border}`,marginBottom:18,overflowX:"auto"}}>
-        {["overview","findings","scores","emails","flags","photos"].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
+        {["overview","findings","scores",...(PAYMENTS_ENABLED?["emails"]:[]),"photos"].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
       </div>
 
       {tab==="photos"&&<ReportPhotos reportId={report.id} token={token}/>}
       {tab==="overview"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
         {a.homeAgeContext&&<div style={{background:"rgba(52,152,219,0.06)",border:"1px solid rgba(52,152,219,0.2)",borderRadius:10,padding:"10px 16px",display:"flex",alignItems:"center",gap:10,marginBottom:4}}><span style={{fontSize:16}}>🏠</span><p style={{fontSize:13,color:"#7fb3d3"}}>{a.homeAgeContext}</p></div>}
-        <div style={card}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>
+        {hasSummary&&<div style={card}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>}
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(220px,1fr))",gap:14}}>
           <div style={card}><div style={{color:C.green,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>✓ STRENGTHS</div>{(a.strengths||[]).map((s,i)=><div key={i} style={{display:"flex",gap:8,fontSize:13,color:"#aaa",marginBottom:7}}><span style={{color:C.green,flexShrink:0}}>+</span>{s}</div>)}</div>
           <div style={card}><div style={{color:C.red,fontSize:11,fontFamily:"monospace",letterSpacing:"0.1em",marginBottom:10}}>⚠ CONCERNS</div>{(a.concerns||[]).map((s,i)=><div key={i} style={{display:"flex",gap:8,fontSize:13,color:"#aaa",marginBottom:7}}><span style={{color:C.red,flexShrink:0}}>!</span>{s}</div>)}</div>
@@ -2541,17 +2574,16 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token}) {
       {tab==="scores"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
         <div style={card}>
           <div style={cTitle}>Performance Scorecard</div>
-          {[{label:"Trust Score",val:a.trustScore,color:C.gold},{label:"Completeness",val:a.completenessScore,color:C.blue},{label:"Technical Rigor",val:a.technicalScore,color:C.purple},{label:"Objectivity",val:a.objectivityScore,color:C.green}].map(s=>(
+          {[{label:"Trust Score",val:a.trustScore,color:C.gold},{label:"Completeness",val:a.completenessScore,color:C.blue},{label:"Technical Rigor",val:a.technicalScore,color:C.purple},{label:"Objectivity",val:a.objectivityScore,color:C.green}].filter(s=>typeof s.val==="number").map(s=>(
             <div key={s.label} style={{marginBottom:18}}>
               <div style={{display:"flex",justifyContent:"space-between",marginBottom:5}}><span style={{fontSize:13,color:"#ccc"}}>{s.label}</span><span style={{fontSize:13,fontWeight:700,fontFamily:"monospace",color:s.color}}>{s.val}/100</span></div>
               <div style={{height:6,background:"#1e1e1e",borderRadius:99,overflow:"hidden"}}><div style={{height:"100%",width:`${s.val}%`,background:s.color,borderRadius:99}}/></div>
             </div>
           ))}
         </div>
-        <div style={card}><div style={cTitle}>Fraud Risk</div><div style={{...tag(a.fraudRisk==="High"?C.red:a.fraudRisk==="Moderate"?C.gold:C.green),fontSize:16,padding:"10px 20px",display:"inline-block"}}>{a.fraudRisk?.toUpperCase()} RISK</div></div>
       </div>}
 
-      {tab==="emails"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
+      {PAYMENTS_ENABLED&&tab==="emails"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
         <p style={{color:C.dim,fontSize:13}}>AI-drafted emails. Each clearly separates deal breakers from cosmetic observations.</p>
         {[{role:"Buyer",key:"emailBuyer",addr:report.buyerEmail,icon:"🏠"},{role:"Seller",key:"emailSeller",addr:report.sellerEmail,icon:"💼"},{role:"Realtor",key:"emailRealtor",addr:report.realtorEmail,icon:"📋"}].map(e=>(
           <div key={e.key} style={card}>
@@ -2564,10 +2596,6 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token}) {
         </button>
       </div>}
 
-      {tab==="flags"&&<div style={{animation:"fadeIn 0.2s ease"}}><div style={card}><div style={cTitle}>Red Flag Analysis</div>
-        {!a.redFlags?.length?<div style={{display:"flex",alignItems:"center",gap:10}}><span style={{color:C.green,fontSize:20}}>✓</span><p style={{color:C.green,fontSize:14}}>No red flags detected.</p></div>
-          :a.redFlags.map((flag,i)=><div key={i} style={{display:"flex",gap:12,alignItems:"flex-start",background:"rgba(231,76,60,0.04)",border:"1px solid rgba(231,76,60,0.15)",borderRadius:8,padding:"10px 14px",marginBottom:8}}><span style={{color:C.red}}>⚑</span><span style={{fontSize:14,color:"#ddd"}}>{flag}</span></div>)}
-      </div></div>}
     </main>
   );
 }
