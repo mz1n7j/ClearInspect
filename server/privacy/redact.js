@@ -1,40 +1,168 @@
 // Deterministic PII scrubber + release-blocking scanner (layer 1 of 3).
-// Layer 2 = NER/LLM name pass; layer 3 = human review before publish. Regexes alone are NOT sufficient
-// (they cannot catch free-text personal names), so `scan()` findings must block publication.
+// Layer 2 = NER/LLM name pass; layer 3 = MANDATORY human review before publish. Regexes alone are NOT
+// sufficient (they cannot catch every free-text personal name), so `scan()` findings block publication and
+// a clean scan never replaces the human review step (see api/analyze.js review_approve).
+//
+// Every pattern is bounded (no nested unbounded quantifiers) so scan/redact stay linear-time (B4).
+// Patterns avoid regex inline modifiers so they compile on every supported Node runtime.
 
 // scan/redact cap: never run regexes over more than the report size limit.
 const MAX_TEXT = 100000;
 
+// Case-insensitive literal for use inside an otherwise case-sensitive regex (names must stay Capitalized).
+const ci = (word) => word.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`).replace(/ /g, "\\s+");
+
+// A capitalized name token (Title case or ALLCAPS) or an initial.
+const NAME_TOK = "(?:[A-Z][A-Za-z'\\u2019-]{1,30}|[A-Z]\\.)";
+const NAME_SEQ = `${NAME_TOK}(?:[ \\t]+${NAME_TOK}){0,3}`;
+const OF_ORG = `(?:[ \\t]+(?:of|with|from|at)[ \\t]+${NAME_TOK}(?:[ \\t]+${NAME_TOK}){0,4})?`;
+// Words that introduce a person in narrative text ("inspected by Pat Doe", "call Pat", "Signed Pat Doe").
+const NAME_TRIGGERS = [
+  "inspected by", "performed by", "prepared by", "prepared for", "conducted by", "completed by", "reviewed by",
+  "written by", "certified by", "reported by", "work by", "done by", "signed by", "signed", "call", "contact",
+  "ask", "dear", "hi", "hello", "thanks", "thank you", "attn", "attention", "client", "buyer", "seller", "owner",
+  "agent", "realtor", "inspector", "occupant", "tenant", "homeowner", "mr.", "mrs.", "ms.", "dr.", "miss",
+].map((w) => ci(w).replace(/\./g, "\\.")).join("|");
+// Common capitalized non-name words that may follow a trigger ("call HVAC", "contact The seller").
+const NAME_STOP = new Set(["HVAC", "The", "A", "An", "Your", "Our", "This", "That", "A/C", "AC", "If", "Licensed",
+  "Qualified", "Professional", "Seller", "Buyer", "Owner", "Agent", "Realtor", "Inspector", "Client", "Me", "Us",
+  "Them", "Him", "Her", "Roofer", "Plumber", "Electrician", "Contractor", "Pest", "Before", "After", "Today", "ASAP",
+  "TREC", "Texas", "Report", "Name", "Removed", "REMOVED"]);
+
+const COMPANY_SUFFIX = "(?:LLC|L\\.L\\.C\\.|Inc\\.?|Incorporated|Corp\\.?|Corporation|Co\\.|Company|Ltd\\.?|LLP|PLLC|Group|Services|Inspections?|Inspectors|Associates|Partners|Enterprises|Realty|Properties|Holdings)";
+
+const MONTHS = "(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)";
+
 const PATTERNS = {
   // Linear-time email: bounded labels, no nested unbounded backtracking (B4).
-  // local (1-64) @ domain labels @ tld (2-24). Not a full RFC 5322 parser.
   email: /[A-Z0-9](?:[A-Z0-9._%+-]{0,62}[A-Z0-9])?@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,24}/gi,
+  // Obfuscated email: "jane at example dot com", "jane (at) example [dot] com"
+  email_obfuscated: /\b[A-Z0-9][A-Z0-9._%+-]{0,63}[ \t]*[([]?[ \t]*at[ \t]*[)\]]?[ \t]*[A-Z0-9][A-Z0-9-]{0,62}(?:[ \t]*[([]?[ \t]*dot[ \t]*[)\]]?[ \t]*[A-Z]{2,24}){1,3}\b/gi,
   phone: /(?:\+?1[\s.-]?)?\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g,
+  // 7-digit local phone: 555-0142 / 555.0142 (not part of a longer number or date)
+  phone7: /(?<![\d-])\b\d{3}[.-]\d{4}\b(?![-\d])/g,
   ssn: /\b\d{3}-\d{2}-\d{4}\b/g,
   url: /\bhttps?:\/\/[^\s)]+|\bwww\.[^\s)]+/gi,
   // street address: number + words + street suffix
-  street: /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Z0-9][\w.'-]*\s+){1,4}(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Way|Pl|Place|Cir|Circle|Trl|Trail|Pkwy|Parkway|Hwy)\b\.?(?:\s+(?:#|Apt|Unit|Ste)\s*\w+)?/gi,
+  street: /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Z0-9][\w.'-]*\s+){1,4}(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Blvd|Boulevard|Ct|Court|Way|Pl|Place|Cir|Circle|Trl|Trail|Pkwy|Parkway|Hwy|Highway|Loop|Pass|Run|Xing|Crossing|Bend|Cove|Cv|Hollow|Holw|Ridge|Terrace|Ter|Square|Sq|Row|Path|Point|Pt)\b\.?(?:\s+(?:#|Apt|Unit|Ste|Suite)\.?\s*\w+)?/gi,
+  // street without a suffix: "1429 Oak Hollow" (house number + 1-3 Capitalized words). Over-redacts by design.
+  street_nosuffix: /\b\d{2,6}[ \t]+(?:[NSEW]\.?[ \t]+)?[A-Z][a-z]{2,20}(?:[ \t]+[A-Z][a-z]{2,20}){0,2}\b/g,
+  po_box: /\b(?:P\.?[ \t]?O\.?|Post[ \t]+Office)[ \t]*Box[ \t]*#?[ \t]*\d{1,8}\b/gi,
+  unit: /\b(?:Apt|Apartment|Unit|Suite|Ste)\.?[ \t]*#?[ \t]*[A-Z0-9]{1,6}\b/g,
   zip4: /\b\d{5}-\d{4}\b/g,
-  // labeled people / signature lines
-  labeled: /\b(?:client|buyer|seller|owner|agent|realtor|inspector|inspected by|prepared (?:for|by)|signed|signature|certified by|occupant)\s*[:#-]\s*[^\n,;|]{2,60}/gi,
-  license: /\b(?:lic(?:ense)?\.?|trec|cpi|cert\.?)\s*(?:no\.?|#|number)?\s*[:#]?\s*[A-Z]{0,4}-?\d{3,9}\b/gi,
+  // "Canaryville, TX" / "Round Rock, Texas": city is a quasi-identifier; the state is passed separately.
+  city_state: /\b[A-Z][a-z]{2,24}(?:[ \t]+[A-Z][a-z]{2,24}){0,2},[ \t]*(?:[A-Z]{2}|Texas|Tx)\b/g,
+  // labeled people / signature lines (incl. "CLIENT NAME: JANE Q PUBLIC")
+  labeled: /\b(?:(?:client|buyer|seller|owner|agent|realtor|inspector|occupant|tenant|company|business)(?:'?s)?[ \t]+name|name|client|buyer|seller|owner|agent|realtor|inspector|inspected by|prepared (?:for|by)|signed|signature|certified by|occupant|company|firm)[ \t]*[:#-][ \t]*[^\n,;|]{2,60}/gi,
+  license: /\b(?:lic(?:ense)?\.?|trec|cpi|cert(?:ificate|ification)?\.?|registration)[ \t]*(?:no\.?|#|number)?[ \t]*[:#]?[ \t]*[A-Z]{0,4}-?\d{3,9}\b/gi,
+  // lone ZIP5: any free-standing 5-digit number not part of money, measurements or longer numbers
+  zip5: /(?<![\d$,.#-])\b\d{5}\b(?!\d|[.,]\d|[ \t]*(?:sq|square|ft|feet|btu|sf|dollars|lbs?|psi|gal|watts?|amps?|volts?|cfm)\b)/gi,
+  // GPS coordinates: "30.2672, -97.7431"
+  gps: /[-+]?\b\d{1,3}\.\d{3,8}[ \t]*,[ \t]*[-+]?\d{1,3}\.\d{3,8}\b/g,
+  // Parcel / APN / tax account ids
+  parcel: /\b(?:parcel|APN|assessor'?s?[ \t]+parcel|tax[ \t]+(?:id|account)|property[ \t]+id|geo[ \t]*id|legal[ \t]+description|lot[ \t]+\d{1,5}[ \t]*,?[ \t]*block)[ \t]*(?:id|no\.?|number|#)?[ \t]*[:#]?[ \t]*[A-Z]{0,4}[ -]?\d[\dA-Z.\-\/]{2,30}/gi,
+  // Exact dates (quasi-identifier): April 12, 2026 / 12 April 2026 / 04/12/2026 / 2026-04-12
+  date: new RegExp(`\\b(?:${MONTHS}\\.?[ \\t]+\\d{1,2}(?:st|nd|rd|th)?,?[ \\t]+\\d{4}|\\d{1,2}[ \\t]+${MONTHS}\\.?,?[ \\t]+\\d{4}|\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2})\\b`, "gi"),
+  // Company names ending in a business suffix: "Lone Star Pro Inspections LLC"
+  company: new RegExp(`\\b(?:[A-Z][A-Za-z&'\\u2019-]{1,30}[ \\t]+){1,5}${COMPANY_SUFFIX}(?:[ \\t]+(?:LLC|Inc\\.?|Co\\.?))?(?![A-Za-z])`, "g"),
+  // Narrative names after a trigger word, optionally with "of <Org>": "Inspected by Pat Doe of Lone Star Pro"
+  person: new RegExp(`(?:\\b(?:${NAME_TRIGGERS}))[ \\t]*:?[ \\t]+(${NAME_SEQ}${OF_ORG})`, "g"),
+  // Honorific + surname without trigger words handled above; "Mrs. Doe" etc are in triggers.
 };
+
+// person/company patterns need a post-filter so "call HVAC" or "contact The seller" are not names.
+function isLikelyName(captured) {
+  const toks = String(captured).split(/[ \t]+/).filter(Boolean);
+  if (!toks.length) return false;
+  return !NAME_STOP.has(toks[0].replace(/[.,]$/, ""));
+}
+
+function eachMatch(type, rx, s, fn) {
+  rx.lastIndex = 0;
+  let m;
+  while ((m = rx.exec(s))) {
+    if (m[0].length === 0) { rx.lastIndex++; continue; }
+    if (type === "person") {
+      if (!isLikelyName(m[1])) continue;
+      fn(m.index + m[0].length - m[1].length, m[1].length);
+    } else {
+      fn(m.index, m[0].length);
+    }
+  }
+}
 
 function scan(text) {
   const findings = [];
   const s = String(text || "").slice(0, MAX_TEXT);
-  for (const [type, rx] of Object.entries(PATTERNS)) {
-    rx.lastIndex = 0;
-    let m;
-    while ((m = rx.exec(s))) findings.push({ type, index: m.index, length: m[0].length });
-  }
+  for (const [type, rx] of Object.entries(PATTERNS)) eachMatch(type, rx, s, (index, length) => findings.push({ type, index, length }));
   return findings; // never include the matched text: findings are safe to log
 }
 
+const LABEL = (type) => `[${type.replace(/[_\d].*$/, "").toUpperCase()} REMOVED]`;
+
+function redactOnce(s) {
+  for (const [type, rx] of Object.entries(PATTERNS)) {
+    const spans = [];
+    eachMatch(type, rx, s, (index, length) => spans.push([index, length]));
+    if (!spans.length) continue;
+    let out = "", pos = 0;
+    for (const [i, l] of spans) { if (i < pos) continue; out += s.slice(pos, i) + LABEL(type); pos = i + l; }
+    s = out + s.slice(pos);
+  }
+  return s;
+}
+
+// Repeat until stable (a later pattern's placeholder can't leave an earlier pattern matchable). Max 3 passes.
 function redact(text) {
   let s = String(text || "").slice(0, MAX_TEXT);
-  for (const [type, rx] of Object.entries(PATTERNS)) s = s.replace(rx, `[${type.toUpperCase()} REMOVED]`);
+  for (let i = 0; i < 3; i++) { const next = redactOnce(s); if (next === s) break; s = next; }
   return s;
+}
+
+// Remove exact known identity values (inspector/company/license/street/party emails/name parts) that the
+// regexes might miss. Values come from the server-side ingest context only; never logged or returned.
+function scrubKnown(text, known = []) {
+  let s = String(text == null ? "" : text);
+  const needles = [];
+  for (const v of known) {
+    const t = String(v || "").trim();
+    if (t.length < 3) continue;
+    needles.push(t);
+    // Individual name / company words (>= 4 chars, not common words) so "Pat Doe" also catches "Doe".
+    for (const part of t.split(/[\s,]+/)) if (part.length >= 4 && !/^(?:inspection|inspections|services|home|homes|company|group|texas|llc|inc)$/i.test(part)) needles.push(part);
+  }
+  needles.sort((a, b) => b.length - a.length);
+  for (const n of needles) {
+    const rx = new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    s = s.replace(rx, "[REDACTED]");
+  }
+  return s;
+}
+
+// Deep redact every string in a JSON-able value (model output, findings, etc.).
+function redactDeep(value, known = []) {
+  if (typeof value === "string") return redact(scrubKnown(value, known));
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, known));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v, known);
+    return out;
+  }
+  return value;
+}
+
+// True if any known identity value (case-insensitive) appears anywhere in the payload.
+function containsKnown(value, known = []) {
+  // Values only: object KEYS (e.g. "emailBuyer") are schema, not content, and must not trip the gate.
+  const vals = [];
+  (function walk(v) {
+    if (typeof v === "string") vals.push(v);
+    else if (typeof v === "number") vals.push(String(v));
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  })(value);
+  const blob = vals.join("\n").toLowerCase();
+  return known.some((v) => { const t = String(v || "").trim().toLowerCase(); return t.length >= 3 && blob.includes(t); });
 }
 
 // Deep-scan any JSON-able value; returns list of {path,type}. Used by the API response tests and publish gate.
@@ -47,12 +175,14 @@ function scanDeep(value, path = "$") {
   return out;
 }
 
-// Publish gate: throws unless the redacted payload is clean. Fail closed.
-function assertPublishable(payload) {
+// Publish gate: throws unless the payload is clean (regex scan AND no known identity values). Fail closed.
+function assertPublishable(payload, known = []) {
   const hits = scanDeep(payload);
+  if (containsKnown(payload, known)) hits.push({ path: "$", type: "known_identity" });
   if (hits.length) {
     const err = new Error(`PII gate blocked publish: ${hits.length} finding(s)`);
-    err.findings = hits;
+    err.code = "PII_GATE_BLOCKED";
+    err.findings = hits; // types + paths only
     throw err;
   }
 }
@@ -60,4 +190,4 @@ function assertPublishable(payload) {
 // Image metadata policy: files must be re-encoded (decode -> pixels -> new JPEG/PNG) so EXIF/XMP/IPTC/PDF info are gone.
 // Faces: run detection/blur before publish; no raw image is ever served. (Implement with sharp + a face detector; not stubbed here.)
 
-module.exports = { scan, redact, scanDeep, assertPublishable, PATTERNS, MAX_TEXT };
+module.exports = { scan, redact, redactDeep, scrubKnown, containsKnown, scanDeep, assertPublishable, PATTERNS, MAX_TEXT };
