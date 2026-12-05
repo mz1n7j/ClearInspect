@@ -10,7 +10,7 @@
     "seed": "node scripts/seed.js"
   },
   "dependencies": {
-    "jspdf": "^2.5.1",
+    "jspdf": "^3.0.4",
     "pdfjs-dist": "^5.7.284",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
