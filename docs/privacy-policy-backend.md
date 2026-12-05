@@ -1,0 +1,29 @@
+# Privacy-policy backend (retention, deletion requests, encrypted uploads)
+
+Policy: inspection reports are **never deleted automatically**. Originals, photos and the identity vault stay in
+restricted, encrypted storage. Personal data leaves a report only through a staff-run deletion request.
+
+## Daily cron `/api/retention` (server/retention.js) — cleanup of abandoned uploads only
+Runs as a dry run unless `RETENTION_ENABLED` is exactly `"true"` (leave it off until a dry run is reviewed and the owner confirms).
+When enabled it deletes ONLY:
+1. **Orphan photo objects** in the `inspection-photos` bucket that are older than 90 days AND not referenced by any
+   `inspection_reports.report_photos` entry or `inspector_templates` row (uploaded but never attached to a report).
+   If the reference lookup fails, nothing is deleted.
+2. **Failed / abandoned quarantine ingests**: `quarantine.report_ingest` rows with status `received`, `redacting`,
+   `needs_review`, `rejected` or `failed` that are past `purge_after` / older than 90 days, plus their raw file in the
+   `quarantine-raw` bucket. Status `approved` is never deleted (enforced in SQL by migration 0008 and again in code).
+It never touches `inspection_reports`, `disputes`, `pii_enc`, `analysis_*`, or photos attached to a report. Each deletion
+is written to `audit_log` (action, bucket or internal id, count; never paths or PII).
+
+## Consumer deletion request: `scripts/process-deletion-request.js`
+Staff-run, not an endpoint. Dry-run by default; `--execute` requires `--request-ref <ticket code>`. De-identifies the
+requester's data in reports, disputes, shares, email log and correction requests, keeps de-identified findings, skips any
+record with `legal_hold = true` (migration 0008; the script refuses to run if the column is missing), writes PII-free
+`audit_log` rows, prints counts only, and keeps no backup of removed values. See the header of the script for flags.
+Setting a hold (counsel-approved, SQL only): `update inspection_reports set legal_hold = true, legal_hold_ref = '<matter code>', legal_hold_set_at = now() where id = '<id>';`
+
+## Encrypted uploads
+New photo uploads are envelope-encrypted (AES-256-GCM, per-object DEK wrapped by `PII_KEK_B64`; `encryptBytes` in
+server/privacy/crypto.js) before they are written to storage, under the same object key, as `application/octet-stream`.
+`get_photos` decrypts server-side. `scripts/encrypt-stored-uploads.js` (dry-run default) encrypts existing plaintext objects in
+place. Apply migration 0008 BEFORE deploying this code (the bucket must accept `application/octet-stream`).

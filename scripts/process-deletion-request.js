@@ -1,0 +1,319 @@
+#!/usr/bin/env node
+// Staff-run consumer deletion-request processor (NOT an HTTP endpoint; run it from a secured shell).
+//
+// Given a requester's email or user id, it irreversibly DE-IDENTIFIES the requester's personal data inside
+// inspection reports and disputes while KEEPING the de-identified findings (scores, redacted analysis, coarse
+// state / zip3 / year built). Reports are never deleted. Records under a legal hold are refused (skipped).
+//
+// Usage (dry-run is the default; it only prints counts):
+//   node scripts/process-deletion-request.js --email requester@example.test
+//   node scripts/process-deletion-request.js --user-id <uuid>
+//   node scripts/process-deletion-request.js --email ... --request-ref DSR-2026-0007 --execute
+//
+// Flags:
+//   --email <addr> | --user-id <uuid>   who the request is for (one required; both allowed)
+//   --request-ref <code>                ticket/matter code recorded in the audit log (required with --execute; no PII)
+//   --execute                           actually write. Without it nothing is changed (dry-run).
+//   --scope requester (default)         remove the requester's matching party emails, the property address and exact
+//                                       inspection date, report excerpt text, city/county/metro; keep the inspector's
+//                                       professional identity and other parties' data.
+//   --scope all-identity                also clear the whole identity vault (inspector, company, license, every party).
+//   --delete-photos                     also delete the stored photo objects of the matched reports (default: keep).
+//   --unlink-user                       also null submitted_by / filed_by so the record no longer points at the account.
+//   --env-file <path>                   optional KEY=VALUE file for SUPABASE_URL, SUPABASE_SERVICE_KEY, PII_KEK_B64 (never printed).
+//
+// What it changes (only rows that are NOT legal_hold):
+//   inspection_reports: pii_enc (re-encrypted without the removed fields, or null), legacy plaintext columns,
+//     report_text_excerpt, city/county/metro, analysis_data + analysis_enc (re-redacted with the removed values),
+//     report_photos objects (optional).
+//   disputes: filed_by_email/filed_by_name/property_address (+ pii_enc), reason + resolution_note re-redacted.
+//   report_shares: shares addressed to the requester are closed (recipient replaced, expired).
+//   email_sends / correction_requests: requester's email and free text replaced.
+// It does NOT delete the requester's account/profile (separate process) and writes NO backup of the removed values:
+// the change is irreversible by design (Supabase point-in-time backups age out on their own schedule).
+// Audit: one audit_log row per changed record (action/target id/count/ticket code only) + one summary row.
+// Output: counts only. It never prints emails, names, addresses, ids of people, keys or ciphertext.
+// Requires migration 0008 (legal_hold). If the legal_hold column is missing it REFUSES to run.
+
+const fs = require("fs");
+const { encryptField, decryptField } = require("../server/privacy/crypto");
+const { redactDeep } = require("../server/privacy/redact");
+const { writeAudit } = require("../server/audit");
+const { photoPaths } = require("../server/retention");
+
+const PAGE = 200;
+const MAX_PAGES = 500;
+const REMOVED_EMAIL = "removed@deleted.invalid";
+const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL_RX = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$/;
+const REF_RX = /^[A-Za-z0-9_-]{3,40}$/;
+const PARTY_KEYS = ["buyerEmail", "sellerEmail", "realtorEmail"];
+const reportAad = (id) => `inspection_reports:${id}:pii`;
+const analysisAad = (id) => `inspection_reports:${id}:analysis`;
+const disputeAad = (id) => `disputes:${id}:pii`;
+
+class CliError extends Error { constructor(code, exit = 1) { super(code); this.code = code; this.exit = exit; } }
+
+function parseArgs(argv) {
+  const o = { scope: "requester", execute: false, deletePhotos: false, unlinkUser: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new CliError("MISSING_VALUE_FOR_" + a.slice(2).toUpperCase().replace(/-/g, "_")); return v; };
+    if (a === "--email") o.email = val().trim().toLowerCase();
+    else if (a === "--user-id") o.userId = val().trim().toLowerCase();
+    else if (a === "--request-ref") o.requestRef = val().trim();
+    else if (a === "--scope") o.scope = val();
+    else if (a === "--env-file") o.envFile = val();
+    else if (a === "--execute") o.execute = true;
+    else if (a === "--delete-photos") o.deletePhotos = true;
+    else if (a === "--unlink-user") o.unlinkUser = true;
+    else throw new CliError("UNKNOWN_ARGUMENT");
+  }
+  if (!o.email && !o.userId) throw new CliError("REQUESTER_REQUIRED");
+  if (o.email && (!EMAIL_RX.test(o.email))) throw new CliError("INVALID_EMAIL");
+  if (o.userId && !UUID_RX.test(o.userId)) throw new CliError("INVALID_USER_ID");
+  if (o.scope !== "requester" && o.scope !== "all-identity") throw new CliError("INVALID_SCOPE");
+  if (o.requestRef && !REF_RX.test(o.requestRef)) throw new CliError("INVALID_REQUEST_REF");
+  if (o.execute && !o.requestRef) throw new CliError("REQUEST_REF_REQUIRED_FOR_EXECUTE");
+  return o;
+}
+
+function loadEnvFile(file) {
+  if (!file) return;
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
+    if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
+  }
+}
+
+function makeDb(SB, SK) {
+  const H = { apikey: SK, Authorization: `Bearer ${SK}` };
+  const jsonOf = async (r) => { const t = await r.text(); try { return t ? JSON.parse(t) : null; } catch (_) { return null; } };
+  return {
+    async get(pathAndQuery) {
+      const r = await fetch(`${SB}/rest/v1/${pathAndQuery}`, { headers: H });
+      const body = await jsonOf(r);
+      if (!r.ok) {
+        const msg = JSON.stringify(body || "");
+        if (/legal_hold/.test(msg) || (body && body.code === "42703" && /legal_hold/.test(pathAndQuery))) throw new CliError("LEGAL_HOLD_COLUMN_MISSING_APPLY_MIGRATION_0008", 2);
+        throw new CliError("DB_READ_FAILED_" + r.status, 2);
+      }
+      return Array.isArray(body) ? body : [];
+    },
+    // Returns the number of rows changed.
+    async patch(pathAndQuery, patch) {
+      const r = await fetch(`${SB}/rest/v1/${pathAndQuery}${pathAndQuery.includes("?") ? "&" : "?"}select=id`, { method: "PATCH", headers: { ...H, "Content-Type": "application/json", Prefer: "return=representation" }, body: JSON.stringify(patch) });
+      if (!r.ok) return -1;
+      const body = await jsonOf(r);
+      return Array.isArray(body) ? body.length : 0;
+    },
+    async removeObjects(bucket, paths) {
+      if (!paths.length) return 0;
+      const r = await fetch(`${SB}/storage/v1/object/${encodeURIComponent(bucket)}`, { method: "DELETE", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ prefixes: paths }) });
+      if (!r.ok) return -1;
+      const d = await jsonOf(r);
+      return Array.isArray(d) ? d.length : 0;
+    },
+    async all(table, select, extra = "") {
+      const out = [];
+      for (let p = 0; p < MAX_PAGES; p++) {
+        const rows = await this.get(`${table}?select=${select}${extra}&order=id.asc&limit=${PAGE}&offset=${p * PAGE}`);
+        out.push(...rows);
+        if (rows.length < PAGE) return out;
+      }
+      throw new CliError("TOO_MANY_ROWS", 2);
+    },
+  };
+}
+
+const parseVault = (enc, aad) => {
+  if (!enc) return { ok: true, vault: {} };
+  try { return { ok: true, vault: JSON.parse(decryptField(typeof enc === "string" ? JSON.parse(enc) : enc, aad)) || {} }; }
+  catch (_) { return { ok: false, vault: {} }; }
+};
+const lc = (v) => String(v || "").trim().toLowerCase();
+const nonEmpty = (o) => Object.values(o).some((v) => v !== null && v !== undefined && v !== "");
+const likeEscape = (s) => s.replace(/[\\%_*]/g, "\\$&");
+
+async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = new Date() } = {}) {
+  const SB = process.env.SUPABASE_URL, SK = process.env.SUPABASE_SERVICE_KEY;
+  if (!SB || !SK) throw new CliError("SUPABASE_NOT_CONFIGURED", 2);
+  try { encryptField("probe", "probe"); } catch (_) { throw new CliError("PII_KEK_B64_NOT_CONFIGURED", 2); }
+  const BUCKET = process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos";
+  const db = makeDb(SB, SK);
+  const dry = !opts.execute;
+  const runId = `dsr-${now.getTime().toString(36)}`;
+  const S = {
+    mode: dry ? "dry-run" : "execute", scope: opts.scope, requester_profile_found: false,
+    reports_scanned: 0, reports_matched: 0, reports_skipped_legal_hold: 0, reports_skipped_undecryptable: 0, vaults_unreadable: 0, reports_deidentified: 0,
+    disputes_matched: 0, disputes_skipped_legal_hold: 0, disputes_deidentified: 0,
+    shares_closed: 0, email_sends_scrubbed: 0, correction_requests_scrubbed: 0, photo_objects_deleted: 0,
+    failures: 0, audit_failures: 0,
+  };
+
+  // ── Resolve the requester (profiles hold email + display name; used only in memory) ──
+  let userId = opts.userId || null;
+  const emails = new Set(opts.email ? [opts.email] : []);
+  const names = new Set();
+  let profiles = [];
+  if (userId) profiles = await db.get(`profiles?id=eq.${userId}&select=id,email,name&limit=1`);
+  else profiles = (await db.get(`profiles?email=ilike.${encodeURIComponent(likeEscape(opts.email))}&select=id,email,name&limit=5`)).filter((p) => lc(p.email) === opts.email);
+  if (profiles.length === 1) {
+    S.requester_profile_found = true; userId = userId || profiles[0].id;
+    if (profiles[0].email) emails.add(lc(profiles[0].email));
+    if (profiles[0].name) names.add(String(profiles[0].name));
+  } else if (profiles.length > 1) throw new CliError("AMBIGUOUS_REQUESTER", 2);
+
+  const audit = async (action, target_type, target_id, item_count) => {
+    if (dry) return;
+    const ok = await writeAudit({ SB, SK }, { actor: null, action, target_type, target_id, request_id: runId, item_count, meta: { kind: "consumer_deletion_request", reason_code: opts.requestRef, level: opts.scope, run_id: runId } });
+    if (!ok) S.audit_failures++;
+  };
+
+  // ── Reports ──
+  const REPORT_COLS = "id,public_id,submitted_by,pii_enc,buyer_email,seller_email,realtor_email,inspector_name,company_name,license_no,property_address,inspection_date,report_text_excerpt,analysis_data,analysis_enc,report_photos,city,county,metro,license_hash,legal_hold";
+  const reports = await db.all("inspection_reports", REPORT_COLS);
+  S.reports_scanned = reports.length;
+  const heldIds = new Set();            // report ids (uuid + public_id) that must not be touched
+  const processedIds = new Set();       // report ids de-identified (or that would be)
+  const allIdentity = opts.scope === "all-identity";
+
+  for (const row of reports) {
+    if (row.legal_hold !== false) { heldIds.add(row.id); if (row.public_id) heldIds.add(row.public_id); }
+  }
+  for (const row of reports) {
+    const pv = parseVault(row.pii_enc, reportAad(row.id));
+    if (!pv.ok) S.vaults_unreadable++;
+    const isSubmitter = !!userId && row.submitted_by === userId;
+    const partyHit = (k, legacyCol) => emails.has(lc(pv.vault[k])) || emails.has(lc(row[legacyCol]));
+    const parties = { buyerEmail: partyHit("buyerEmail", "buyer_email"), sellerEmail: partyHit("sellerEmail", "seller_email"), realtorEmail: partyHit("realtorEmail", "realtor_email") };
+    const matched = isSubmitter || Object.values(parties).some(Boolean);
+    if (!matched) continue;
+    S.reports_matched++;
+    if (row.legal_hold !== false) { S.reports_skipped_legal_hold++; continue; }
+    if (!pv.ok) { S.reports_skipped_undecryptable++; continue; } // fail closed: cannot safely rewrite an unreadable vault
+    processedIds.add(row.id); if (row.public_id) processedIds.add(row.public_id);
+
+    // Values being removed (kept in memory only) feed the re-redaction of the findings text.
+    const known = [...emails, ...names];
+    const v = { ...pv.vault };
+    const removeKey = (k) => { if (v[k]) known.push(String(v[k])); delete v[k]; };
+    const patch = { report_text_excerpt: null, city: null, county: null, metro: null, property_address: null, inspection_date: null };
+    if (row.property_address) known.push(row.property_address);
+    ["propertyAddress", "inspectionDate"].forEach(removeKey);
+    const legacy = { buyerEmail: "buyer_email", sellerEmail: "seller_email", realtorEmail: "realtor_email" };
+    for (const k of PARTY_KEYS) if (allIdentity || parties[k]) { removeKey(k); if (row[legacy[k]]) known.push(row[legacy[k]]); patch[legacy[k]] = null; }
+    if (allIdentity) {
+      for (const k of ["inspectorName", "companyName", "licenseNo"]) removeKey(k);
+      for (const c of ["inspector_name", "company_name", "license_no"]) { if (row[c]) known.push(row[c]); patch[c] = null; }
+      patch.license_hash = null;
+      for (const k of Object.keys(v)) delete v[k];
+    }
+    // Local parts of removed emails often carry a name ("dana.doe@..."): scrub them from the findings too.
+    for (const e of [...known]) if (String(e).includes("@")) known.push(...String(e).split("@")[0].split(/[._+-]/).filter((p) => p.length >= 4));
+    patch.pii_enc = nonEmpty(v) ? encryptField(JSON.stringify(v), reportAad(row.id)) : null;
+
+    if (row.analysis_data) { const red = redactDeep(row.analysis_data, known); if (JSON.stringify(red) !== JSON.stringify(row.analysis_data)) patch.analysis_data = red; }
+    if (row.analysis_enc) {
+      const a = parseVault(row.analysis_enc, analysisAad(row.id));
+      if (!a.ok) { S.reports_skipped_undecryptable++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
+      patch.analysis_enc = encryptField(JSON.stringify(redactDeep(a.vault, known)), analysisAad(row.id));
+    }
+    if (opts.unlinkUser && isSubmitter) patch.submitted_by = null;
+    const photos = opts.deletePhotos ? photoPaths(row.report_photos, BUCKET) : [];
+
+    if (dry) { S.reports_deidentified++; S.photo_objects_deleted += photos.length; continue; }
+    if (photos.length) {
+      const n = await db.removeObjects(BUCKET, photos);
+      if (n < 0) { S.failures++; continue; }
+      S.photo_objects_deleted += n; patch.report_photos = [];
+    }
+    let n = await db.patch(`inspection_reports?id=eq.${encodeURIComponent(row.id)}&legal_hold=eq.false`, patch);
+    if (n < 0 && patch.submitted_by === null) { delete patch.submitted_by; n = await db.patch(`inspection_reports?id=eq.${encodeURIComponent(row.id)}&legal_hold=eq.false`, patch); } // NOT NULL on submitted_by: retry without unlink
+    if (n !== 1) { S.failures++; continue; }
+    S.reports_deidentified++;
+    await audit("deletion_request_deidentify_report", "report", row.public_id || row.id, Object.keys(patch).length);
+  }
+
+  // ── Disputes ──
+  const DISPUTE_COLS = "id,report_id,filed_by,filed_by_email,filed_by_name,inspector_name,property_address,reason,resolution_note,pii_enc,legal_hold";
+  const disputes = await db.all("disputes", DISPUTE_COLS);
+  for (const d of disputes) {
+    const pv = parseVault(d.pii_enc, disputeAad(d.id));
+    const filer = (!!userId && d.filed_by === userId) || emails.has(lc(d.filed_by_email)) || emails.has(lc(pv.vault.filedByEmail));
+    const aboutProcessed = !!d.report_id && processedIds.has(d.report_id);
+    const aboutHeld = !!d.report_id && heldIds.has(d.report_id);
+    if (!filer && !aboutProcessed) continue;
+    S.disputes_matched++;
+    if (d.legal_hold !== false || aboutHeld) { S.disputes_skipped_legal_hold++; continue; }
+    if (!pv.ok) { S.failures++; continue; }
+    const v = { ...pv.vault };
+    const known = [...emails, ...names];
+    const take = (k) => { if (v[k]) known.push(String(v[k])); delete v[k]; };
+    const patch = { property_address: null };
+    if (d.property_address) known.push(d.property_address);
+    take("propertyAddress");
+    if (filer) {
+      take("filedByEmail"); patch.filed_by_email = null; patch.filed_by_name = null;
+      if (d.filed_by_email) known.push(d.filed_by_email);
+      if (d.filed_by_name) known.push(d.filed_by_name);
+      if (opts.unlinkUser && d.filed_by === userId) patch.filed_by = null;
+    }
+    if (allIdentity) { take("inspectorName"); if (d.inspector_name) known.push(d.inspector_name); patch.inspector_name = null; }
+    for (const e of [...known]) if (String(e).includes("@")) known.push(...String(e).split("@")[0].split(/[._+-]/).filter((p) => p.length >= 4));
+    patch.pii_enc = nonEmpty(v) ? encryptField(JSON.stringify(v), disputeAad(d.id)) : null;
+    for (const c of ["reason", "resolution_note"]) if (d[c]) { const r = redactDeep(d[c], known); if (r !== d[c]) patch[c] = r; }
+    if (dry) { S.disputes_deidentified++; continue; }
+    let n = await db.patch(`disputes?id=eq.${encodeURIComponent(d.id)}&legal_hold=eq.false`, patch);
+    if (n < 0 && "filed_by" in patch) { delete patch.filed_by; n = await db.patch(`disputes?id=eq.${encodeURIComponent(d.id)}&legal_hold=eq.false`, patch); }
+    if (n !== 1) { S.failures++; continue; }
+    S.disputes_deidentified++;
+    await audit("deletion_request_deidentify_dispute", "dispute", d.id, Object.keys(patch).length);
+  }
+
+  // ── Linked records: shares, email log, correction requests ──
+  const held = (rid) => !!rid && heldIds.has(rid);
+  const nowIso = now.toISOString();
+  // Rows addressed to the requester's email(s). ilike is only a pre-filter; equality is re-checked in JS.
+  const closeSet = async (table, col, fetchCols, patchFor, counterKey, action) => {
+    const seen = new Set();
+    for (const e of emails) {
+      let rows;
+      try { rows = await db.all(table, fetchCols, `&${col}=ilike.${encodeURIComponent(likeEscape(e))}`); }
+      catch (err) { if (err instanceof CliError) throw err; S.failures++; continue; }
+      for (const r of rows) {
+        if (seen.has(r.id) || lc(r[col]) !== e) continue;
+        seen.add(r.id);
+        if (held(r.report_id)) continue; // linked report is under legal hold
+        if (dry) { S[counterKey]++; continue; }
+        const n = await db.patch(`${table}?id=eq.${encodeURIComponent(r.id)}`, patchFor(r));
+        if (n !== 1) { S.failures++; continue; }
+        S[counterKey]++;
+        await audit(action, table, r.id, 1);
+      }
+    }
+  };
+  await closeSet("report_shares", "recipient_email", "id,report_id,recipient_email",
+    () => ({ recipient_email: REMOVED_EMAIL, expires_at: nowIso }), "shares_closed", "deletion_request_close_share");
+  await closeSet("email_sends", "recipient_email", "id,report_id,recipient_email,subject",
+    () => ({ recipient_email: REMOVED_EMAIL, subject: "[removed]" }), "email_sends_scrubbed", "deletion_request_scrub_email_log");
+  await closeSet("correction_requests", "submitter_email", "id,report_id,submitter_email,reason",
+    (r) => ({ submitter_email: REMOVED_EMAIL, reason: r.reason ? redactDeep(r.reason, [...emails, ...names]) : r.reason }), "correction_requests_scrubbed", "deletion_request_scrub_correction");
+
+  if (!dry) await audit("deletion_request_executed", "job", "consumer-deletion-request", S.reports_deidentified + S.disputes_deidentified + S.shares_closed + S.email_sends_scrubbed + S.correction_requests_scrubbed);
+  log(JSON.stringify(S));
+  return S;
+}
+
+async function main(argv = process.argv.slice(2)) {
+  let opts;
+  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.failures ? 4 : S.audit_failures ? 3 : 0; }
+  catch (e) {
+    const code = e instanceof CliError ? e.code : "UNEXPECTED_ERROR"; // never echo upstream/error text (could contain PII)
+    process.stderr.write(JSON.stringify({ error: code }) + "\n");
+    process.exitCode = e instanceof CliError ? e.exit : 1;
+  }
+}
+
+module.exports = { parseArgs, run, main, CliError };
+if (require.main === module) main();
