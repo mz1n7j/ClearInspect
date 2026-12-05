@@ -1,9 +1,10 @@
 // api/share.js — emailing report links and opening shared reports (invited, signed-in recipient only).
 const crypto = require("crypto");
 const { requireUser, requireRole } = require("../server/auth");
-const { cors, sendError, newRequestId } = require("../server/http");
+const { cors, sendError, newRequestId, noStore } = require("../server/http");
 const { safeLog } = require("../server/privacy/log");
 const { toReportView } = require("../server/privacy/views");
+const { findReport: resolveReport } = require("../server/privacy/reportRef");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
 
 const ROUTE = "/api/share";
@@ -15,6 +16,7 @@ const plain = (s, max = 80) => String(s == null ? "" : s).replace(/[\r\n<>]+/g, 
 
 module.exports = async function handler(req, res) {
   if (cors(req, res)) return;
+  noStore(res);
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -37,14 +39,7 @@ module.exports = async function handler(req, res) {
       return Array.isArray(d) ? d : [];
     } catch (_) { log("error", "sbGet threw"); return []; }
   }
-  async function findReport(ref, cols) {
-    const v = String(ref || "").trim();
-    let q;
-    if (/^rpt_[A-Za-z0-9_-]{22}$/.test(v)) q = `public_id=eq.${encodeURIComponent(v)}`;
-    else if (UUID_RX.test(v) || (/^[A-Za-z0-9_-]{1,64}$/.test(v))) q = `id=eq.${encodeURIComponent(v)}`;
-    else return null;
-    return (await sbGet(`inspection_reports?${q}&select=${cols}`))[0] || null;
-  }
+  async function findReport(ref, cols) { return resolveReport(sbGet, ref, cols); }
 
   try {
     // — SEND SHARE EMAIL (owner or admin) ——————————————
@@ -108,7 +103,7 @@ module.exports = async function handler(req, res) {
       }
       await fetch(`${SUPABASE_URL}/rest/v1/report_shares?token=eq.${encodeURIComponent(token)}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...SB_HEADERS }, body: JSON.stringify({ accessed: true }) });
 
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,review_status,completed_at,published_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,review_status,completed_at,published_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
       const report = (await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=${REPORT_COLS}`))[0] || null;
       if (!report) return res.status(404).json({ error: "Report not found." });
       // Invited subscriber view: never staff fields; model output only once approved; location + flags k-gated.
