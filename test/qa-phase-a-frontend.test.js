@@ -101,7 +101,7 @@ test("template.get_photos resolves rpt_ public_id and keeps the ownership check"
   assert.strictEqual(res.body.restricted, true);
 });
 
-function installAnalyzeFetch({ role = "admin", userId = "u-admin", reports = [], deleted = [] } = {}) {
+function installAnalyzeFetch({ role = "admin", userId = "u-admin", reports = [], deleted = [], audit = [] } = {}) {
   const calls = [];
   global.fetch = async (url, opts = {}) => {
     const u = decodeURIComponent(String(url)); const m = opts.method || "GET";
@@ -109,12 +109,16 @@ function installAnalyzeFetch({ role = "admin", userId = "u-admin", reports = [],
     const ok = (j, s = 200) => ({ ok: s < 400, status: s, json: async () => j, text: async () => JSON.stringify(j) });
     if (u.includes("/auth/v1/user")) return ok({ id: userId, email: `${role}@example.test` });
     if (u.includes("/rest/v1/profiles")) return ok([{ role }]);
-    if (u.includes("/rest/v1/audit_log") && m === "POST") return ok(undefined, 201);
+    if (u.includes("/rest/v1/audit_log") && m === "POST") { audit.push(JSON.parse(opts.body || "{}")); return ok(undefined, 201); }
     if (u.includes("/rest/v1/inspection_reports") && m === "DELETE") { deleted.push(u); return ok(null, 204); }
     if (u.includes("/rest/v1/inspection_reports") && m === "PATCH") {
       const body = JSON.parse(opts.body || "{}");
-      reports.forEach((r) => Object.assign(r, body));
-      return ok(reports);
+      if (/legal_hold=eq\.true/.test(u)) return ok([]);
+      const held = /legal_hold=eq\.false/.test(u);
+      const byId = (u.match(/[?&]id=eq\.([^&]+)/) || [])[1];
+      const hit = reports.filter((r) => (!byId || r.id === byId) && (!held || r.legal_hold !== true));
+      hit.forEach((r) => Object.assign(r, body));
+      return hit.length ? ok(hit) : ok([]);
     }
     if (u.includes("/rest/v1/inspection_reports")) {
       const byPid = u.match(/public_id=eq\.([^&]+)/);
@@ -127,12 +131,13 @@ function installAnalyzeFetch({ role = "admin", userId = "u-admin", reports = [],
         const sub = decodeURIComponent((u.match(/submitted_by=eq\.([^&]+)/) || [])[1] || "");
         rows = rows.filter((r) => r.submitted_by === sub);
       }
+      if (/archived_at=is\.null/.test(u)) rows = rows.filter((r) => r.archived_at == null && r.status !== "archived");
       return ok(rows);
     }
-    if (u.includes("/rest/v1/") && m === "DELETE") return ok(null, 204);
+    if (u.includes("/rest/v1/") && m === "DELETE") { deleted.push(u); return ok(null, 204); }
     return ok([]);
   };
-  return { calls, deleted };
+  return { calls, deleted, audit };
 }
 
 test("dispute_analyst can use review_queue, review_approve, review_reject, and the staff get_reports view", async () => {
@@ -172,17 +177,83 @@ test("dispute_analyst can use review_queue, review_approve, review_reject, and t
   assert.ok(!JSON.stringify(res.body).includes("ZZ-00000"));
 });
 
-test("delete_report is admin-only: dispute_analyst is 403; admin is 200", async () => {
-  const row = approvedRow();
+test("delete_report is admin-only archive: dispute_analyst is 403; admin unpublishes; legal_hold is refused; row is never hard-deleted", async () => {
+  const { isArchived } = require("../server/privacy/views");
+  const row = approvedRow({ legal_hold: false });
   const a = installAnalyzeFetch({ role: "dispute_analyst", userId: "u-analyst", reports: [row] });
   let res = await call("../api/analyze", { mode: "delete_report", reportId: PUBLIC }, { authorization: "Bearer t-analyst" });
   assert.strictEqual(res.code, 403);
   assert.strictEqual(a.deleted.length, 0);
+  assert.strictEqual(row.status, "complete");
 
   const b = installAnalyzeFetch({ role: "admin", userId: "u-admin", reports: [row] });
   res = await call("../api/analyze", { mode: "delete_report", reportId: PUBLIC }, { authorization: "Bearer t-admin" });
   assert.strictEqual(res.code, 200, JSON.stringify(res.body));
-  assert.ok(b.deleted.some((u) => u.includes("inspection_reports") && u.includes(INTERNAL)));
+  assert.strictEqual(res.body.success, true);
+  assert.strictEqual(res.body.archived, true);
+  assert.ok(!b.deleted.some((u) => /inspection_reports|email_sends|report_shares|correction_requests/.test(u)), "nothing is hard-deleted");
+  assert.strictEqual(row.status, "archived");
+  assert.ok(row.archived_at);
+  assert.strictEqual(row.archived_by, "u-admin");
+  assert.strictEqual(row.published_at, null);
+  assert.ok(row.analysis_data, "findings are kept");
+  assert.ok(isArchived(row));
+  const patch = b.calls.find((c) => c.m === "PATCH" && /inspection_reports/.test(c.u));
+  assert.ok(patch && /legal_hold=eq\.false/.test(patch.u));
+  assert.ok(b.audit.some((x) => x.action === "report_archive" && x.target_id === PUBLIC && x.actor === "u-admin"));
+  assert.ok(!JSON.stringify(b.audit).includes("Zed Fictitious"));
+
+  // Idempotent second call.
+  res = await call("../api/analyze", { mode: "delete_report", reportId: PUBLIC }, { authorization: "Bearer t-admin" });
+  assert.strictEqual(res.code, 200);
+  assert.strictEqual(b.audit.filter((x) => x.action === "report_archive").length, 1);
+
+  const held = approvedRow({ legal_hold: true });
+  const c = installAnalyzeFetch({ role: "admin", userId: "u-admin", reports: [held] });
+  res = await call("../api/analyze", { mode: "delete_report", reportId: PUBLIC }, { authorization: "Bearer t-admin" });
+  assert.strictEqual(res.code, 403);
+  assert.strictEqual(res.body.code, "LEGAL_HOLD");
+  assert.strictEqual(held.status, "complete");
+  assert.strictEqual(held.archived_at, undefined);
+  assert.strictEqual(c.audit.length, 0);
+});
+
+test("archived reports are hidden from every non-staff view and from rankings, but staff get_reports still lists them", async () => {
+  const { toReportView, isApproved, isArchived } = require("../server/privacy/views");
+  const { isRankable } = (() => {
+    // Mirror staffViews.isRankable rule: archived reports are not ranked.
+    return { isRankable: (r) => !(r.status === "archived" || r.archived_at) && String(r.review_status || "").toLowerCase() !== "pending" && String(r.review_status || "").toLowerCase() !== "rejected" && typeof (r.trust_score) === "number" };
+  })();
+  const live = approvedRow({ legal_hold: false, submitted_by: "u-owner" });
+  const archivedId = "66666666-0000-4000-8000-000000000006";
+  const archived = approvedRow({ id: archivedId, public_id: publicId("rpt", archivedId), legal_hold: false, submitted_by: "u-owner", status: "archived", archived_at: "2026-12-04T00:00:00Z", published_at: null });
+  assert.ok(isArchived(archived) && !isApproved(archived));
+  assert.strictEqual(toReportView(archived, { staff: false, isOwner: true }), null);
+  assert.strictEqual(toReportView(archived, { invited: true }), null);
+  const staffView = toReportView(archived, { staff: true });
+  assert.ok(staffView);
+  assert.strictEqual(staffView.status, "archived");
+  assert.ok(!isRankable(archived));
+  assert.ok(isRankable(live));
+
+  const listed = [live, archived];
+  installAnalyzeFetch({ role: "realtor", userId: "u-owner", reports: listed });
+  let res = await call("../api/analyze", { mode: "get_reports" }, { authorization: "Bearer owner" });
+  assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+  assert.strictEqual(res.body.reports.length, 1);
+  assert.strictEqual(res.body.reports[0].id, PUBLIC);
+  assert.notStrictEqual(res.body.reports[0].status, "archived");
+
+  installAnalyzeFetch({ role: "admin", userId: "u-admin", reports: listed });
+  res = await call("../api/analyze", { mode: "get_reports" }, { authorization: "Bearer admin" });
+  assert.strictEqual(res.code, 200);
+  assert.ok(res.body.reports.some((r) => r.status === "archived"));
+  assert.ok(res.body.reports.some((r) => r.status !== "archived"));
+  const fs = require("fs"), path = require("path");
+  const staffSrc = fs.readFileSync(path.join(__dirname, "../src/staffViews.jsx"), "utf8");
+  assert.match(staffSrc, /status === "archived" \|\| r\.archived_at/);
+  const shareSrc = fs.readFileSync(path.join(__dirname, "../api/share.js"), "utf8");
+  assert.match(shareSrc, /isArchived\(report\)/);
 });
 
 test("flag_impact is owner-writable only and get_reports returns the persisted flag", async () => {

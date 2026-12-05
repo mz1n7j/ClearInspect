@@ -27,3 +27,15 @@ New photo uploads are envelope-encrypted (AES-256-GCM, per-object DEK wrapped by
 server/privacy/crypto.js) before they are written to storage, under the same object key, as `application/octet-stream`.
 `get_photos` decrypts server-side. `scripts/encrypt-stored-uploads.js` (dry-run default) encrypts existing plaintext objects in
 place. Apply migration 0008 BEFORE deploying this code (the bucket must accept `application/octet-stream`).
+
+## Admin `delete_report` is an archive, not a delete
+The action name is unchanged so the frontend keeps working. An admin call sets `status = 'archived'`, `archived_at`,
+`archived_by`, and clears `published_at`. The row, photos, children and identity vault stay. It is refused when
+`legal_hold` is set, writes a PII-free `audit_log` entry (`report_archive`), and is hidden from every non-staff view
+(get_reports, share open, photos, k-gate) and from rankings (staff `isRankable`, yearly cron). `dispute_analyst` still
+gets 403. Idempotent if already archived.
+
+## Leftover plaintext columns
+`scripts/null-legacy-plaintext.js` (dry-run default; do not run until reviewed) nulls legacy identity columns on
+`inspection_reports` and `disputes` only when the same value is already present in `pii_enc`. It never prints values.
+`report_text_excerpt` is not stored in `pii_enc` and is left alone.

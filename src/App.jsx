@@ -1283,7 +1283,7 @@ export default function App() {
   const deleteReport=async(reportId)=>{
     if(!session?.token)return;
     if(!isPublicReportId(reportId)){showToast("This report cannot be deleted from here.","error");return;}
-    if(!confirm("Permanently delete this report? This cannot be undone."))return;
+    if(!confirm("Archive this report? It will be unpublished and hidden from non-staff views. The record is kept."))return;
     try{
       const res=await fetch("/api/analyze",{
         method:"POST",
@@ -1293,7 +1293,7 @@ export default function App() {
       const data=await res.json();
       if(data.success){
         setReports(r=>r.filter(rpt=>rpt.id!==reportId));
-        showToast("Report deleted successfully.");
+        showToast("Report archived.");
       } else showToast(data.error||"Delete failed","error");
     }catch{showToast("Network error","error");}
   };
