@@ -10,6 +10,13 @@
 import { useState, useEffect } from "react";
 import { reportLabel, formatCityState, present, locationLine, formatWhen } from "./privacyDisplay";
 
+// True for a persisted report reference: public_id (rpt_...) or a legacy UUID.
+// Mirrors the backend contract: owner rows set id = public_id, so hyphen-only UUID checks are not enough.
+function isPersistedReportId(id){
+  const s=String(id||"");
+  return /^rpt_[A-Za-z0-9_-]{22}$/.test(s) || (s.length>20 && s.includes("-"));
+}
+
 const C = {
   gold:"#C8A84B",base:"#0e0e0e",surface:"#111111",border:"#1e1e1e",border2:"#2a2a2a",
   text:"#e8e8e8",muted:"#888888",dim:"#555555",faint:"#333333",
@@ -38,7 +45,7 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
   const [sending,setSending]=useState(false);
   const profile=session?.profile;
   const isAdmin=role==="admin";
-  const isSaved=report?.id&&String(report.id).includes("-");
+  const isSaved=isPersistedReportId(report?.id);
   const grade=present(report?.analysis?.inspectorGrade||report?.analysis?.inspector_grade||report?.inspector_grade||report?.inspectorGrade);
 
   // Normalize a license number for comparison (strip punctuation/spaces, uppercase).

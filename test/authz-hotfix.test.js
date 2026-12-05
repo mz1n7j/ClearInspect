@@ -98,9 +98,9 @@ for (const [label, auth] of [["no header", undefined], ["empty Bearer", "Bearer 
 test("non-admin get_reports: only own reports, allowlisted, no fraud/grade", async () => {
   const res = await call("../api/analyze.js", { mode: "get_reports", filterRisk: "High" }, "Bearer owner");
   assert.equal(res.code, 200);
-  // Merged with pipeline hardening: clients get public ids only (never the internal id).
+  // Clients get public ids only (never the internal uuid). Owner `id` is the public_id so App.jsx String(r.id) matches badges.
   assert.deepEqual(res.body.reports.map(r => r.public_id), ["rpt_r-own"]);
-  assert.ok(res.body.reports.every(r => !("id" in r)));
+  assert.ok(res.body.reports.every(r => r.id === r.public_id && r.id === "rpt_r-own"));
   assert.equal(res.body.viewerRole, "realtor");
   const keys = deepKeys(res.body.reports);
   for (const k of [...FORBIDDEN_USER_REPORT_KEYS, ...STAFF_ONLY, "emailBuyer"]) assert.ok(!keys.has(k), `leaked ${k}`);

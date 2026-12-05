@@ -114,6 +114,7 @@ async function ingest() {
 test("ingest encrypts identity, stores no plaintext PII, redacts model input/output, and returns no model text", async () => {
   const res = await ingest();
   assert.match(res.body.reportPublicId, /^rpt_[A-Za-z0-9_-]{22}$/);
+  assert.strictEqual(res.body.reportId, res.body.reportPublicId);
   assert.strictEqual(res.body.status, "needs_review");
   assert.ok(!("analysis" in res.body));
   assert.ok(!CANARY.test(JSON.stringify(res.body)) && !/1987/.test(JSON.stringify(res.body)));

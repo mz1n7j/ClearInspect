@@ -4,6 +4,13 @@ import { formatCityState, locationGroupKey, reportLabel, present, locationLine }
 
 // Staff catalog (grades/risk), rankings, and disputes. Loaded only after a
 // server-verified staff check via POST /api/auth {action:"me"}.
+// True for a persisted report reference: public_id (rpt_...) or a legacy UUID.
+// Mirrors the backend contract: owner rows set id = public_id, so hyphen-only UUID checks are not enough.
+function isPersistedReportId(id){
+  const s=String(id||"");
+  return /^rpt_[A-Za-z0-9_-]{22}$/.test(s) || (s.length>20 && s.includes("-"));
+}
+
 const StaffViews = lazy(() => import("./staffViews"));
 
 const ANALYSIS_PAUSED_MSG = "AI analysis is paused while we complete a privacy review";
@@ -1328,7 +1335,7 @@ export default function App() {
   const deleteReport=async(reportId)=>{
     if(!session?.token)return;
     // Check if this is a real DB UUID or a local fake ID
-    const isRealId = reportId && reportId.length > 20 && reportId.includes("-");
+    const isRealId = isPersistedReportId(reportId);
     if(!isRealId){
       // Reload from DB first to get real IDs
       showToast("Refreshing reports from database...","error");
@@ -1865,7 +1872,7 @@ zip:p.zip||"",
                           </div>
                         )}
                         
-                        {isAdmin&&r.id&&r.id.includes("-")&&(
+                        {isAdmin&&isPersistedReportId(r.id)&&(
                           <button
                             title="Delete report"
                             aria-label="Delete report"
@@ -1983,7 +1990,7 @@ function ShareToEmailButton({report,session,showToast}){
   const [open,setOpen]=useState(false);
   const [email,setEmail]=useState("");
   const [sending,setSending]=useState(false);
-  const isSaved = report?.id && String(report.id).includes("-");
+  const isSaved = isPersistedReportId(report?.id);
 
   const send=async()=>{
     if(!email||!/.+@.+\..+/.test(email)){showToast("Enter a valid email address.","error");return;}
@@ -2037,7 +2044,7 @@ function EmailPartyButton({reportId,partyLabel,defaultEmail,inspectorName,proper
   const [open,setOpen]=useState(false);
   const [email,setEmail]=useState("");
   const [sending,setSending]=useState(false);
-  const valid=reportId&&String(reportId).includes("-");
+  const valid=isPersistedReportId(reportId);
   const send=async()=>{
     if(!email||!/.+@.+\..+/.test(email)){showToast("Enter a valid email address.","error");return;}
     if(!session?.token){showToast("Sign in to send.","error");return;}
@@ -2232,6 +2239,8 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
     setUploadingId(id);
     try{
       for(const file of files){
+        const t=String(file.type||"").toLowerCase();
+        if(t && !["image/jpeg","image/jpg","image/png","image/webp"].includes(t)){showToast("Only JPEG, PNG, or WebP photos are allowed.","error");continue;}
         const dataUrl=await downscaleImage(file);
         const res=await fetch("/api/template",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},body:JSON.stringify({action:"upload_photo",dataUrl})});
         const data=await res.json();
@@ -2425,7 +2434,7 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
                     <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
                       <label style={{...bGhost,cursor:uploadingId===item.id?"wait":"pointer",color:C.gold,borderColor:`${C.gold}55`,fontSize:12,padding:"6px 12px"}}>
                         {uploadingId===item.id?<><Spinner/> Uploading…</>:"📷 Add photo"}
-                        <input type="file" accept="image/*" capture="environment" multiple style={{display:"none"}} disabled={uploadingId===item.id} onChange={e=>{addPhotos(item.id,e.target.files);e.target.value="";}}/>
+                        <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" multiple style={{display:"none"}} disabled={uploadingId===item.id} onChange={e=>{addPhotos(item.id,e.target.files);e.target.value="";}}/>
                       </label>
                       {(f.photos||[]).map((p,i)=>(
                         <div key={i} style={{position:"relative"}}>
@@ -2458,7 +2467,7 @@ function ReportPhotos({reportId,token}){
   const [state,setState]=useState({loading:true,photos:[],error:""});
   useEffect(()=>{
     let alive=true;
-    if(!reportId||!String(reportId).includes("-")){setState({loading:false,photos:[],error:""});return;}
+    if(!isPersistedReportId(reportId)){setState({loading:false,photos:[],error:""});return;}
     (async()=>{
       try{
         const res=await fetch("/api/template",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${token}`},body:JSON.stringify({action:"get_photos",reportId})});
