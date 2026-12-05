@@ -10,7 +10,7 @@ When enabled it deletes ONLY:
    `inspection_reports.report_photos` entry or `inspector_templates` row (uploaded but never attached to a report).
    If the reference lookup fails, nothing is deleted.
 2. **Failed / abandoned quarantine ingests**: `quarantine.report_ingest` rows with status `received`, `redacting`,
-   `needs_review`, `rejected` or `failed` that are past `purge_after` / older than 90 days, plus their raw file in the
+   `needs_review`, `rejected` or `failed` that are older than 90 days by `created_at` (the `purge_after` column is ignored) and not under legal hold, plus their raw file in the
    `quarantine-raw` bucket. Status `approved` is never deleted (enforced in SQL by migration 0008 and again in code).
 It never touches `inspection_reports`, `disputes`, `pii_enc`, `analysis_*`, or photos attached to a report. Each deletion
 is written to `audit_log` (action, bucket or internal id, count; never paths or PII).

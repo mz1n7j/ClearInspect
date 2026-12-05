@@ -4,6 +4,8 @@ const { findReport } = require("../server/privacy/reportRef");
 const { isArchived } = require("../server/privacy/views");
 const { isStaffRole } = require("../server/authz");
 const photoStore = require("../server/privacy/photoStore");
+const { stripImageMetadata } = require("../server/privacy/stripImageMeta");
+const { isAllowedPhotoPath } = require("../server/privacy/photoPath");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
 //   get          -> returns the caller's saved template (or null)
@@ -86,20 +88,26 @@ module.exports = async function handler(req, res) {
       if (bytes.length > 10 * 1024 * 1024) return res.status(413).json({ error: "Image too large (max 10MB)." });
       const ext = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
       const path = `${userId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      if (!isAllowedPhotoPath(path, { userId, bucket: BUCKET })) return res.status(400).json({ error: "PHOTO_PATH_REJECTED", code: "PHOTO_PATH_REJECTED" });
+      // Client-supplied paths are ignored; only the server-generated key (under the caller's prefix) is used.
+
+      let clean;
+      try { clean = stripImageMetadata(bytes, contentType); }
+      catch (_) { return res.status(400).json({ error: "Image metadata could not be removed.", code: "IMAGE_METADATA_STRIP_FAILED" }); }
 
       // Envelope-encrypt before storage (application-level, in addition to Supabase disk encryption). Fail closed:
       // if the key is not configured nothing is stored and there is no plaintext fallback.
       try { photoStore.assertEncryptionReady(); }
       catch (_) { safeLog("error", "photo encryption key missing", { route: "/api/template", code: "PRIVACY_KEYS_MISSING" }); return sendError(res, 503, "PRIVACY_KEYS_MISSING"); }
       let stored = false;
-      try { stored = await photoStore.putEncrypted(SB, SK, BUCKET, path, bytes); } catch (_) { stored = false; }
+      try { stored = await photoStore.putEncrypted(SB, SK, BUCKET, path, clean); } catch (_) { stored = false; }
       if (!stored) {
         safeLog("error", "photo upload failed", { route: "/api/template", code: "UPLOAD_FAILED" });
         return res.status(500).json({ error: "Photo upload failed." });
       }
-      // The stored object is ciphertext, so there is no signed URL to preview: echo the (already downscaled)
-      // image back as a data URL for the uploader's own preview.
-      return res.status(200).json({ url: `data:${contentType};base64,${bytes.toString("base64")}`, path });
+      // The stored object is ciphertext, so there is no signed URL to preview: echo the stripped
+      // (already downscaled) image back as a data URL for the uploader's own preview. Never return the pre-strip bytes.
+      return res.status(200).json({ url: `data:${contentType};base64,${clean.toString("base64")}`, path });
     }
 
     // ── GET PHOTOS for a report (access-controlled, signed URLs) ─
@@ -141,6 +149,8 @@ module.exports = async function handler(req, res) {
         matches(report.realtor_email) || matches(pii.realtorEmail);
       if (!authorized) return res.status(403).json({ error: "Photos are restricted to the agent and the buyer/seller on this report.", restricted: true });
       if (isArchived(report) && !isStaffRole(role)) return res.status(404).json({ error: "Report not found." });
+      try { photoStore.assertEncryptionReady(); }
+      catch (_) { safeLog("error", "photo encryption key missing", { route: "/api/template", code: "PRIVACY_KEYS_MISSING" }); return sendError(res, 503, "PRIVACY_KEYS_MISSING"); }
 
       const stored = Array.isArray(report.report_photos) ? report.report_photos : [];
       // Encrypted objects are decrypted here and returned as data URLs (bounded per response; the client pages with

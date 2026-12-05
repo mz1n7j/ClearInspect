@@ -20,6 +20,7 @@ const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELD
 const { fetchGroupIndex } = require("../server/privacy/kgate");
 const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
+const { isAllowedPhotoPath } = require("../server/privacy/photoPath");
 const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
 
@@ -241,6 +242,17 @@ module.exports = async function handler(req, res) {
       }
       if (resolvedYear && resolvedAge == null) resolvedAge = now.getFullYear() - resolvedYear;
 
+      // Photos may only be attached under the caller's user-id prefix (or this report's id). Reject the
+      // whole ingest if any path is outside that (P10) — do not silently drop it.
+      const attachedPhotos = [];
+      for (const p of (Array.isArray(photos) ? photos : []).slice(0, 100)) {
+        if (!p || typeof p.path !== "string") continue;
+        if (!isAllowedPhotoPath(p.path, { userId, reportId: id, publicId: public_id })) {
+          return res.status(400).json({ error: "PHOTO_PATH_REJECTED", code: "PHOTO_PATH_REJECTED" });
+        }
+        attachedPhotos.push({ path: p.path, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) });
+      }
+
       // Save the quarantined record FIRST. No plaintext identity, no excerpt; reports are retained (never auto-purged).
       const saved = await sbPost("inspection_reports", {
         id, public_id, submitted_by: userId,
@@ -252,8 +264,7 @@ module.exports = async function handler(req, res) {
         state: loc.state || null, city: loc.city || null, zip3: loc.zip3 || null,
         report_year: inspDate ? Number(inspDate.slice(0, 4)) : now.getFullYear(),
         year_built: resolvedYear || null, property_type: resolvedType || null,
-        report_photos: Array.isArray(photos) ? photos.filter((p) => p && typeof p.path === "string" && /^[A-Za-z0-9_\/.-]{1,200}$/.test(p.path))
-          .slice(0, 100).map((p) => ({ path: p.path, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) })) : [],
+        report_photos: attachedPhotos,
         status: "analyzing", review_status: "pending",
         quarantined_at: now.toISOString(),
         created_at: now.toISOString(),

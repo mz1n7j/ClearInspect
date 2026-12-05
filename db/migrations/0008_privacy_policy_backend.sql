@@ -28,15 +28,26 @@ alter table public.inspection_reports alter column purge_originals_after drop no
 alter table public.inspection_reports alter column purge_originals_after drop default;
 update public.inspection_reports set purge_originals_after = null where originals_purged_at is null and purge_originals_after is not null;
 
--- ── 3. Quarantine cleanup only for ingests that never became a report (status <> 'approved').
-drop function if exists public.retention_list_quarantine(timestamptz, int);  -- return type changes (adds status)
+-- ── 2b. Quarantine legal hold: held ingests are never cleaned up. Set/cleared by counsel-approved staff via SQL only.
+alter table quarantine.report_ingest
+  add column if not exists legal_hold boolean not null default false,
+  add column if not exists legal_hold_ref text,
+  add column if not exists legal_hold_set_at timestamptz;
+comment on column quarantine.report_ingest.legal_hold is 'When true, /api/retention skips this ingest and its raw file.';
+
+-- ── 3. Quarantine cleanup only for ingests that never became a report, older than 90 days by created_at ONLY.
+-- purge_after (historically defaulted to created_at + 14 days) is ignored; the 14-day default is removed so a
+-- stale client cannot rely on it. Eligibility is created_at <= cutoff (the job passes now() - 90 days).
+alter table quarantine.report_ingest alter column purge_after drop default;
+drop function if exists public.retention_list_quarantine(timestamptz, int);  -- return type changes (adds status, legal_hold)
 create function public.retention_list_quarantine(cutoff timestamptz, max_rows int default 500)
-returns table (id uuid, storage_path text, status text)
+returns table (id uuid, storage_path text, status text, legal_hold boolean)
 language sql security definer set search_path = quarantine, public as $$
-  select r.id, r.storage_path, r.status from quarantine.report_ingest r
+  select r.id, r.storage_path, r.status, r.legal_hold from quarantine.report_ingest r
    where r.purged_at is null
+     and r.legal_hold = false
      and r.status in ('received','redacting','needs_review','rejected','failed')
-     and (r.purge_after <= now() or r.created_at <= cutoff)
+     and r.created_at <= cutoff
    order by r.created_at limit greatest(1, least(max_rows, 1000));
 $$;
 create or replace function public.retention_delete_quarantine(ids uuid[])
@@ -45,7 +56,10 @@ language plpgsql security definer set search_path = quarantine, public as $$
 declare n integer;
 begin
   delete from quarantine.report_ingest
-   where id = any(ids) and status in ('received','redacting','needs_review','rejected','failed');
+   where id = any(ids)
+     and legal_hold = false
+     and status in ('received','redacting','needs_review','rejected','failed')
+     and created_at <= now() - interval '90 days';
   get diagnostics n = row_count;
   return n;
 end $$;
