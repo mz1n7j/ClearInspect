@@ -1,8 +1,9 @@
 import { useState, useRef, useEffect, lazy, Suspense } from "react";
-import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED } from "./config";
+import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED, REPORT_PHOTOS_ENABLED } from "./config";
+import { isPublicReportId, normalizeReportRow, submissionFromResponse, parseHints, hintLabels } from "./reportData.mjs";
 import { formatCityState, locationGroupKey, reportLabel, present, locationLine } from "./privacyDisplay";
 
-// Staff catalog (grades/risk), rankings, and disputes. Loaded only after a
+// Staff catalog (grades/risk), review queue, rankings, and disputes. Loaded only after a
 // server-verified staff check via POST /api/auth {action:"me"}.
 const StaffViews = lazy(() => import("./staffViews"));
 
@@ -20,7 +21,6 @@ function AnalysisPausedNotice(){
   );
 }
 
-const genId = () => Math.random().toString(36).slice(2,10);
 function stripStoredRole(profile){
   if(!profile||typeof profile!=="object")return profile||null;
   const next={...profile};
@@ -184,10 +184,43 @@ function ReportCompletenessFlags({analysis, compact}){
   );
 }
 
+/** Shown right after a submission: the report is stored, a person reviews it, nothing is scored or shown yet. */
+function SubmittedNotice({submission,onAnother,onMyReports}){
+  return (
+    <div style={{animation:"fadeIn 0.2s ease"}}>
+      <div style={{...card,textAlign:"center",padding:"36px 24px"}}>
+        <div style={{fontSize:44,marginBottom:12}}>📬</div>
+        <h3 style={{fontSize:20,fontWeight:800,color:"#fff",marginBottom:8}}>Submitted — under review</h3>
+        <p style={{color:C.dim,fontSize:14,lineHeight:1.7,maxWidth:440,margin:"0 auto 14px"}}>Your report was received and saved. A person on our team reviews every analysis before it is released, so there is nothing to show yet. Check back under your reports once the review is done.</p>
+        {submission&&submission.publicId&&<p style={{color:C.muted,fontSize:12,fontFamily:"monospace",marginBottom:18}}>Reference: {submission.publicId}</p>}
+        <div style={{display:"flex",gap:10,justifyContent:"center",flexWrap:"wrap"}}>
+          <button style={bGold} onClick={onMyReports}>View my reports →</button>
+          <button style={bOut} onClick={onAnother}>Submit another report</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Shown in place of a report whose analysis has not been approved yet. */
+function UnderReviewNotice({report,onBack}){
+  return (
+    <div style={{maxWidth:640,margin:"0 auto"}}>
+      {onBack&&<button onClick={onBack} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:14,marginBottom:20,fontFamily:"inherit"}}>← Back</button>}
+      <div style={{...card,textAlign:"center",padding:"36px 24px"}}>
+        <div style={{fontSize:44,marginBottom:12}}>⏳</div>
+        <h2 style={{fontSize:20,fontWeight:800,color:"#fff",marginBottom:8}}>Under review</h2>
+        <p style={{color:C.dim,fontSize:14,lineHeight:1.7,maxWidth:420,margin:"0 auto"}}>This report is waiting for a team review. The analysis appears here once it is released.</p>
+        {locationLine(report,report&&(report.createdAt||report.date))&&<p style={{color:C.muted,fontSize:12,marginTop:14}}>{locationLine(report,report&&(report.createdAt||report.date))}</p>}
+      </div>
+    </div>
+  );
+}
+
 function StepIndicator({step}) {
   return (
     <div style={{display:"flex",alignItems:"center",justifyContent:"center",marginBottom:28}}>
-      {["Upload","Review","Analyze"].map((s,i)=>(
+      {["Upload","Details","Submit"].map((s,i)=>(
         <div key={s} style={{display:"flex",alignItems:"center"}}>
           <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:4}}>
             <div style={{width:32,height:32,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:700,fontFamily:"monospace",background:i<=step?C.gold:"#1a1a1a",color:i<=step?C.base:C.dim,border:i<=step?`2px solid ${C.gold}`:"2px solid #2a2a2a"}}>
@@ -516,7 +549,6 @@ function ReportsDashboard({session,showToast}) {
   const [search,setSearch]=useState("");
   const [filterYear,setFilterYear]=useState("");
   const [selected,setSelected]=useState(null);
-  const [resending,setResending]=useState(null);
   const [tileFilter,setTileFilter]=useState(null);
 
   const currentYear=new Date().getFullYear();
@@ -531,47 +563,30 @@ function ReportsDashboard({session,showToast}) {
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
         body:JSON.stringify({mode:"get_reports",filterYear:filterYear||undefined}),
       });
-      const data=await res.json();
-      setReports(data.reports||[]);
+      const data=await res.json().catch(()=>({}));
+      if(!res.ok){setReports([]);showToast("Could not load reports","error");return;}
+      setReports((Array.isArray(data.reports)?data.reports:[]).map(r=>normalizeReportRow(r,publicAnalysis)));
     } catch{showToast("Could not load reports","error");}
     finally{setLoading(false);}
   };
 
   useEffect(()=>{load();},[]);
 
-  const resendEmail=async(report,type,email)=>{
-    if(!email){showToast("No email address on file for this party","error");return;}
-    setResending(`${report.id}-${type}`);
-    try {
-      const res=await fetch("/api/analyze",{
-        method:"POST",
-        headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({mode:"resend_email",reportId:report.id,recipientType:type,recipientEmail:email}),
-      });
-      const data=await res.json();
-      if(data.success)showToast(`Email resent to ${email}`);
-      else showToast(data.error||"Resend failed","error");
-    } catch{showToast("Network error","error");}
-    finally{setResending(null);}
-  };
-
   const locMatch=(r,q)=>{
     if(!q)return true;
     const loc=formatCityState(r).toLowerCase();
-    const date=r.created_at?fmt(r.created_at).toLowerCase():"";
-    const year=String(r.report_year||(r.created_at?new Date(r.created_at).getFullYear():""));
+    const date=(r.date||"").toLowerCase();
+    const year=String(r.inspectionYear||(r.createdAt?new Date(r.createdAt).getFullYear():""));
     return loc.includes(q)||date.includes(q)||year.includes(q);
   };
   const q=(search||"").toLowerCase().trim();
   const searched=q?reports.filter(r=>locMatch(r,q)):reports;
   const displayedReports =
-    tileFilter==="analyzing" ? searched.filter(r=>r.status!=="complete")
+    tileFilter==="analyzing" ? searched.filter(r=>r.reviewStatus==="pending")
     : searched;
 
   if(selected){
-    const a=selected.analysis_data||{};
-    const fiveYrsAgo=Date.now()-5*365*24*60*60*1000;
-    const canResend=new Date(selected.created_at).getTime()>fiveYrsAgo;
+    const a=selected.analysis||{};
     return (
       <div style={{maxWidth:960,margin:"0 auto"}}>
         <button onClick={()=>setSelected(null)} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:14,marginBottom:20,fontFamily:"inherit"}}>← Back to Reports</button>
@@ -579,7 +594,7 @@ function ReportsDashboard({session,showToast}) {
           <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",gap:14}}>
             <div>
               <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:4}}>{reportLabel(selected)}</h2>
-              {locationLine(selected,selected.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,selected.created_at,"Location withheld")}</p>}
+              {locationLine(selected,selected.createdAt||selected.date,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,selected.createdAt||selected.date,"Location withheld")}</p>}
             </div>
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
               <ReportCompletenessFlags analysis={a} compact/>
@@ -590,42 +605,6 @@ function ReportsDashboard({session,showToast}) {
 
         {a.summary&&<div style={{...card,marginBottom:14}}><div style={cTitle}>AI Summary</div><p style={{fontSize:14,color:"#aaa",lineHeight:1.75}}>{a.summary}</p></div>}
 
-        {PAYMENTS_ENABLED&&<div style={{...card,marginBottom:14}}>
-          <div style={cTitle}>Resend Email Summaries</div>
-          {!canResend?<p style={{color:C.dim,fontSize:13}}>This report is older than 5 years and cannot be resent.</p>:(
-            <div style={{display:"flex",flexDirection:"column",gap:10}}>
-              {[
-                {type:"buyer",label:"Buyer",icon:"🏠"},
-                {type:"seller",label:"Seller",icon:"💼"},
-                {type:"realtor",label:"Realtor",icon:"📋"},
-              ].map(p=>{
-                const emailKey=`${p.type}_email`;
-                const email=selected[emailKey]||"";
-                const key=`${selected.id}-${p.type}`;
-                return (
-                  <div key={p.type} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,padding:"10px 14px",background:"#0d0d0d",borderRadius:8,border:`1px solid ${C.border}`}}>
-                    <div style={{display:"flex",alignItems:"center",gap:10}}>
-                      <span style={{fontSize:16}}>{p.icon}</span>
-                      <div>
-                        <div style={{fontSize:13,fontWeight:600,color:"#fff"}}>{p.label}</div>
-                        <div style={{fontSize:12,color:C.dim}}>{email||"No email on file"}</div>
-                      </div>
-                    </div>
-                    <EmailPartyButton
-                      reportId={selected.id}
-                      partyLabel={p.label}
-                      defaultEmail={email}
-                      inspectorName=""
-                      propertyAddress={formatCityState(selected)||""}
-                      session={session}
-                      showToast={showToast}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>}
 
         {/* Tiered Findings */}
         {a.dealBreakers?.length>0&&<div style={{...card,marginBottom:14}}>
@@ -683,7 +662,7 @@ function ReportsDashboard({session,showToast}) {
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:20}}>
         {[
           {n:reports.length,l:"Total Reports",k:null},
-          {n:reports.filter(r=>r.status!=="complete").length,l:"Analyzing",c:C.blue,k:"analyzing"},
+          {n:reports.filter(r=>r.reviewStatus==="pending").length,l:"Under review",c:C.blue,k:"analyzing"},
         ].map(s=>{
           const active=tileFilter===s.k;
           const ac=s.c||C.gold;
@@ -703,7 +682,7 @@ function ReportsDashboard({session,showToast}) {
       </div>
 
       {tileFilter&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,fontSize:12,color:C.dim}}>
-        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{"Analyzing"}</b></span>
+        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{"Under review"}</b></span>
         <button onClick={()=>setTileFilter(null)} style={{background:"none",border:`1px solid ${C.border2}`,color:C.muted,fontSize:11,cursor:"pointer",padding:"2px 10px",borderRadius:5,fontFamily:"inherit"}}>Clear ✕</button>
       </div>}
 
@@ -724,20 +703,20 @@ function ReportsDashboard({session,showToast}) {
       ):(
         <div style={{display:"flex",flexDirection:"column",gap:10}}>
           {displayedReports.map(r=>{
-            const a=r.analysis_data||{};
+            const a=r.analysis||{};
             return (
-              <div key={r.id} style={{...card,cursor:"pointer"}} onClick={()=>setSelected(r)}>
+              <div key={r.id||r.public_id||r.date} style={{...card,cursor:"pointer"}} onClick={()=>setSelected(r)}>
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4}}>
                       <span style={{fontWeight:700,fontSize:15,color:"#fff",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{reportLabel(r)}</span>
-                      {r.report_year&&<span style={{...tag(C.blue),fontSize:10}}>{r.report_year}</span>}
+                      {r.inspectionYear&&<span style={{...tag(C.blue),fontSize:10}}>{r.inspectionYear}</span>}
                     </div>
-                    {locationLine(r,r.created_at,"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,r.created_at,"Location withheld")}</div>}
+                    {locationLine(r,r.createdAt||r.date,"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,r.createdAt||r.date,"Location withheld")}</div>}
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
-                    {completenessFacts(r.analysis_data||{})&&<ReportCompletenessFlags analysis={r.analysis_data||{}} compact/>}
-                    <span style={{color:r.status==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.status==="complete"?"✓ Complete":"⋯ Analyzing"}</span>
+                    {completenessFacts(a)&&<ReportCompletenessFlags analysis={a} compact/>}
+                    <span style={{color:r.reviewStatus==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.reviewStatus==="complete"?"✓ Released":"⋯ Under review"}</span>
                   </div>
                 </div>
                 
@@ -1144,7 +1123,6 @@ export default function App() {
   const [uploading,setUploading]=useState(false);
   const [parsing,setParsing]=useState(false);
   const [analysisResult,setAnalysisResult]=useState(null);
-  const [ownUploadId,setOwnUploadId]=useState(null);
   const [emailSending,setEmailSending]=useState(false);
   const [emailSent,setEmailSent]=useState(false);
   const [toast,setToast]=useState(null);
@@ -1165,7 +1143,9 @@ export default function App() {
   const [analysisPaused,setAnalysisPaused]=useState(false);
   const [registrySearch,setRegistrySearch]=useState("");
   const [propertyData,setPropertyData]=useState(null);
-  const [lookingUp,setLookingUp]=useState(false);   const [disputingIds,setDisputingIds]=useState(()=>new Set());   const [modifiedGrades,setModifiedGrades]=useState(()=>new Map());    const loadDisputes=async(token)=>{     const t=token||session?.token;     if(!t)return;     try{       const res=await fetch("/api/disputes",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${t}`},body:JSON.stringify({action:"active"})});       const data=await res.json();       if(res.ok){setDisputingIds(new Set((Array.isArray(data.reportIds)?data.reportIds:[]).map(String)));const mg=data.modifiedGrades;setModifiedGrades(new Map((mg&&typeof mg==="object"&&!Array.isArray(mg))?Object.entries(mg):[]));}     }catch(e){console.error("Failed to load disputes:",e);}   };
+  const [lookingUp,setLookingUp]=useState(false);
+  const [submission,setSubmission]=useState(null);
+  const [hints,setHints]=useState(null);
 
   const lookupProperty=async(street,city,state,zip)=>{
     if(!street||!city||!state)return;
@@ -1243,26 +1223,10 @@ export default function App() {
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${token}`},
         body:JSON.stringify({mode:"get_reports"}),
       });
-      const data=await res.json();
-      if(data.reports){
-        // Normalize DB reports to match local report shape
-        const normalized=data.reports.map(r=>({
-          id:r.id,
-          public_id:r.public_id||null,
-          inspectorName:r.inspector_name||"",
-          companyName:r.company_name||"",
-          licenseNo:r.license_no||"",
-          city:r.city||"",
-          state:r.state||"",
-          savedToDb:true,
-          submittedBy:r.submitted_by||null,
-          impactedSale:!!r.impacted_sale,
-          canFlag:!!r.can_flag,
-          date:r.created_at?new Date(r.created_at).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"}):"",
-          createdAt:r.created_at||null,
-          status:r.status||"complete",
-          analysis:publicAnalysis(r.analysis_data,r),
-        }));
+      const data=await res.json().catch(()=>({}));
+      if(res.ok&&Array.isArray(data.reports)){
+        // Rows carry a public "rpt_..." id only. Model output is absent until a reviewer approves the report.
+        const normalized=data.reports.map(r=>normalizeReportRow(r,publicAnalysis));
         setReports(normalized);
       }
     }catch(e){console.error("Failed to load registry:",e);}
@@ -1287,16 +1251,7 @@ export default function App() {
         return;
       }
       if(!res.ok)throw new Error(data.error||"Could not open this report.");
-      const r=data.report||{};
-      setSharedReport({
-        id:r.id,
-        public_id:r.public_id||null,
-        city:r.city||"",
-        state:r.state||"",
-        date:r.created_at?fmt(r.created_at):"",
-        savedToDb:true,
-        analysis:publicAnalysis(r.analysis_data,r),
-      });
+      setSharedReport(normalizeReportRow(data.report,publicAnalysis));
     }catch(e){setSharedError(e.message);}
     finally{setSharedLoading(false);}
   };
@@ -1307,7 +1262,7 @@ export default function App() {
   },[sharedToken,session]);
 
   const toggleImpact=async(report)=>{
-    if(!session?.token)return;
+    if(!session?.token||!isPublicReportId(report.id))return;
     const next=!report.impactedSale;
     setReports(rs=>rs.map(x=>x.id===report.id?{...x,impactedSale:next}:x));
     try{
@@ -1327,15 +1282,7 @@ export default function App() {
 
   const deleteReport=async(reportId)=>{
     if(!session?.token)return;
-    // Check if this is a real DB UUID or a local fake ID
-    const isRealId = reportId && reportId.length > 20 && reportId.includes("-");
-    if(!isRealId){
-      // Reload from DB first to get real IDs
-      showToast("Refreshing reports from database...","error");
-      await loadRegistryReports(session.token);
-      showToast("Reports refreshed. Please try deleting again.","error");
-      return;
-    }
+    if(!isPublicReportId(reportId)){showToast("This report cannot be deleted from here.","error");return;}
     if(!confirm("Permanently delete this report? This cannot be undone."))return;
     try{
       const res=await fetch("/api/analyze",{
@@ -1410,38 +1357,30 @@ export default function App() {
         }
         throw new Error(data.error||"Parse failed");
       }
-      const p=data.parsed&&typeof data.parsed==="object"?data.parsed:{};
-      // Pre-fill with extracted values — empty string means not found
+      // parse returns only state, ZIP3, inspection year, year built and property type.
+      // Name, license, street, city, ZIP, dates and party emails are typed in by the user.
+      const h=parseHints(data.parsed);
+      setHints(h);
       const nf={
-        inspectorName:p.inspectorName||"",
-        companyName:p.companyName||"",
-        licenseNo:p.licenseNo||"",
-        street:p.street||"",
-        city:p.city||"",
-        state:p.state||"",
-zip:p.zip||"",
-        inspectionDate:p.inspectionDate||"",
-        buyerEmail:p.buyerEmail||"",
-        sellerEmail:p.sellerEmail||"",
-        realtorEmail:p.realtorEmail||"",
+        inspectorName:"",companyName:"",licenseNo:"",
+        street:"",city:"",state:h.state,zip:"",
+        inspectionDate:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",
         reportText:text,
         fileName
       };
       setForm(nf);
-      // Only mark as missing if truly empty after extraction
       const m={};
       ["inspectorName","street","city","state","zip"].forEach(k=>{
         if(!nf[k] || nf[k].trim()==="") m[k]=true;
       });
       setMissing(m);
       setUploadStep(1);
-      // Show what was found vs missing
-      const found=Object.entries(nf).filter(([k,v])=>String(v||"").trim()&&k!=="reportText"&&k!=="fileName").map(([k])=>k);
-      const notFound=["inspectorName","companyName","street","city","state","zip"].filter(k=>!String(nf[k]||"").trim());
-      if(notFound.length>0) showToast(`Found: ${found.length} fields. Missing: ${notFound.join(", ")}. Please fill in.`,"error");
-      else showToast("All fields extracted successfully ✓");
+      const found=hintLabels(h).map(([l])=>l.toLowerCase());
+      if(found.length>0)showToast(`Read from the report: ${found.join(", ")}. Please fill in the rest.`);
+      else showToast("Nothing could be read automatically. Please fill in the details.","error");
     }catch(e){
       showToast("Parse error: "+e.message,"error");
+      setHints(null);
       setForm(f=>({...f,reportText:text,fileName}));
       setMissing({inspectorName:true,street:true,city:true,state:true,zip:true});
       setUploadStep(1);
@@ -1474,7 +1413,7 @@ zip:p.zip||"",
       const res=await fetch("/api/analyze",{
         method:"POST",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({mode:"analyze",inspectorName:form.inspectorName,companyName:form.companyName,licenseNo:form.licenseNo,propertyAddress:addr,reportText:form.reportText,yearBuilt:propertyData?.yearBuilt||null,homeAge:propertyData?.homeAge||null,propertyType:propertyData?.propertyType||null,sqft:propertyData?.sqft||null,buyerEmail:form.buyerEmail,sellerEmail:form.sellerEmail,realtorEmail:form.realtorEmail}),
+        body:JSON.stringify({mode:"analyze",inspectorName:form.inspectorName,companyName:form.companyName,licenseNo:form.licenseNo,propertyAddress:addr,reportText:form.reportText,yearBuilt:propertyData?.yearBuilt||hints?.yearBuilt||null,homeAge:propertyData?.homeAge||null,propertyType:propertyData?.propertyType||hints?.propertyType||null,sqft:propertyData?.sqft||null,buyerEmail:form.buyerEmail,sellerEmail:form.sellerEmail,realtorEmail:form.realtorEmail}),
       });
       const data=await res.json().catch(()=>({}));
       if(isAnalysisPaused(res,data)){
@@ -1489,12 +1428,14 @@ zip:p.zip||"",
         throw new Error(data.error||data.message||"Analysis failed");
       }
       setAnalysisPaused(false);
-      const nr={id:data.reportId||genId(),...form,propertyAddress:addr,city:form.city,state:form.state,submittedBy:session?.profile?.id||null,analysis:(data.analysis&&typeof data.analysis==="object")?data.analysis:{},savedToDb:data.saved,date:fmt(new Date())};
-      setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);
-      setView("report");setUploadStep(0);
+      // analyze stores the report for human review and returns { reportPublicId, status:"needs_review" }.
+      // It returns no analysis and no scores, and none are shown until a reviewer approves the report.
+      setSubmission(submissionFromResponse(data));
+      setUploadStep(3);
       setForm({inspectorName:"",companyName:"",licenseNo:"",street:"",city:"",state:"",zip:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",reportText:"",fileName:""});
-      showToast(data.saved?"Report analyzed and saved ✓":"Report analyzed.");
-      if(data.saved&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);
+      setHints(null);setPropertyData(null);
+      showToast("Report submitted for review ✓");
+      setTimeout(()=>loadRegistryReports(session.token),1500);
       if(session.profile){const up={...session.profile,inspection_count:(session.profile.inspection_count||0)+1};setSession(saveSession({...session,profile:up}));}
     }catch(err){showToast("Analysis failed: "+err.message,"error");setUploadStep(1);}
     finally{setUploading(false);}
@@ -1505,15 +1446,15 @@ zip:p.zip||"",
     setEmailSending(true);
     try{
       const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session?.token}`},body:JSON.stringify({mode:"send_party_emails",reportId})});
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
       setEmailSending(false);
-      if(!res.ok){showToast(data.error||"Could not send emails.","error");return;}
+      if(!res.ok){showToast(data.error==="REPORT_PENDING_REVIEW"?"This report is still under review. Emails can be sent once it is released.":(data.error||"Could not send emails."),"error");return;}
       if(data.notified&&data.notified.length){setEmailSent(true);showToast(`Summary emailed to: ${data.notified.join(", ")}.`);}
       else showToast("No buyer/seller/realtor email is on file for this report.","error");
     }catch(e){setEmailSending(false);showToast("Network error sending emails.","error");}
   };
   const viewReport=r=>{setAnalysisResult(r);setEmailSent(false);setView("report");};
-  const onTemplateAnalyzed=(nr)=>{setReports(r=>[nr,...r]);setOwnUploadId(nr.id);setAnalysisResult(nr);setEmailSent(false);setView("report");if(nr.savedToDb&&session?.token)setTimeout(()=>loadRegistryReports(session.token),2000);};
+  const onTemplateAnalyzed=(sub)=>{setSubmission(sub);setUploadStep(3);setView("upload");if(session?.token)setTimeout(()=>loadRegistryReports(session.token),1500);};
 
   // Staff roles come only from POST /api/auth {action:"me"} (200 + role).
   // localStorage it_s never stores or supplies a role.
@@ -1526,11 +1467,13 @@ zip:p.zip||"",
   // off for everyone until PUBLIC_REGISTRY_ENABLED is on.
   const publicCatalog=PUBLIC_REGISTRY_ENABLED||isStaff;
   const navLinks=[
+    ...(isAdmin?[["review","Review"]]:[]),
     ...((isAdmin||isAnalyst)?[["disputes","Disputes"]]:[]),
     ["upload","Upload"],
     ...(session?[["outreach","Outreach"]]:[]),
     ...(isAdmin&&!session?.profile?.viewAs?[["metrics","Insights"]]:[]),
     ...(isInspector?[["template","Template"],["myinspections","My Inspections"]]:[]),
+    ...(session&&!isStaff&&!isInspector?[["myinspections","My Reports"]]:[]),
     ...(publicCatalog?[
       ["database",`Registry (${reports.length})`],
       ["reports","Reports"],
@@ -1652,9 +1595,9 @@ zip:p.zip||"",
         <h2 style={{fontSize:"clamp(18px,3vw,22px)",fontWeight:700,letterSpacing:"-0.02em",marginBottom:18}}>How It Works</h2>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:14}}>
           {[
-            {n:"01",t:"Drop Your Report",b:"Upload any PDF. AI reads it instantly — up to 40 pages extracted automatically."},
-            {n:"02",t:"Confirm Details",b:"We auto-fill everything found. You only fill in what's missing."},
-            {n:"03",t:"Get a Structured Review",b:"Tiered findings: deal breakers, notable issues, and minor observations separately."},
+            {n:"01",t:"Drop Your Report",b:"Upload any PDF. We read up to 40 pages and pick out the basics."},
+            {n:"02",t:"Confirm Details",b:"We fill in what we can find, like state, year built and property type. You add the rest."},
+            {n:"03",t:"Reviewed Before You See It",b:"A person on our team reviews each analysis first. Once released, you get tiered findings: deal breakers, notable issues, and minor observations separately."},
             {n:"04",t:"Ask Better Questions",b:"Use the review to see what the report covered and what to ask next."},
           ].map(s=>(
             <div key={s.n} style={card}><div style={{fontSize:22,fontWeight:800,color:C.gold,fontFamily:"monospace",opacity:0.6,marginBottom:10}}>{s.n}</div><h3 style={{fontSize:14,fontWeight:700,color:"#fff",marginBottom:6}}>{s.t}</h3><p style={{fontSize:12,color:"#666",lineHeight:1.6}}>{s.b}</p></div>
@@ -1665,7 +1608,7 @@ zip:p.zip||"",
       {/* UPLOAD */}
       {view==="upload"&&(session?<main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
         <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:6}}>Submit Inspection Report</h2>
-        <p style={{color:C.dim,fontSize:14,marginBottom:20}}>{uploadStep===0?"Drop your report — AI extracts everything automatically.":uploadStep===1?"Fill in anything we couldn't find in the report.":"Analyzing — this takes 20–40 seconds..."}</p>
+        <p style={{color:C.dim,fontSize:14,marginBottom:20}}>{uploadStep===0?"Drop your report — we read the key details automatically.":uploadStep===1?"Fill in the details below, then submit for review.":uploadStep===2?"Submitting your report...":"Your report is in the review queue."}</p>
         {PAYMENTS_ENABLED&&session?.profile?.subscription_status==="trial"&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:18,fontSize:13}}><span>🕐</span><span style={{color:C.gold}}>Trial — {trialDays} days remaining.</span><button onClick={()=>navTo("account")} style={{marginLeft:"auto",background:"none",border:"none",color:C.gold,fontSize:12,cursor:"pointer",textDecoration:"underline",fontFamily:"inherit"}}>Manage →</button></div>}
         <StepIndicator step={uploadStep}/>
 
@@ -1676,7 +1619,7 @@ zip:p.zip||"",
           >
             <input ref={fileRef} type="file" accept=".txt,.pdf,.doc,.docx" style={{display:"none"}} onChange={e=>handleFile(e.target.files[0])}/>
             {parsing?<><Spinner lg/><span style={{color:C.gold,fontSize:14,fontFamily:"monospace"}}>Reading report...</span><span style={{fontSize:12,color:C.dim}}>Extracting details automatically</span></>
-              :<><span style={{fontSize:48}}>📋</span><span style={{color:C.gold,fontSize:15,fontWeight:700}}>Drop your inspection report here</span><span style={{fontSize:13,color:C.dim}}>or tap to browse · PDF, Word, or text</span><span style={{fontSize:11,color:C.faint,marginTop:4}}>AI reads up to 40 pages · auto-extracts all details</span></>}
+              :<><span style={{fontSize:48}}>📋</span><span style={{color:C.gold,fontSize:15,fontWeight:700}}>Drop your inspection report here</span><span style={{fontSize:13,color:C.dim}}>or tap to browse · PDF, Word, or text</span><span style={{fontSize:11,color:C.faint,marginTop:4}}>Reads up to 40 pages · picks out state, year and property type</span></>}
           </div>
           <div style={{display:"flex",alignItems:"center",gap:12,margin:"18px 0"}}><div style={{flex:1,height:1,background:C.border}}/><span style={{fontSize:12,color:"#444"}}>or paste report text</span><div style={{flex:1,height:1,background:C.border}}/></div>
           <textarea style={{...inp,minHeight:120,resize:"vertical",lineHeight:1.6,fontSize:12,fontFamily:"monospace"}} placeholder="Paste the full inspection report text here..." onChange={e=>{if(e.target.value.length>50)parseReport(e.target.value,"pasted report");}}/>
@@ -1684,6 +1627,7 @@ zip:p.zip||"",
 
         {uploadStep===1&&<div style={{animation:"fadeIn 0.2s ease"}}>
           {form.fileName&&<div style={{display:"flex",alignItems:"center",gap:10,...cardSm,marginBottom:14}}><span style={{fontSize:18}}>📄</span><span style={{color:C.gold,fontSize:13,flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{form.fileName}</span><button onClick={()=>{setUploadStep(0);setForm(f=>({...f,reportText:"",fileName:""}));}} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:12,fontFamily:"inherit"}}>✕ Remove</button></div>}
+          {hints&&hintLabels(hints).length>0&&<div style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:8,...cardSm,marginBottom:14,fontSize:12,color:C.dim}}><span>Read from the report:</span>{hintLabels(hints).map(([l,v])=><span key={l} style={{...tag(C.blue),fontSize:11}}>{l} {v}</span>)}</div>}
           {Object.keys(missing).length>0&&<div style={{display:"flex",alignItems:"center",gap:10,background:"rgba(200,168,75,0.06)",border:"1px solid rgba(200,168,75,0.2)",borderRadius:8,padding:"10px 14px",marginBottom:14,fontSize:13,color:C.gold}}>⚠️ {Object.keys(missing).length} field{Object.keys(missing).length>1?"s":""} not found — please fill {Object.keys(missing).length>1?"them":"it"} in.</div>}
           <div style={card}>
             <div style={cTitle}>Inspector Details</div>
@@ -1734,16 +1678,17 @@ zip:p.zip||"",
           </div>}
           <div style={{display:"flex",gap:12,marginTop:18,flexWrap:"wrap"}}>
             <button style={bOut} onClick={()=>setUploadStep(0)}>← Start Over</button>
-            <button style={{...bGold,flex:1,justifyContent:"center",opacity:uploading?0.7:1}} onClick={handleAnalyze} disabled={uploading}>{uploading?<><Spinner/> Analyzing...</>:"Run AI Analysis →"}</button>
+            <button style={{...bGold,flex:1,justifyContent:"center",opacity:uploading?0.7:1}} onClick={handleAnalyze} disabled={uploading}>{uploading?<><Spinner/> Submitting...</>:"Submit for Review →"}</button>
           </div>
         </div>}
 
         {uploadStep===2&&<div style={{textAlign:"center",padding:"60px 0",animation:"fadeIn 0.2s ease"}}>
           <span style={{display:"block",width:44,height:44,margin:"0 auto 22px",border:"3px solid rgba(200,168,75,0.2)",borderTopColor:C.gold,borderRadius:"50%",animation:"spin 0.8s linear infinite"}}/>
-          <p style={{color:C.gold,fontFamily:"monospace",fontSize:15,marginBottom:10}}>Analyzing report with AI...</p>
-          <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Scoring balance and completeness. Categorizing deal breakers vs minor observations.</p>
-          <p style={{color:"#333",fontSize:11}}>Typically 20–40 seconds for full reports</p>
+          <p style={{color:C.gold,fontFamily:"monospace",fontSize:15,marginBottom:10}}>Submitting your report...</p>
+          <p style={{color:C.dim,fontSize:13,maxWidth:360,margin:"0 auto 8px"}}>Saving it securely and queuing it for review.</p>
+          <p style={{color:"#333",fontSize:11}}>This can take up to a minute for long reports</p>
         </div>}
+        {uploadStep===3&&<SubmittedNotice submission={submission} onAnother={()=>{setSubmission(null);setUploadStep(0);}} onMyReports={()=>{loadRegistryReports(session?.token);navTo("myinspections");}}/>}
       </main>:(
         <main style={{maxWidth:680,margin:"0 auto",padding:"24px 16px 80px"}}>
           <div style={{...card,maxWidth:480,margin:"40px auto 0",textAlign:"center"}}>
@@ -1758,9 +1703,10 @@ zip:p.zip||"",
       ))}
 
       {/* REPORT VIEW */}
-      {view==="report"&&analysisResult&&((publicCatalog||analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id)
-        ?<ReportView report={analysisResult} analysisPaused={analysisPaused} allowPdf={analysisResult.id===ownUploadId} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo(analysisResult.id===ownUploadId||analysisResult.submittedBy===session?.profile?.id?(isInspector?"myinspections":"upload"):"database")} token={session?.token}/>
-        :<main style={{maxWidth:960,margin:"0 auto"}}><ComingSoonInsights onSignIn={session?undefined:()=>setShowAuth(true)}/></main>)}
+      {view==="report"&&analysisResult&&(analysisResult.reviewStatus==="pending"
+        ?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><UnderReviewNotice report={analysisResult} onBack={()=>navTo(isStaff?"database":"myinspections")}/></main>
+        :<ReportView report={analysisResult} analysisPaused={analysisPaused} allowPdf={!isStaff&&analysisResult.reviewStatus==="complete"} onSendEmails={sendEmails} emailSending={emailSending} emailSent={emailSent} onBack={()=>navTo(isStaff?"database":"myinspections")} token={session?.token}/>)}
+
 
       {/* REGISTRY / MY INSPECTIONS */}
       {(view==="database"||view==="myinspections")&&((view==="database"&&!publicCatalog)||(view==="myinspections"&&!session)
@@ -1786,7 +1732,7 @@ zip:p.zip||"",
           {registrySearch&&<button onClick={()=>setRegistrySearch("")} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:16}}>✕</button>}
         </div>
 
-        {(view==="myinspections"?reports.filter(r=>r.submittedBy===session?.profile?.id):reports).length===0?(
+        {(view==="myinspections"?(isStaff?[]:reports):reports).length===0?(
           <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
             <div style={{fontSize:48,marginBottom:14}}>🔍</div>
             <p style={{color:C.dim,marginBottom:6}}>{view==="myinspections"?"You haven't submitted any inspections yet.":session?"No reports found. Submit the first one.":"Sign in to view all reports."}</p>
@@ -1794,10 +1740,11 @@ zip:p.zip||"",
           </div>
         ):(()=>{
           const ownOnly=view==="myinspections";
-          const src=ownOnly?reports.filter(r=>r.submittedBy===session?.profile?.id):reports;
+          // Non-staff get_reports returns only the caller's own reports.
+          const src=ownOnly?(isStaff?[]:reports):reports;
           const q=(registrySearch||"").toLowerCase();
           const filtered=q?src.filter(r=>
-            formatCityState(r).toLowerCase().includes(q)||(r.date||"").toLowerCase().includes(q)
+            formatCityState(r).toLowerCase().includes(q)||(r.date||"").toLowerCase().includes(q)||String(r.inspectionYear||"").includes(q)
           ):src;
 
           if(filtered.length===0)return(
@@ -1829,27 +1776,27 @@ zip:p.zip||"",
                     <span style={{...tag(C.blue),fontSize:11,padding:"4px 10px"}}>{propReports.length} report{propReports.length!==1?"s":""}</span>
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(300px,1fr))",gap:14}}>
-                    {propReports.map(r=>{
+                    {propReports.map((r,ri)=>{
                       const a=(r.analysis&&typeof r.analysis==="object")?r.analysis:{};
-                      const analyzed=r.status==="complete"&&(!!a.summary||(a.dealBreakers||[]).length>0||(a.notableIssues||[]).length>0||completenessFacts(a));
+                      const analyzed=r.reviewStatus==="complete"&&(!!a.summary||(a.dealBreakers||[]).length>0||(a.notableIssues||[]).length>0||completenessFacts(a));
                       return (
-                      <div key={r.id} style={{...card,position:"relative"}}>
+                      <div key={r.id||`${address}-${ri}`} style={{...card,position:"relative"}}>
                         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
                           <div style={{flex:1,minWidth:0,marginRight:10}}>
-                            <div style={{fontWeight:700,fontSize:15,color:"#fff",marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{(view==="myinspections"&&present(r.inspectorName))||reportLabel(r)}</div>
+                            <div style={{fontWeight:700,fontSize:15,color:"#fff",marginBottom:2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{reportLabel(r)}</div>
                             {locationLine(r,r.date||r.createdAt||r.created_at)&&<div style={{color:C.dim,fontSize:12}}>{locationLine(r,r.date||r.createdAt||r.created_at)}</div>}
                           </div>
                             {analyzed
                             ? <ReportCompletenessFlags analysis={a} compact/>
-                            : <span style={{...tag(C.gold),fontSize:10,fontWeight:700,padding:"4px 10px",whiteSpace:"nowrap"}}>⋯ Work in Progress</span>}
+                            : <span style={{...tag(r.reviewStatus==="rejected"?C.red:C.gold),fontSize:10,fontWeight:700,padding:"4px 10px",whiteSpace:"nowrap"}}>{r.reviewStatus==="rejected"?"Not released":"⋯ Under review"}</span>}
                         </div>
                         
                         {analyzed
                           ? (a.summary?<p style={{color:"#777",fontSize:12,lineHeight:1.6,marginBottom:10,overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical"}}>{String(a.summary).slice(0,120)}…</p>:null)
-                          : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>Analysis in progress — the review appears once it finishes.</p>}
+                          : <p style={{color:C.dim,fontSize:12,lineHeight:1.6,marginBottom:10,fontStyle:"italic"}}>{r.reviewStatus==="rejected"?"This report was not released.":"Waiting for a team review. The analysis appears here once it is released."}</p>}
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",alignItems:"center",gap:8,marginTop:4}}>
-                          <ShareToEmailButton report={r} session={session} showToast={showToast}/>
-                          <button style={{background:"none",border:"none",color:C.gold,fontSize:13,cursor:"pointer",fontWeight:600,fontFamily:"inherit",whiteSpace:"nowrap",padding:"5px 4px"}} onClick={()=>viewReport(r)}>Full Review →</button>
+                          {r.reviewStatus==="complete"&&<ShareToEmailButton report={r} session={session} showToast={showToast}/>}
+                          {r.reviewStatus!=="rejected"&&<button style={{background:"none",border:"none",color:C.gold,fontSize:13,cursor:"pointer",fontWeight:600,fontFamily:"inherit",whiteSpace:"nowrap",padding:"5px 4px"}} onClick={()=>viewReport(r)}>{r.reviewStatus==="pending"?"Status →":"Full Review →"}</button>}
                         </div>
 {(r.canFlag||r.impactedSale)&&(
                           <div style={{marginTop:10,textAlign:"center"}}>
@@ -1865,7 +1812,7 @@ zip:p.zip||"",
                           </div>
                         )}
                         
-                        {isAdmin&&r.id&&r.id.includes("-")&&(
+                        {isAdmin&&isPublicReportId(r.id)&&(
                           <button
                             title="Delete report"
                             aria-label="Delete report"
@@ -1922,7 +1869,9 @@ zip:p.zip||"",
               <button style={bOut} onClick={()=>{setView("home");setSharedToken(null);setSharedReport(null);setSharedEmailMismatch(false);window.history.replaceState({},"","/");}}>← Go Home</button>
             </div>
           </div>
-        ):sharedReport?(
+        ):sharedReport?(sharedReport.reviewStatus==="pending"?(
+          <UnderReviewNotice report={sharedReport} onBack={()=>{setView("home");setSharedToken(null);setSharedReport(null);window.history.replaceState({},"","/");}}/>
+        ):(
           <ReportView
             report={sharedReport}
             analysisPaused={false}
@@ -1933,7 +1882,7 @@ zip:p.zip||"",
             token={session?.token}
             onBack={()=>{setView("home");setSharedToken(null);setSharedReport(null);window.history.replaceState({},"","/");}}
           />
-        ):(
+        )):(
           <div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>
         )}
       </main>}
@@ -1954,7 +1903,9 @@ zip:p.zip||"",
       {PRIVACY_PAGES_ENABLED&&view==="privacy"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Privacy Policy"/></main>}
       {PRIVACY_PAGES_ENABLED&&view==="contact"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Contact and takedown"/></main>}
 {view==="metrics"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminMetricsView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
-      {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast} onChanged={()=>loadDisputes(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast} isAdmin={isAdmin}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
+      {view==="review"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="review" session={session} showToast={showToast} onChanged={()=>loadRegistryReports(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
+      {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}
+      {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast} isAdmin={isAdmin}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
       {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} serverRole={serverRole} isAdmin={isAdmin} onStatusChange={(s)=>{setSession(saveSession({...session,profile:{...session.profile,subscription_status:s}}));}} onViewAsChange={(r)=>{setSession(saveSession({...session,profile:{...session.profile,viewAs:r||null}}));showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
 
       {/* DIRECTORY */}
@@ -1983,7 +1934,7 @@ function ShareToEmailButton({report,session,showToast}){
   const [open,setOpen]=useState(false);
   const [email,setEmail]=useState("");
   const [sending,setSending]=useState(false);
-  const isSaved = report?.id && String(report.id).includes("-");
+  const isSaved = isPublicReportId(report?.id);
 
   const send=async()=>{
     if(!email||!/.+@.+\..+/.test(email)){showToast("Enter a valid email address.","error");return;}
@@ -2001,7 +1952,7 @@ function ShareToEmailButton({report,session,showToast}){
           propertyAddress:formatCityState(report)||"",
         }),
       });
-      const data=await res.json();
+      const data=await res.json().catch(()=>({}));
       if(!res.ok)throw new Error(data.error||"Failed to send.");
       showToast(`Secure link sent to ${email} ✓`);
       setEmail("");setOpen(false);
@@ -2024,53 +1975,6 @@ function ShareToEmailButton({report,session,showToast}){
             <p style={{color:C.dim,fontSize:13,marginBottom:14,lineHeight:1.6}}>We&apos;ll email a secure link. The recipient must sign in or create an InspectorTrust account to open the report.</p>
             <label style={lbl}>Recipient email</label>
             <input style={inp} type="email" placeholder="recipient@email.com" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&send()}/>
-            <button onClick={send} disabled={sending} style={{...bGold,width:"100%",justifyContent:"center",marginTop:14,opacity:sending?0.7:1}}>{sending?<><Spinner/> Sending...</>:"Send Secure Link →"}</button>
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
-
-// ── EMAIL A PARTY (account-gated link, per recipient) ────────
-function EmailPartyButton({reportId,partyLabel,defaultEmail,inspectorName,propertyAddress,session,showToast}){
-  const [open,setOpen]=useState(false);
-  const [email,setEmail]=useState("");
-  const [sending,setSending]=useState(false);
-  const valid=reportId&&String(reportId).includes("-");
-  const send=async()=>{
-    if(!email||!/.+@.+\..+/.test(email)){showToast("Enter a valid email address.","error");return;}
-    if(!session?.token){showToast("Sign in to send.","error");return;}
-    setSending(true);
-    try{
-      const res=await fetch("/api/share",{
-        method:"POST",
-        headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({action:"send",reportId,recipientEmail:email,inspectorName,propertyAddress}),
-      });
-      const data=await res.json();
-      if(!res.ok)throw new Error(data.error||"Failed to send.");
-      showToast(`Secure link sent to ${email} ✓`);
-      setOpen(false);
-    }catch(e){showToast(e.message,"error");}
-    finally{setSending(false);}
-  };
-  if(!valid)return null;
-  return (
-    <>
-      <button title={`Email report to ${partyLabel}`} aria-label={`Email report to ${partyLabel}`} onClick={()=>{setEmail(defaultEmail||"");setOpen(true);}} style={{...bGhost,padding:"8px 11px",fontSize:13,lineHeight:0}}>
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 7 10 6 10-6"/></svg>
-      </button>
-      {open&&(
-        <div style={mOv} onClick={()=>setOpen(false)}>
-          <div style={{...mBox,maxWidth:420}} onClick={e=>e.stopPropagation()}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
-              <h3 style={{fontSize:16,fontWeight:800,color:"#fff"}}>Email report to {partyLabel}</h3>
-              <button onClick={()=>setOpen(false)} style={{background:"none",border:"none",color:C.dim,fontSize:20,cursor:"pointer"}}>✕</button>
-            </div>
-            <p style={{color:C.dim,fontSize:13,marginBottom:14,lineHeight:1.6}}>We&apos;ll email a secure link. The {partyLabel.toLowerCase()} must sign in or create an InspectorTrust account to open the report.</p>
-            <label style={lbl}>{partyLabel} email</label>
-            <input style={inp} type="email" placeholder="name@email.com" value={email} onChange={e=>setEmail(e.target.value)} onKeyDown={e=>e.key==="Enter"&&send()}/>
             <button onClick={send} disabled={sending} style={{...bGold,width:"100%",justifyContent:"center",marginTop:14,opacity:sending?0.7:1}}>{sending?<><Spinner/> Sending...</>:"Send Secure Link →"}</button>
           </div>
         </div>
@@ -2289,8 +2193,8 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
       if(res.status===401){showToast("Session expired — sign in again.","error");return;}
       if(isAnalysisPaused(res,data)){showToast(data.message||ANALYSIS_PAUSED_MSG,"error");return;}
       if(!res.ok)throw new Error(data.error||data.message||"Analysis failed");
-      const nr={id:data.reportId||tplId(),inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,city:basic.city,state:basic.state,submittedBy:session?.profile?.id||null,buyerEmail:"",sellerEmail:"",realtorEmail:"",analysis:(data.analysis&&typeof data.analysis==="object")?data.analysis:{},savedToDb:data.saved,date:fmt(new Date())};
-      if(onAnalyzed)onAnalyzed(nr);
+      // analyze returns { reportPublicId, status:"needs_review" } only; the report is reviewed before anything is shown.
+      if(onAnalyzed)onAnalyzed(submissionFromResponse(data));
       try{localStorage.removeItem(AUTOSAVE_KEY);}catch{}
       setRestored(false);setLastSaved(null);
     }catch(e){showToast("Analysis failed: "+e.message,"error");}
@@ -2458,7 +2362,7 @@ function ReportPhotos({reportId,token}){
   const [state,setState]=useState({loading:true,photos:[],error:""});
   useEffect(()=>{
     let alive=true;
-    if(!reportId||!String(reportId).includes("-")){setState({loading:false,photos:[],error:""});return;}
+    if(!REPORT_PHOTOS_ENABLED||!isPublicReportId(reportId)){setState({loading:false,photos:[],error:""});return;}
     (async()=>{
       try{
         const res=await fetch("/api/template",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${token}`},body:JSON.stringify({action:"get_photos",reportId})});
@@ -2577,7 +2481,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       {analysisEmpty&&!analysisPaused&&<div style={{...card,marginBottom:18,textAlign:"center"}}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Analysis is not available for this report yet.</p></div>}
 
       <div style={{display:"flex",borderBottom:`1px solid ${C.border}`,marginBottom:18,overflowX:"auto"}}>
-        {["overview","findings","scores",...(PAYMENTS_ENABLED?["emails"]:[]),"photos"].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
+        {["overview","findings","scores",...(PAYMENTS_ENABLED?["emails"]:[]),...(REPORT_PHOTOS_ENABLED?["photos"]:[])].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
       </div>
 
       {tab==="photos"&&<ReportPhotos reportId={report.id} token={token}/>}
