@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, lazy, Suspense } from "react";
-import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED, REPORT_PHOTOS_ENABLED } from "./config";
-import { isPublicReportId, normalizeReportRow, submissionFromResponse, parseHints, hintLabels } from "./reportData.mjs";
+import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED, REPORT_PHOTOS_ENABLED, REVIEW_QUEUE_ANALYST_ENABLED } from "./config";
+import { isPublicReportId, normalizeReportRow, submissionFromResponse, parseHints, hintLabels, photoRejection } from "./reportData.mjs";
 import { formatCityState, locationGroupKey, reportLabel, present, locationLine } from "./privacyDisplay";
 
 // Staff catalog (grades/risk), review queue, rankings, and disputes. Loaded only after a
@@ -1467,7 +1467,7 @@ export default function App() {
   // off for everyone until PUBLIC_REGISTRY_ENABLED is on.
   const publicCatalog=PUBLIC_REGISTRY_ENABLED||isStaff;
   const navLinks=[
-    ...(isAdmin?[["review","Review"]]:[]),
+    ...(isAdmin||(isAnalyst&&REVIEW_QUEUE_ANALYST_ENABLED)?[["review","Review"]]:[]),
     ...((isAdmin||isAnalyst)?[["disputes","Disputes"]]:[]),
     ["upload","Upload"],
     ...(session?[["outreach","Outreach"]]:[]),
@@ -1714,8 +1714,8 @@ export default function App() {
         :<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16,flexWrap:"wrap",gap:10}}>
           <div>
-            <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>{view==="myinspections"?"My Inspections":"Inspector Registry"}</h2>
-            <p style={{color:C.dim,fontSize:14}}>{view==="myinspections"?"The inspection reports you've submitted, grouped by city and state.":"Organized by city and state. Multiple inspections in the same area are grouped together."}</p>
+            <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>{view==="myinspections"?(isInspector?"My Inspections":"My Reports"):"Inspector Registry"}</h2>
+            <p style={{color:C.dim,fontSize:14}}>{view==="myinspections"?(isInspector?"The inspection reports you've submitted, grouped by city and state.":"The reports you've submitted, grouped by city and state."):"Organized by city and state. Multiple inspections in the same area are grouped together."}</p>
           </div>
           <button onClick={()=>loadRegistryReports(session?.token)} style={bGhost}>↻ Refresh</button>
         </div>
@@ -1735,7 +1735,7 @@ export default function App() {
         {(view==="myinspections"?(isStaff?[]:reports):reports).length===0?(
           <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
             <div style={{fontSize:48,marginBottom:14}}>🔍</div>
-            <p style={{color:C.dim,marginBottom:6}}>{view==="myinspections"?"You haven't submitted any inspections yet.":session?"No reports found. Submit the first one.":"Sign in to view all reports."}</p>
+            <p style={{color:C.dim,marginBottom:6}}>{view==="myinspections"?(isInspector?"You haven't submitted any inspections yet.":"You haven't submitted any reports yet."):session?"No reports found. Submit the first one.":"Sign in to view all reports."}</p>
             <button style={{...bGold,marginTop:14}} onClick={()=>session?navTo("upload"):setShowAuth(true)}>{session?"Submit a Report":"Sign In to View"}</button>
           </div>
         ):(()=>{
@@ -1903,7 +1903,7 @@ export default function App() {
       {PRIVACY_PAGES_ENABLED&&view==="privacy"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Privacy Policy"/></main>}
       {PRIVACY_PAGES_ENABLED&&view==="contact"&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><PrivacyPagesPlaceholder title="Contact and takedown"/></main>}
 {view==="metrics"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminMetricsView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
-      {view==="review"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="review" session={session} showToast={showToast} onChanged={()=>loadRegistryReports(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
+      {view==="review"&&((isAdmin||(isAnalyst&&REVIEW_QUEUE_ANALYST_ENABLED))?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="review" session={session} showToast={showToast} onChanged={()=>loadRegistryReports(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
       {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}
       {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast} isAdmin={isAdmin}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
       {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} serverRole={serverRole} isAdmin={isAdmin} onStatusChange={(s)=>{setSession(saveSession({...session,profile:{...session.profile,subscription_status:s}}));}} onViewAsChange={(r)=>{setSession(saveSession({...session,profile:{...session.profile,viewAs:r||null}}));showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
@@ -2136,6 +2136,8 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
     setUploadingId(id);
     try{
       for(const file of files){
+        const reason=photoRejection(file);
+        if(reason){showToast(reason,"error");continue;}
         const dataUrl=await downscaleImage(file);
         const res=await fetch("/api/template",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},body:JSON.stringify({action:"upload_photo",dataUrl})});
         const data=await res.json();
@@ -2329,7 +2331,7 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
                     <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
                       <label style={{...bGhost,cursor:uploadingId===item.id?"wait":"pointer",color:C.gold,borderColor:`${C.gold}55`,fontSize:12,padding:"6px 12px"}}>
                         {uploadingId===item.id?<><Spinner/> Uploading…</>:"📷 Add photo"}
-                        <input type="file" accept="image/*" capture="environment" multiple style={{display:"none"}} disabled={uploadingId===item.id} onChange={e=>{addPhotos(item.id,e.target.files);e.target.value="";}}/>
+                        <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" multiple style={{display:"none"}} disabled={uploadingId===item.id} onChange={e=>{addPhotos(item.id,e.target.files);e.target.value="";}}/>
                       </label>
                       {(f.photos||[]).map((p,i)=>(
                         <div key={i} style={{position:"relative"}}>
@@ -2481,7 +2483,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       {analysisEmpty&&!analysisPaused&&<div style={{...card,marginBottom:18,textAlign:"center"}}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Analysis is not available for this report yet.</p></div>}
 
       <div style={{display:"flex",borderBottom:`1px solid ${C.border}`,marginBottom:18,overflowX:"auto"}}>
-        {["overview","findings","scores",...(PAYMENTS_ENABLED?["emails"]:[]),...(REPORT_PHOTOS_ENABLED?["photos"]:[])].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
+        {["overview","findings","completeness",...(PAYMENTS_ENABLED?["emails"]:[]),...(REPORT_PHOTOS_ENABLED?["photos"]:[])].map(t=><button key={t} onClick={()=>setTab(t)} style={tabB(tab===t)}>{t.charAt(0).toUpperCase()+t.slice(1)}</button>)}
       </div>
 
       {tab==="photos"&&<ReportPhotos reportId={report.id} token={token}/>}
@@ -2523,7 +2525,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
         {!a.dealBreakers?.length&&!a.notableIssues?.length&&!a.minorObservations?.length&&<div style={{...card,textAlign:"center",color:C.dim,fontSize:14}}>No structured findings available.</div>}
       </div>}
 
-      {tab==="scores"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
+      {tab==="completeness"&&<div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
         {hasCompleteness
           ? <ReportCompletenessFlags analysis={a}/>
           : <div style={card}><p style={{color:C.dim,fontSize:14,lineHeight:1.6}}>Completeness counts are not available for this report.</p></div>}
