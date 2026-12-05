@@ -23,6 +23,24 @@ const { findReport: resolveReport } = require("../server/privacy/reportRef");
 const { isAllowedPhotoPath } = require("../server/privacy/photoPath");
 const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
+const { consentCaptureEnabled } = require("../server/val/flags");
+const { parseFreeAddress, addressHash } = require("../server/val/normalize");
+
+// VAL Sharing Consent (spec v0.2 §5): explicit, default-false opt-in at upload, plus the normalized address blind
+// index used for equality matching. Written only once migration 0009 is applied (UPLOAD_SHARING_CONSENT_ENABLED or
+// VAL_ENABLED on the server); otherwise these columns are not sent at all.
+function valIngestColumns(sharingConsent, propertyAddress, now) {
+  if (!consentCaptureEnabled()) return {};
+  const consent = sharingConsent === true;
+  const p = parseFreeAddress(propertyAddress);
+  return {
+    val_sharing_consent: consent,
+    val_sharing_consent_source: consent ? "upload_checkbox" : null,
+    val_sharing_consented_at: consent ? now.toISOString() : null,
+    address_hash: p.ok ? addressHash(p.canonical) : null,
+    address_match_status: p.ok ? "confident" : "unconfirmed",
+  };
+}
 
 // P0 hotfix contract (frontend paused state): fixed copy only, no details. Nothing is stored or sent to the model.
 const AI_DISABLED_BODY = Object.freeze({
@@ -266,6 +284,7 @@ module.exports = async function handler(req, res) {
         year_built: resolvedYear || null, property_type: resolvedType || null,
         report_photos: attachedPhotos,
         status: "analyzing", review_status: "pending",
+        ...valIngestColumns(body.sharingConsent, identity.propertyAddress, now),
         quarantined_at: now.toISOString(),
         created_at: now.toISOString(),
       });
