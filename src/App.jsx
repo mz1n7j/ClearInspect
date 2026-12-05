@@ -1,5 +1,7 @@
 import { useState, useRef, useEffect, lazy, Suspense } from "react";
-import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED, REPORT_PHOTOS_ENABLED, REVIEW_QUEUE_ANALYST_ENABLED } from "./config";
+import { PAYMENTS_ENABLED, PUBLIC_REGISTRY_ENABLED, PRIVACY_PAGES_ENABLED, REPORT_PHOTOS_ENABLED, REVIEW_QUEUE_ANALYST_ENABLED, VAL_ENABLED, UPLOAD_SHARING_CONSENT_ENABLED } from "./config";
+import SharingConsentField from "./SharingConsentField";
+import { buildSharingConsent } from "./sharingConsent.mjs";
 import { isPublicReportId, normalizeReportRow, submissionFromResponse, parseHints, hintLabels, photoRejection } from "./reportData.mjs";
 import { formatCityState, locationGroupKey, reportLabel, present, locationLine } from "./privacyDisplay";
 
@@ -7,6 +9,30 @@ import { formatCityState, locationGroupKey, reportLabel, present, locationLine }
 // server-verified staff check via POST /api/auth {action:"me"}.
 const StaffViews = lazy(() => import("./staffViews"));
 const PrivacyPolicy = PRIVACY_PAGES_ENABLED ? lazy(() => import("./PrivacyPolicy")) : null;
+// Verified address lookup. VAL_ENABLED is a build-time constant (see
+// src/config.js), so with the flag off this whole block, the lazy import and
+// the valViews chunk are removed from dist/.
+const ValViews = VAL_ENABLED ? lazy(() => import("./valViews")) : null;
+// A realtor-confirmation link (?val_confirm=TOKEN) is read once, stripped from
+// the address bar and then kept in memory only.
+function captureValConfirmToken(){
+  try{
+    const u=new URL(window.location.href);
+    const t=u.searchParams.get("val_confirm");
+    if(t===null)return null;
+    u.searchParams.delete("val_confirm");
+    window.history.replaceState({},"",u.pathname+(u.search||"")+u.hash);
+    return /^[A-Za-z0-9_-]{16,200}$/.test(t)?t:null;
+  }catch{return null;}
+}
+const VAL_BOOT_TOKEN = VAL_ENABLED ? captureValConfirmToken() : null;
+// Adds the optional Sharing Consent to an upload body, only when the flag is on
+// (build-time constant, so with the flag off this is a no-op and the consent
+// code and text are removed from dist/). Never required to upload.
+function withSharingConsent(body,checked){
+  if(UPLOAD_SHARING_CONSENT_ENABLED)body.sharingConsent=buildSharingConsent(checked);
+  return body;
+}
 
 const ANALYSIS_PAUSED_MSG = "AI analysis is paused while we complete a privacy review";
 function isAnalysisPaused(res, data){
@@ -1118,8 +1144,10 @@ export default function App() {
     if(path==="/privacy"||v==="privacy")return PRIVACY_PAGES_ENABLED?"privacy":"home";
     if(path==="/contact"||v==="contact")return PRIVACY_PAGES_ENABLED?"contact":"home";
     if(v==="terms")return "terms";
+    if(VAL_ENABLED&&VAL_BOOT_TOKEN)return "val";
     return "home";
   }catch{return "home";}});
+  const [valConfirmToken,setValConfirmToken]=useState(VAL_BOOT_TOKEN);
   const [uploadStep,setUploadStep]=useState(0);
   const [reports,setReports]=useState([]);
   const [uploading,setUploading]=useState(false);
@@ -1179,6 +1207,7 @@ export default function App() {
     finally{setLookingUp(false);}
   };
   const fileRef=useRef();
+  const [shareConsent,setShareConsent]=useState(false);
   const [form,setForm]=useState({inspectorName:"",companyName:"",licenseNo:"",street:"",city:"",state:"",zip:"",inspectionDate:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",reportText:"",fileName:""});
   const [missing,setMissing]=useState({});
 
@@ -1429,7 +1458,7 @@ export default function App() {
       const res=await fetch("/api/analyze",{
         method:"POST",
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({mode:"analyze",inspectorName:form.inspectorName,companyName:form.companyName,licenseNo:form.licenseNo,propertyAddress:addr,reportText:form.reportText,yearBuilt:propertyData?.yearBuilt||hints?.yearBuilt||null,homeAge:propertyData?.homeAge||null,propertyType:propertyData?.propertyType||hints?.propertyType||null,sqft:propertyData?.sqft||null,buyerEmail:form.buyerEmail,sellerEmail:form.sellerEmail,realtorEmail:form.realtorEmail}),
+        body:JSON.stringify(withSharingConsent({mode:"analyze",inspectorName:form.inspectorName,companyName:form.companyName,licenseNo:form.licenseNo,propertyAddress:addr,reportText:form.reportText,yearBuilt:propertyData?.yearBuilt||hints?.yearBuilt||null,homeAge:propertyData?.homeAge||null,propertyType:propertyData?.propertyType||hints?.propertyType||null,sqft:propertyData?.sqft||null,buyerEmail:form.buyerEmail,sellerEmail:form.sellerEmail,realtorEmail:form.realtorEmail},shareConsent)),
       });
       const data=await res.json().catch(()=>({}));
       if(isAnalysisPaused(res,data)){
@@ -1449,6 +1478,7 @@ export default function App() {
       setSubmission(submissionFromResponse(data));
       setUploadStep(3);
       setForm({inspectorName:"",companyName:"",licenseNo:"",street:"",city:"",state:"",zip:"",buyerEmail:"",sellerEmail:"",realtorEmail:"",reportText:"",fileName:""});
+      setShareConsent(false);
       setHints(null);setPropertyData(null);
       showToast("Report submitted for review ✓");
       setTimeout(()=>loadRegistryReports(session.token),1500);
@@ -1486,6 +1516,7 @@ export default function App() {
     ...(isAdmin||(isAnalyst&&REVIEW_QUEUE_ANALYST_ENABLED)?[["review","Review"]]:[]),
     ...((isAdmin||isAnalyst)?[["disputes","Disputes"]]:[]),
     ["upload","Upload"],
+    ...(VAL_ENABLED&&session?[["val","Verified properties"]]:[]),
     ...(session?[["outreach","Outreach"]]:[]),
     ...(isAdmin&&!session?.profile?.viewAs?[["metrics","Insights"]]:[]),
     ...(isInspector?[["template","Template"],["myinspections","My Inspections"]]:[]),
@@ -1692,6 +1723,7 @@ export default function App() {
             ))}
             <p style={{color:"#333",fontSize:10,marginTop:6}}>By providing emails, you confirm consent to contact these parties (CAN-SPAM compliance).</p>
           </div>}
+          {UPLOAD_SHARING_CONSENT_ENABLED&&<SharingConsentField checked={shareConsent} onChange={setShareConsent} idPrefix="up"/>}
           <div style={{display:"flex",gap:12,marginTop:18,flexWrap:"wrap"}}>
             <button style={bOut} onClick={()=>setUploadStep(0)}>← Start Over</button>
             <button style={{...bGold,flex:1,justifyContent:"center",opacity:uploading?0.7:1}} onClick={handleAnalyze} disabled={uploading}>{uploading?<><Spinner/> Submitting...</>:"Submit for Review →"}</button>
@@ -1921,6 +1953,7 @@ export default function App() {
 {view==="metrics"&&(isAdmin?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminMetricsView session={session} showToast={showToast}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
       {view==="review"&&((isAdmin||(isAnalyst&&REVIEW_QUEUE_ANALYST_ENABLED))?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="review" session={session} showToast={showToast} onChanged={()=>loadRegistryReports(session?.token)}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Admin access required.</p></main>)}
       {view==="disputes"&&(isStaff?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><StaffViews view="disputes" session={session} showToast={showToast}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16}}>Dispute analyst access required.</p></main>)}
+      {VAL_ENABLED&&view==="val"&&(session?<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><Suspense fallback={<div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/></div>}><ValViews token={session.token} confirmToken={valConfirmToken} onConfirmDone={()=>setValConfirmToken(null)} onSessionExpired={()=>{clearSession();setSession(null);setServerRole(null);setView("home");showToast("Your session expired. Please sign in again.","error");}} onGoMyReports={()=>navTo("myinspections")}/></Suspense></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to continue.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
       {view==="outreach"&&(session?<main style={{maxWidth:1100,margin:"0 auto",padding:"24px 16px 80px"}}><AdminOutreachView session={session} showToast={showToast} isAdmin={isAdmin}/></main>:<main style={{maxWidth:960,margin:"0 auto",padding:"60px 16px",textAlign:"center"}}><p style={{color:C.dim,fontSize:16,marginBottom:20}}>Sign in to invite others and spread the word.</p><button style={bGold} onClick={()=>setShowAuth(true)}>Sign In →</button></main>)}
       {view==="account"&&session&&<main style={{maxWidth:960,margin:"0 auto",padding:"24px 16px 80px"}}><AccountPage profile={session.profile} token={session.token} showToast={showToast} serverRole={serverRole} isAdmin={isAdmin} onStatusChange={(s)=>{setSession(saveSession({...session,profile:{...session.profile,subscription_status:s}}));}} onViewAsChange={(r)=>{setSession(saveSession({...session,profile:{...session.profile,viewAs:r||null}}));showToast(r?`Now previewing as ${r}.`:"Restored admin view.");}}/></main>}
 
@@ -2040,6 +2073,7 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
   const [sections,setSections]=useState(buildTplStandard);
   const [basic,setBasic]=useState({inspectorName:"",license:"",company:"",date:new Date().toISOString().slice(0,10),street:"",city:"",state:"",zip:"",client:"",yearBuilt:"",weather:"",buyerEmail:"",sellerEmail:"",realtorEmail:""});
   const [fills,setFills]=useState({});
+  const [shareConsent,setShareConsent]=useState(false);
   const [editMode,setEditMode]=useState(false);
   const [loading,setLoading]=useState(true);
   const [saving,setSaving]=useState(false);
@@ -2129,6 +2163,7 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
   const startFresh=()=>{
     if(!window.confirm("Start a new blank inspection? Your in-progress work will be cleared. (Saved drafts are kept.)"))return;
     setFills({});
+    setShareConsent(false);
     setBasic(b=>({inspectorName:b.inspectorName,license:b.license,company:b.company,date:new Date().toISOString().slice(0,10),street:"",city:"",state:"",zip:"",client:"",yearBuilt:"",weather:"",buyerEmail:"",sellerEmail:"",realtorEmail:""}));
     try{localStorage.removeItem(AUTOSAVE_KEY);}catch{}
     setRestored(false);setLastSaved(null);setShowDrafts(false);
@@ -2206,7 +2241,7 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
     try{
       const photos=[];
       for(const sec of sections){for(const it of sec.items){const f=fills[it.id];if(f?.photos?.length){for(const p of f.photos){if(p?.path)photos.push({path:p.path,section:sec.title,item:it.label,weight:it.weight,condition:f.condition||""});}}}}
-      const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},body:JSON.stringify({mode:"analyze",inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,reportText:serialize(),yearBuilt:basic.yearBuilt||null,homeAge:basic.yearBuilt?(new Date().getFullYear()-Number(basic.yearBuilt)):null,propertyType:null,sqft:null,buyerEmail:basic.buyerEmail,sellerEmail:basic.sellerEmail,realtorEmail:basic.realtorEmail,photos})});
+      const res=await fetch("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},body:JSON.stringify(withSharingConsent({mode:"analyze",inspectorName:basic.inspectorName,companyName:basic.company,licenseNo:basic.license,propertyAddress:addr,reportText:serialize(),yearBuilt:basic.yearBuilt||null,homeAge:basic.yearBuilt?(new Date().getFullYear()-Number(basic.yearBuilt)):null,propertyType:null,sqft:null,buyerEmail:basic.buyerEmail,sellerEmail:basic.sellerEmail,realtorEmail:basic.realtorEmail,photos},shareConsent))});
       const data=await res.json().catch(()=>({}));
       if(res.status===401){showToast("Session expired — sign in again.","error");return;}
       if(isAnalysisPaused(res,data)){showToast(data.message||ANALYSIS_PAUSED_MSG,"error");return;}
@@ -2366,6 +2401,8 @@ function InspectionTemplateView({session,showToast,onAnalyzed}){
       ))}
 
       {editMode&&<button style={{...bGold,width:"100%",justifyContent:"center",marginBottom:14}} onClick={addSection}>+ Add a custom section</button>}
+
+      {UPLOAD_SHARING_CONSENT_ENABLED&&<SharingConsentField checked={shareConsent} onChange={setShareConsent} idPrefix="tpl"/>}
 
       <div style={{position:"sticky",bottom:0,background:`${C.base}f2`,backdropFilter:"blur(8px)",borderTop:`1px solid ${C.border}`,padding:"12px 0",display:"flex",gap:12,alignItems:"center",justifyContent:"space-between",flexWrap:"wrap"}}>
         <span style={{fontSize:12,color:C.dim}}>{completed} of {allItems.length} items recorded{heavyDef>0?` · ${heavyDef} heavy deficienc${heavyDef===1?"y":"ies"}`:""}</span>
