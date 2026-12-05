@@ -25,18 +25,22 @@ const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
 const { consentCaptureEnabled } = require("../server/val/flags");
 const { parseFreeAddress, addressHash } = require("../server/val/normalize");
+const { parseSharingConsent } = require("../server/val/consent");
 
 // VAL Sharing Consent (spec v0.2 §5): explicit, default-false opt-in at upload, plus the normalized address blind
 // index used for equality matching. Written only once migration 0009 is applied (UPLOAD_SHARING_CONSENT_ENABLED or
 // VAL_ENABLED on the server); otherwise these columns are not sent at all.
 function valIngestColumns(sharingConsent, propertyAddress, now) {
   if (!consentCaptureEnabled()) return {};
-  const consent = sharingConsent === true;
+  const parsed = parseSharingConsent(sharingConsent);
+  const consent = parsed.consent;
   const p = parseFreeAddress(propertyAddress);
   return {
     val_sharing_consent: consent,
     val_sharing_consent_source: consent ? "upload_checkbox" : null,
+    val_sharing_consent_version: consent ? parsed.version : null,
     val_sharing_consented_at: consent ? now.toISOString() : null,
+    val_sharing_client_consented_at: consent ? parsed.clientConsentedAt : null,
     address_hash: p.ok ? addressHash(p.canonical) : null,
     address_match_status: p.ok ? "confident" : "unconfirmed",
   };

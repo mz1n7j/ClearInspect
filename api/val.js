@@ -20,6 +20,7 @@ const { scanDeep, redactDeep } = require("../server/privacy/redact");
 const { rateLimit } = require("../server/rateLimit");
 const photoStore = require("../server/privacy/photoStore");
 const { valEnabled, consentCaptureEnabled, isEmailConfirmed } = require("../server/val/flags");
+const { parseSharingConsent } = require("../server/val/consent");
 const { isId, mint, addressKey } = require("../server/val/ids");
 const { normalizeParts, parseFreeAddress, displayOf, addressHash } = require("../server/val/normalize");
 const { client, q } = require("../server/val/sb");
@@ -34,17 +35,24 @@ const QUARANTINE_BUCKET = () => process.env.VAL_QUARANTINE_BUCKET || "val-quaran
 const PROOF_BUCKET = () => process.env.VAL_PROOF_BUCKET || "val-proofs";
 const MAX_EVIDENCE_BYTES = 10 * 1024 * 1024;
 const MAX_EVIDENCE_PER_REQUEST = 10;
+const MAX_EVIDENCE_PER_KIND = 5;
 const UPLOAD_WINDOW_MS = 10 * 60 * 1000;
 const EVIDENCE_TYPES = new Set(["application/pdf", "image/jpeg", "image/png", "image/webp"]);
 const ROLES = new Set(["owner", "buyer", "realtor"]);
-const REALTOR_LINKS = new Set(["listing_agreement", "buyer_representation", "contract", "client_authorization"]);
-// Evidence kinds a role may upload, and the kind staff must have on file before approving.
-const KINDS_BY_ROLE = {
-  owner: new Set(["ownership_proof", "authority_doc", "other"]),
-  buyer: new Set(["executed_contract", "other"]),
-  realtor: new Set(["realtor_authorization", "other"]),
+// Frontend contract (src/valData.mjs): listing | contract | client.
+const REALTOR_LINKS = new Set(["listing", "contract", "client"]);
+// Frontend kinds: proof | authority | contract | listing_evidence. Older aliases are accepted and stored as the current name.
+const KIND_ALIASES = {
+  ownership_proof: "proof", authority_doc: "authority", executed_contract: "contract",
+  realtor_authorization: "listing_evidence", listing_agreement: "listing_evidence", client_authorization: "authority",
 };
-const REQUIRED_KIND = { owner: "ownership_proof", buyer: "executed_contract", realtor: "realtor_authorization" };
+const canonKind = (k) => KIND_ALIASES[k] || k;
+const KINDS_BY_ROLE = {
+  owner: new Set(["proof", "authority"]),
+  buyer: new Set(["contract"]),
+  realtor: new Set(["contract", "listing_evidence"]),
+};
+const REQUIRED_KIND = { owner: "proof", buyer: "contract", realtor_contract: "contract" };
 const IN_FLIGHT = ["received", "needs_more_evidence"];
 const DAY = 86400000;
 const PROOF_RETENTION_DAYS = 90;
@@ -57,10 +65,10 @@ const LIMITS = {
 };
 
 const CONSUMER_READ = new Set(["request_list", "grants_list", "withhold_list"]);
-const STAFF_ACTIONS = new Set(["ops_queue", "ops_request_get", "ops_evidence_get", "ops_decide", "ops_revoke", "ops_withhold_queue",
+const STAFF_ACTIONS = new Set(["ops_queue", "ops_request_get", "ops_decide", "ops_revoke", "ops_withhold_queue",
   "ops_withhold_decide", "ops_confirm_address", "ops_display_hold", "ops_photo_candidates", "ops_photo_import", "ops_photo_upload",
   "ops_photo_preview", "ops_photo_decide", "ops_photo_queue"]);
-const ADMIN_ACTIONS = new Set(["ops_ban", "ops_unban", "ops_set_cap", "ops_access_log", "ops_proof_flag", "ops_withhold_clear"]);
+const ADMIN_ACTIONS = new Set(["ops_ban", "ops_unban", "ops_set_cap", "ops_access_log", "ops_proof_flag", "ops_withhold_clear", "ops_evidence_get"]);
 const CONSENT_ACTIONS = new Set(["consent_grant", "consent_withdraw"]);
 
 const enc = () => require("../server/privacy/crypto");
@@ -84,6 +92,8 @@ const unavailable = (res) => err(res, 403, "VAL_UNAVAILABLE");
 
 module.exports = async function handler(req, res) {
   noStorePrivate(res);
+  const _setHeader = res.setHeader.bind(res);
+  res.setHeader = (k, v) => String(k).toLowerCase() === "cache-control" ? _setHeader(k, "no-store, private") : _setHeader(k, v);
   if (cors(req, res)) return;
   const body = (req.body && typeof req.body === "object") ? req.body : {};
   const action = typeof body.action === "string" ? body.action : "";
@@ -130,8 +140,14 @@ module.exports = async function handler(req, res) {
 
     switch (action) {
       case "request_create": return await requestCreate(ctx);
+      case "evidence_upload":
       case "evidence_upload_url": return await evidenceUploadUrl(ctx);
       case "evidence_finalize": return await evidenceFinalize(ctx);
+      case "realtor_confirm_info":
+      case "realtor_confirm_lookup": return await realtorConfirmLookup(ctx);
+      case "realtor_confirm":
+      case "realtor_confirm_accept": return await realtorConfirmAccept(ctx);
+      case "realtor_confirm_revoke": return await realtorConfirmRevoke(ctx);
       case "request_list": if (!(await limit("read"))) return err(res, 429, "RATE_LIMITED"); return await requestList(ctx);
       case "grants_list": if (!(await limit("read"))) return err(res, 429, "RATE_LIMITED"); return await grantsList(ctx);
       case "val_view": return await valView(ctx);
@@ -202,12 +218,21 @@ async function requestCreate(ctx) {
   if (legalName.length < 2) return err(res, 400, "LEGAL_NAME_REQUIRED");
   const entityName = str(body.entityName, 160);
   let trecDigits = "", linkPath = null, closingDate = null;
+  let listingRef = null, clientEmail = null;
   if (role === "realtor") {
     trecDigits = digits(body.trecLicense);
     linkPath = str(body.linkPath, 40);
     // A license number alone is never enough: written authorization tied to this address is required too.
-    if (trecDigits.length < 4 || trecDigits.length > 10) return err(res, 400, "TREC_LICENSE_REQUIRED");
+    if (trecDigits.length < 4 || trecDigits.length > 16) return err(res, 400, "TREC_LICENSE_REQUIRED");
     if (!REALTOR_LINKS.has(linkPath)) return err(res, 400, "AUTHORIZATION_PATH_REQUIRED");
+    if (linkPath === "listing") {
+      listingRef = str(body.listingRef, 80);
+      if (!listingRef) return err(res, 400, "LISTING_REF_REQUIRED");
+    }
+    if (linkPath === "client") {
+      clientEmail = str(body.clientEmail, 254).toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clientEmail)) return err(res, 400, "CLIENT_EMAIL_INVALID");
+    }
   }
   if (role === "buyer" || (role === "realtor" && linkPath === "contract")) {
     if (body.closingDate != null && body.closingDate !== "") {
@@ -232,12 +257,18 @@ async function requestCreate(ctx) {
     trec_license_enc: trecDigits ? encJSON({ v: trecDigits }, reqAad(id, "trec")) : null,
     trec_license_hash: trecDigits ? enc().blindIndex(`trec|${trecDigits}`) : null,
     trec_check_result: trecDigits ? "unconfirmed" : null,
-    link_path: linkPath, closing_date: closingDate, attested_at: iso(now), status: "received",
+    link_path: linkPath, listing_ref: listingRef, closing_date: closingDate, attested_at: iso(now), status: "received",
     created_at: iso(now), updated_at: iso(now),
   };
   const saved = await db.insert("val_access_requests", row);
   if (!saved) return err(res, 500, "SAVE_FAILED");
   await logAccess(db, ctx.req, { action: "verification_submitted", accountId: user.id, addressKey: row.address_key, request: public_id });
+  if (role === "realtor" && linkPath === "client") {
+    // Constant response: never tell the realtor whether the email matched. Confirmation is emailed only
+    // when the address already has a verified client (active grant) on that account.
+    try { await maybeSendRealtorConfirm(ctx, { ...row, id, public_id }, clientEmail, hash); }
+    catch (_) { safeLog("error", "val confirm email failed", { route: ROUTE, code: "CONFIRM_EMAIL_FAILED", requestId: ctx.requestId }); }
+  }
   return send(res, 200, { requestId: public_id, status: "received" });
 }
 
@@ -246,14 +277,15 @@ async function evidenceUploadUrl(ctx) {
   if (!(await ctx.limit("evidence_upload_url"))) return err(res, 429, "RATE_LIMITED");
   const r = await myRequest(ctx, body.requestId, "id,public_id,role,status");
   if (!r || !IN_FLIGHT.includes(r.status)) return unavailable(res);
-  const kind = str(body.kind, 40), contentType = str(body.contentType, 60).toLowerCase();
-  const size = Number(body.sizeBytes);
+  const kind = canonKind(str(body.kind, 40)), contentType = str(body.contentType, 60).toLowerCase();
+  const size = Number(body.bytes != null ? body.bytes : body.sizeBytes);
   if (!KINDS_BY_ROLE[r.role].has(kind)) return err(res, 400, "EVIDENCE_KIND_INVALID");
   if (!EVIDENCE_TYPES.has(contentType)) return err(res, 415, "EVIDENCE_TYPE_NOT_ALLOWED");
   if (!Number.isInteger(size) || size < 1 || size > MAX_EVIDENCE_BYTES) return err(res, 413, "EVIDENCE_TOO_LARGE");
-  const existing = await db.get(`val_proof_documents?request_id=eq.${q(r.id)}&status=in.(awaiting_upload,stored)&select=id`);
+  const existing = await db.get(`val_proof_documents?request_id=eq.${q(r.id)}&status=in.(awaiting_upload,stored)&select=id,kind`);
   if (existing === null) return err(res, 503, "VAL_UNAVAILABLE");
   if (existing.length >= MAX_EVIDENCE_PER_REQUEST) return err(res, 409, "EVIDENCE_LIMIT_REACHED");
+  if (existing.filter((d) => d.kind === kind).length >= MAX_EVIDENCE_PER_KIND) return err(res, 409, "EVIDENCE_LIMIT_REACHED");
   const id = crypto.randomUUID(), public_id = mint("evidence", id);
   const path = `${r.public_id}/${public_id}`; // server-generated; no names or file names in paths
   const expires = new Date(now.getTime() + UPLOAD_WINDOW_MS);
@@ -271,13 +303,13 @@ async function evidenceUploadUrl(ctx) {
 async function evidenceFinalize(ctx) {
   const { body, res, db, now, user } = ctx;
   if (!(await ctx.limit("evidence_finalize"))) return err(res, 429, "RATE_LIMITED");
-  if (!isId("evidence", body.evidenceId)) return unavailable(res);
+  if (!isId("evidence", body.evidenceId) || !isId("request", body.requestId)) return unavailable(res);
   const rows = await db.get(`val_proof_documents?public_id=eq.${q(body.evidenceId)}&select=*`);
   const d = rows && rows[0];
   if (!d) return unavailable(res);
   const reqs = await db.get(`val_access_requests?id=eq.${q(d.request_id)}&account_id=eq.${q(user.id)}&select=id,public_id,status`);
   const r = reqs && reqs[0];
-  if (!r || !IN_FLIGHT.includes(r.status)) return unavailable(res);
+  if (!r || r.public_id !== body.requestId || !IN_FLIGHT.includes(r.status)) return unavailable(res);
   if (d.status === "stored") return send(res, 200, { evidenceId: d.public_id, status: "stored" });
   if (d.status !== "awaiting_upload") return unavailable(res);
   const qb = QUARANTINE_BUCKET();
@@ -362,8 +394,10 @@ async function valView(ctx) {
   }
   const addr = decJSON(g.address_enc, grantAad(g.id));
   if (!addr) return err(res, 503, "VAL_UNAVAILABLE");
+  const wm = watermarkFor(user.id, ctx.now);
+  if (!wm || !/^acct_[A-Za-z0-9_-]{22}$/.test(wm.accountRef)) return err(res, 503, "VAL_UNAVAILABLE");
   const payload = { address: { display: addr.display, line1: addr.line1, unit: addr.unit || null, city: addr.city, state: addr.state, zip5: addr.zip5 },
-    reports: out, watermark: watermarkFor(user.id, ctx.now) };
+    reports: out, watermark: wm };
   assertValPayload(payload);
   if (out.length) for (const v of out) await logAccess(db, ctx.req, { action: "view", accountId: user.id, grant: g, report: v.id });
   else await logAccess(db, ctx.req, { action: "view", accountId: user.id, grant: g });
@@ -439,8 +473,11 @@ async function consentAction(action, ctx) {
     await logAccess(db, ctx.req, { action: "consent_withdrawn", accountId: user.id, report: r.public_id });
     return send(res, 200, { ok: true, sharingConsent: false });
   }
-  if (body.attested !== true) return err(res, 400, "ATTESTATION_REQUIRED");
-  const patch = { val_sharing_consent: true, val_sharing_consent_source: "uploader_opt_in", val_sharing_consented_at: iso(now), val_sharing_withdrawn_at: null };
+  const parsed = parseSharingConsent(body.sharingConsent != null ? body.sharingConsent : body);
+  if (!parsed.consent) return err(res, 400, "ATTESTATION_REQUIRED");
+  const patch = { val_sharing_consent: true, val_sharing_consent_source: "uploader_opt_in",
+    val_sharing_consent_version: parsed.version, val_sharing_consented_at: iso(now),
+    val_sharing_client_consented_at: parsed.clientConsentedAt, val_sharing_withdrawn_at: null };
   if (!r.address_hash) Object.assign(patch, addressColumnsFor(r));
   const upd = await db.patch(`inspection_reports?id=eq.${q(r.id)}`, patch);
   if (!upd) return err(res, 500, "SAVE_FAILED");
@@ -506,7 +543,8 @@ async function staffAction(action, ctx) {
         legalName: (decJSON(r.legal_name_enc, reqAad(r.id, "legal_name")) || {}).v || null,
         entityName: (decJSON(r.entity_name_enc, reqAad(r.id, "entity_name")) || {}).v || null,
         trecLicense: (decJSON(r.trec_license_enc, reqAad(r.id, "trec")) || {}).v || null,
-        trecCheckResult: r.trec_check_result || null, linkPath: r.link_path || null, closingDate: r.closing_date || null,
+        trecCheckResult: r.trec_check_result || null, linkPath: r.link_path || null, listingRef: r.listing_ref || null, closingDate: r.closing_date || null,
+        clientConfirmation: r.link_path === "client" ? await confirmationStatus(db, r.id) : null,
         checklist: r.checklist || {}, staffMessage: r.staff_message || null,
         addressWithheld: await isWithheld(db, r.address_hash),
         account: { activeGrants: grants, cap: prof && Number.isInteger(prof.val_grant_cap) ? prof.val_grant_cap : DEFAULT_CAP, banned: !!(prof && prof.val_banned_at) },
@@ -554,13 +592,24 @@ async function staffAction(action, ctx) {
       }
       // approve
       const docs = await db.get(`val_proof_documents?request_id=eq.${q(r.id)}&status=eq.stored&select=kind`);
-      if (!docs || !docs.some((d) => d.kind === REQUIRED_KIND[r.role])) return err(res, 409, "REQUIRED_EVIDENCE_MISSING");
+      const hasKind = (k) => !!(docs && docs.some((d) => canonKind(d.kind) === k));
+      if (r.role === "owner" && !hasKind("proof")) return err(res, 409, "REQUIRED_EVIDENCE_MISSING");
+      if (r.role === "owner" && r.entity_name_enc && !hasKind("authority")) return err(res, 409, "REQUIRED_EVIDENCE_MISSING");
+      if (r.role === "buyer" && !hasKind("contract")) return err(res, 409, "REQUIRED_EVIDENCE_MISSING");
+      if (r.role === "realtor" && r.link_path === "contract" && !hasKind("contract")) return err(res, 409, "REQUIRED_EVIDENCE_MISSING");
       if (r.role === "realtor") {
         if (checklist.realtor_license_active !== "active") return err(res, 409, "TREC_LICENSE_NOT_VERIFIED");
-        if (checklist.realtor_authorization_matches_address !== "Y") return err(res, 409, "AUTHORIZATION_NOT_VERIFIED");
+        if (r.link_path === "client") {
+          const conf = await db.get(`val_realtor_confirmations?realtor_request_id=eq.${q(r.id)}&select=confirmed_at,revoked_at,expires_at`);
+          const okc = conf && conf.some((c) => c.confirmed_at && !c.revoked_at);
+          if (!okc) return err(res, 409, "CLIENT_CONFIRMATION_REQUIRED");
+        } else if (checklist.realtor_authorization_matches_address !== "Y") {
+          return err(res, 409, "AUTHORIZATION_NOT_VERIFIED");
+        }
       }
       if (r.role === "owner" && checklist.proof_consistent !== "Y") return err(res, 409, "OWNERSHIP_NOT_VERIFIED");
       if (r.role === "buyer" && checklist.buyer_contract_executed !== "Y") return err(res, 409, "CONTRACT_NOT_VERIFIED");
+      if (r.role === "realtor" && r.link_path === "contract" && checklist.buyer_contract_executed !== "Y") return err(res, 409, "CONTRACT_NOT_VERIFIED");
       if (await isWithheld(db, r.address_hash)) return err(res, 409, "ADDRESS_WITHHELD");
       const prof = await profileOf(db, r.account_id);
       if (!prof || prof.val_banned_at) return err(res, 409, "ACCOUNT_BANNED");
@@ -570,8 +619,14 @@ async function staffAction(action, ctx) {
       if (n >= cap) return err(res, 409, "VAL_CAP_REACHED");
       const dup = await db.get(`val_access_grants?account_id=eq.${q(r.account_id)}&address_hash=eq.${q(r.address_hash)}&status=eq.active&select=id`);
       if (dup && dup.length) return err(res, 409, "GRANT_EXISTS");
-      const endsAt = grantEnd(r, body.endsAt, now);
-      if (endsAt === false) return err(res, 400, "ENDS_AT_INVALID");
+      let endsAt;
+      if (r.role === "realtor" && r.link_path === "client" && (body.endsAt == null || body.endsAt === "")) {
+        const cg = r.client_account_id ? await db.get(`val_access_grants?account_id=eq.${q(r.client_account_id)}&address_hash=eq.${q(r.address_hash)}&status=eq.active&select=ends_at`) : [];
+        endsAt = (cg && cg[0] && cg[0].ends_at) ? cg[0].ends_at : null; // open-ended if the client's grant is
+      } else {
+        endsAt = grantEnd(r, body.endsAt, now);
+        if (endsAt === false) return err(res, 400, "ENDS_AT_INVALID");
+      }
       const addr = decJSON(r.address_enc, reqAad(r.id, "address"));
       if (!addr) return err(res, 503, "VAL_UNAVAILABLE");
       const gid = crypto.randomUUID(), gpub = mint("grant", gid);
@@ -815,6 +870,145 @@ async function accountFromRef(db, body) {
   return null;
 }
 
+
+// ── realtor one-click confirmation (linkPath=client) ───────────────────────────────────────────────
+const TOKEN_RX = /^[A-Za-z0-9_-]{16,200}$/;
+const tokenHash = (t) => crypto.createHash("sha256").update(String(t)).digest("hex");
+const CONFIRM_DAYS = 7;
+const CONFIRM_SITE = "https://www.inspectortrust.com";
+
+async function confirmationStatus(db, requestId) {
+  const rows = await db.get(`val_realtor_confirmations?realtor_request_id=eq.${q(requestId)}&select=confirmed_at,revoked_at,expires_at&order=created_at.desc&limit=1`);
+  const c = rows && rows[0];
+  if (!c) return { status: "not_sent" };
+  if (c.revoked_at) return { status: "revoked", at: c.revoked_at };
+  if (c.confirmed_at) return { status: "confirmed", at: c.confirmed_at };
+  if (c.expires_at && Date.parse(c.expires_at) <= Date.now()) return { status: "expired" };
+  return { status: "pending" };
+}
+
+// Look up an auth user by email via the GoTrue admin API. Returns {id, email, email_confirmed_at} or null.
+async function findAuthUserByEmail(SB, SK, email) {
+  if (!SB || !SK || !email) return null;
+  try {
+    const r = await fetch(`${SB}/auth/v1/admin/users?email=${encodeURIComponent(email)}`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+    if (!r.ok) return null;
+    const d = await r.json();
+    const users = Array.isArray(d) ? d : (d && Array.isArray(d.users) ? d.users : []);
+    const u = users.find((x) => String(x.email || "").toLowerCase() === email) || users[0];
+    return u && u.id ? u : null;
+  } catch (_) { return null; }
+}
+
+async function maybeSendRealtorConfirm(ctx, row, clientEmail, addressHash) {
+  const { db, SB, SK, now } = ctx;
+  const u = await findAuthUserByEmail(SB, SK, clientEmail);
+  if (!u || !u.email_confirmed_at) return false;
+  const grants = await db.get(`val_access_grants?account_id=eq.${q(u.id)}&address_hash=eq.${q(addressHash)}&status=eq.active&select=id,public_id,role,ends_at`);
+  const g = grants && grants[0];
+  if (!g) return false;
+  if (g.ends_at && new Date(g.ends_at) <= now) return false;
+  await db.patch(`val_access_requests?id=eq.${q(row.id)}`, { client_account_id: u.id });
+  const token = crypto.randomBytes(32).toString("base64url");
+  const expires = new Date(now.getTime() + CONFIRM_DAYS * DAY);
+  const saved = await db.insert("val_realtor_confirmations", {
+    id: crypto.randomUUID(), token_hash: tokenHash(token), realtor_request_id: row.id,
+    client_account_id: u.id, address_hash: addressHash, address_key: row.address_key,
+    expires_at: iso(expires), created_at: iso(now),
+  });
+  if (!saved) return false;
+  const sent = await sendConfirmEmail(clientEmail, token);
+  await logAccess(db, ctx.req, { action: "confirmation_emailed", accountId: u.id, addressKey: row.address_key, request: row.public_id });
+  return sent;
+}
+
+// Gated by the same config as share/auth mail: RESEND_API_KEY and EMAIL_FROM must both be set.
+// request_create always returns {status:"received"} whether or not this succeeds.
+async function sendConfirmEmail(to, token) {
+  const key = process.env.RESEND_API_KEY, from = process.env.EMAIL_FROM;
+  if (!key || !from) return false;
+  const link = `${CONFIRM_SITE}/?val_confirm=${encodeURIComponent(token)}`;
+  const text = "A realtor has asked for your confirmation so they can access verified reports for a property you already have access to. Open the link below, sign in, and confirm or decline. This link expires in 7 days. If you were not expecting this, you can ignore the email.";
+  try {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        from, to, subject: "Confirm a realtor's access to your verified property",
+        text: `${text}\n\n${link}\n`,
+        html: `<p>${text}</p><p><a href="${link}">Confirm or decline</a></p>`,
+      }),
+    });
+    return r.ok;
+  } catch (_) { return false; }
+}
+
+async function loadConfirm(ctx) {
+  const token = typeof ctx.body.token === "string" ? ctx.body.token : "";
+  if (!TOKEN_RX.test(token)) return null;
+  const rows = await ctx.db.get(`val_realtor_confirmations?token_hash=eq.${q(tokenHash(token))}&select=*`);
+  const c = rows && rows[0];
+  if (!c) return null;
+  if (c.client_account_id !== ctx.user.id) return null;
+  return c;
+}
+
+// Minimal payload: realtor display name + city only. No street, ZIP, license, or email.
+// addressDisplay is the city (e.g. "Austin, TX") so the shipped client (normalizeConfirmInfo) can render it.
+async function realtorConfirmLookup(ctx) {
+  if (!(await ctx.limit("read"))) return err(ctx.res, 429, "RATE_LIMITED");
+  const c = await loadConfirm(ctx);
+  if (!c || c.revoked_at) return unavailable(ctx.res);
+  if (!c.confirmed_at && c.expires_at && new Date(c.expires_at) <= ctx.now) return unavailable(ctx.res);
+  const reqs = await ctx.db.get(`val_access_requests?id=eq.${q(c.realtor_request_id)}&select=id,public_id,legal_name_enc,address_enc,status`);
+  const r = reqs && reqs[0];
+  if (!r) return unavailable(ctx.res);
+  const name = ((decJSON(r.legal_name_enc, reqAad(r.id, "legal_name")) || {}).v || "").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
+  const addr = decJSON(r.address_enc, reqAad(r.id, "address")) || {};
+  const city = [addr.city, addr.state].filter(Boolean).join(", ");
+  if (!city) return unavailable(ctx.res);
+  await logAccess(ctx.db, ctx.req, { action: "confirmation_looked_up", accountId: ctx.user.id, addressKey: c.address_key, request: r.public_id });
+  return send(ctx.res, 200, {
+    addressDisplay: city,
+    city: addr.city || null,
+    state: addr.state || null,
+    realtorDisplayName: name || null,
+    status: c.revoked_at ? "revoked" : c.confirmed_at ? "confirmed" : "pending",
+  });
+}
+
+async function realtorConfirmAccept(ctx) {
+  if (!(await ctx.limit("write"))) return err(ctx.res, 429, "RATE_LIMITED");
+  const c = await loadConfirm(ctx);
+  if (!c || c.revoked_at) return unavailable(ctx.res);
+  if (c.expires_at && new Date(c.expires_at) <= ctx.now && !c.confirmed_at) return unavailable(ctx.res);
+  if (!c.confirmed_at) {
+    const upd = await ctx.db.patch(`val_realtor_confirmations?id=eq.${q(c.id)}&confirmed_at=is.null&revoked_at=is.null`, { confirmed_at: iso(ctx.now) });
+    if (!upd || !upd.length) return unavailable(ctx.res);
+  }
+  const reqs = await ctx.db.get(`val_access_requests?id=eq.${q(c.realtor_request_id)}&select=public_id`);
+  await logAccess(ctx.db, ctx.req, { action: "confirmation_accepted", accountId: ctx.user.id, addressKey: c.address_key, request: reqs && reqs[0] && reqs[0].public_id });
+  return send(ctx.res, 200, { ok: true, status: "confirmed" });
+}
+
+async function realtorConfirmRevoke(ctx) {
+  if (!(await ctx.limit("write"))) return err(ctx.res, 429, "RATE_LIMITED");
+  const c = await loadConfirm(ctx);
+  // Decline (before expiry) or revoke later (even after the 7-day window, once previously confirmed).
+  if (!c || c.revoked_at) return unavailable(ctx.res);
+  if (!c.confirmed_at && c.expires_at && new Date(c.expires_at) <= ctx.now) return unavailable(ctx.res);
+  const upd = await ctx.db.patch(`val_realtor_confirmations?id=eq.${q(c.id)}&revoked_at=is.null`, { revoked_at: iso(ctx.now) });
+  if (!upd || !upd.length) return unavailable(ctx.res);
+  const grants = (await ctx.db.get(`val_access_grants?request_id=eq.${q(c.realtor_request_id)}&status=eq.active&select=*`)) || [];
+  for (const g of grants) {
+    const gone = await ctx.db.patch(`val_access_grants?id=eq.${q(g.id)}&status=eq.active`, { status: "revoked", revoked_at: iso(ctx.now), revoke_reason_code: "client_revoked" });
+    if (gone && gone.length) await logAccess(ctx.db, ctx.req, { action: "revoked", accountId: g.account_id, grant: g });
+  }
+  const reqs = await ctx.db.get(`val_access_requests?id=eq.${q(c.realtor_request_id)}&select=public_id`);
+  await logAccess(ctx.db, ctx.req, { action: "confirmation_revoked", accountId: ctx.user.id, addressKey: c.address_key, request: reqs && reqs[0] && reqs[0].public_id });
+  return send(ctx.res, 200, { ok: true, status: "revoked" });
+}
+
 // Staff checklist: codes only (anything else is dropped, so names or document text never land here).
 const CHECK_CODES = {
   account_standing: ["good", "flagged"], role_matches_evidence: ["Y", "N"], cad_match: ["match", "variation", "no_match", "not_applicable"],
@@ -843,7 +1037,7 @@ function grantEnd(r, staffEnd, now) {
   if (r.role === "buyer" || (r.role === "realtor" && r.link_path === "contract")) {
     return r.closing_date ? plus(new Date(`${r.closing_date}T23:59:59Z`), 30) : plus(now, 90);
   }
-  if (r.role === "realtor" && r.link_path === "listing_agreement") return plus(now, 30);
+  if (r.role === "realtor" && r.link_path === "listing") return plus(now, 30);
   return plus(now, 90);
 }
 
