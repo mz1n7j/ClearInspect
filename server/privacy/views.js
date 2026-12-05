@@ -46,16 +46,35 @@ function knownIdentity(row = {}, extra = {}) {
 function assignViewId(out, row, public_id, staff) {
   if (!out) return out;
   delete out.pii_enc; delete out.analysis_enc; delete out.report_text_excerpt;
-  if (staff) {
-    // Admins may receive the internal uuid (delete / photos tools). Still never return pii_enc.
-    if (row && row.id != null) out.id = row.id;
-    if (public_id) out.public_id = public_id;
-    return out;
-  }
-  // Owner, invited share, and any other non-admin view: id is the public_id. Never the uuid.
+  delete out.license_hash;
+  // Every client (including staff) uses rpt_ public ids. Endpoints resolve them server-side.
   if (public_id) { out.id = public_id; out.public_id = public_id; }
   else delete out.id;
   if (out.id && isInternalUuid(out.id)) delete out.id;
+  return out;
+}
+
+// Stable per-inspector pseudonym for staff Rankings. HMAC of the existing license_hash / blind
+// index (never the raw name or license). Omit rather than invent a hash from plaintext.
+function inspectorPublicId(row) {
+  const hash = row && row.license_hash;
+  if (!hash) return undefined;
+  if (!process.env.PUBLIC_ID_HMAC_KEY_B64) return undefined;
+  try { return require("./crypto").publicId("insp", String(hash)); } catch (_) { return undefined; }
+}
+
+function attachContractFields(out, row, ctx = {}) {
+  if (!out) return out;
+  if (row && row.status) out.status = row.status;
+  if (ctx.isOwner || ctx.staff) out.impacted_sale = !!row.impacted_sale;
+  if (ctx.staff) {
+    const insp = inspectorPublicId(row);
+    if (insp) out.inspector_public_id = insp;
+    delete out.inspector_name;
+    delete out.company_name;
+    delete out.license_no;
+    delete out.license_hash;
+  }
   return out;
 }
 
@@ -71,7 +90,7 @@ function toReportView(row, ctx = {}) {
   if (ctx.staff) {
     const out = toLegacyReportView({ ...row, public_id }, { staff: true });
     out.review_status = row.review_status || "legacy_unreviewed";
-    return assignViewId(redactDeep(out, known), row, public_id, true);
+    return attachContractFields(assignViewId(redactDeep(out, known), row, public_id, true), row, ctx);
   }
 
   const approved = isApproved(row);
@@ -92,7 +111,7 @@ function toReportView(row, ctx = {}) {
     delete out.completeness_flags;
     if (gate) out.completeness_flags = completenessFlags(toPublicAnalysis(row.analysis_data || {}));
   }
-  return assignViewId(redactDeep(out, known), row, public_id, false);
+  return attachContractFields(assignViewId(redactDeep(out, known), row, public_id, false), row, ctx);
 }
 
 function pickState(row) {
@@ -101,4 +120,4 @@ function pickState(row) {
   return s.length === 2 ? { state: s } : {};
 }
 
-module.exports = { toReportView, reportPublicId, knownIdentity, decryptRowIdentity, isApproved, MODEL_OUTPUT_KEYS };
+module.exports = { toReportView, reportPublicId, inspectorPublicId, knownIdentity, decryptRowIdentity, isApproved, MODEL_OUTPUT_KEYS };

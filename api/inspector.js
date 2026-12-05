@@ -33,15 +33,14 @@ module.exports = async function handler(req, res) {
 
   const { action } = req.body || {};
 
-  // BILLING OFF (default): paid directory registration checkout is disabled (no Stripe session).
-  if (!billingEnabled() && action === "register_checkout") return sendFreeBeta(res);
-
   try {
     // ── REGISTER / CHECKOUT ──────────────────────────────────────
     if (action === "register_checkout") {
       // Bound to a signed-in user: the session carries their id (client_reference_id + metadata.userId).
+      // Auth is checked before the free-beta short-circuit so an anonymous caller never gets a 200.
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
+      if (!billingEnabled()) return sendFreeBeta(res);
       const { name, companyName, licenseNo, city, state, phone, bio } = req.body;
       const email = user.email;
       if (!name || !licenseNo || !email) return res.status(400).json({ error: "Name, license number, and email are required." });
@@ -67,7 +66,7 @@ module.exports = async function handler(req, res) {
         "metadata[phone]": phone || "",
         "metadata[email]": email,
         "metadata[bio]": (bio || "").slice(0, 400),
-        success_url: `${SITE_URL}?inspector_registered=true`,
+        success_url: `${SITE_URL}?inspector_registered=true&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${SITE_URL}?inspector_registered=cancelled`,
       });
 

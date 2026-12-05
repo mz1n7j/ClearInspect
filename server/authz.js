@@ -45,6 +45,7 @@ async function getRole(SB, SK, userId) {
 }
 
 const isAdminRole = (role) => role === "admin";
+const isStaffRole = (role) => role === "admin" || role === "dispute_analyst";
 
 // Roles a user may pick at public signup. admin / dispute_analyst are never self-assignable.
 const SELF_SIGNUP_ROLES = ["buyer", "seller", "realtor", "inspector"];
@@ -124,7 +125,7 @@ const escHtml = (s) => String(s == null ? "" : s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 module.exports = {
-  getBearer, verifyUser, requireUser, getRole, isAdminRole,
+  getBearer, verifyUser, requireUser, getRole, isAdminRole, isStaffRole,
   SELF_SIGNUP_ROLES, safeSignupRole,
   toUserReport, toUserAnalysis, stripStaffOnly, stateFromAddress, escHtml,
   USER_REPORT_FIELDS, USER_ANALYSIS_FIELDS, STAFF_ONLY_ANALYSIS_KEYS, FORBIDDEN_USER_REPORT_KEYS,
