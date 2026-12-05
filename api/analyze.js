@@ -18,7 +18,7 @@ const { prepareForLLM } = require("../server/privacy/llm");
 const { redactDeep, scrubKnown, assertPublishable, scanDeep } = require("../server/privacy/redact");
 const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELDS } = require("../server/privacy/allowlist");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
-const { toReportView, reportPublicId, knownIdentity, isApproved } = require("../server/privacy/views");
+const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
 const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
@@ -376,8 +376,9 @@ ${clean}`, 3000, true);
     if (mode === "resend_email") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,submitted_by,created_at,review_status");
+      const report = await findReport(body.reportId, "id,submitted_by,created_at,review_status,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
+      if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (report.created_at < new Date(Date.now() - 5 * 365 * 864e5).toISOString()) return res.status(403).json({ error: "Reports older than 5 years cannot be resent." });
       const recipientType = ["buyer", "seller", "realtor"].includes(body.recipientType) ? body.recipientType : null;
@@ -389,8 +390,9 @@ ${clean}`, 3000, true);
     if (mode === "send_party_emails") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at");
+      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
+      if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (!isApproved(report)) return res.status(409).json({ error: "REPORT_PENDING_REVIEW" });
       const idn = identityOf(report);
@@ -412,7 +414,7 @@ ${clean}`, 3000, true);
       const v = await viewer();
       if (!v) return;
       const { search, filterYear, filterRisk } = body;
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,archived_at,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
       // P0 hotfix rule kept: non-staff queries never read fraud_risk / inspector_grade (staff-only).
       const cols = v.staff ? REPORT_COLS : REPORT_COLS.split(",").filter((c) => c !== "fraud_risk" && c !== "inspector_grade" && c !== "license_hash").join(",");
       let query = `inspection_reports?select=${cols}&order=created_at.desc&limit=100`;
@@ -420,13 +422,14 @@ ${clean}`, 3000, true);
       if (v.staff && /^(Low|Moderate|High)$/.test(String(filterRisk || ""))) query += `&fraud_risk=eq.${filterRisk}`; // staff-only filter
       // Individual report list: non-staff see ONLY their own reports (matches main/#1). Other users' reports,
       // even staff-approved ones, never appear here; k-gated aggregates are served separately.
-      if (!v.staff) query += `&submitted_by=eq.${encodeURIComponent(v.user.id)}`;
+      if (!v.staff) query += `&submitted_by=eq.${encodeURIComponent(v.user.id)}&archived_at=is.null`;
       const rows = await sbGet(query);
       const index = v.staff ? null : await fetchGroupIndex(sbGet);
       let reports = [];
       for (const r of rows) {
         const isOwner = r.submitted_by === v.user.id;
         if (!v.staff && !isOwner) continue; // defense in depth: own reports only
+        if (!v.staff && isArchived(r)) continue; // unpublished: hidden from every non-staff view
         const out = toReportView(r, { staff: v.staff, isOwner, index });
         if (!out) continue;
         out.can_flag = isOwner; // impacted_sale is owner-writable only
@@ -439,31 +442,35 @@ ${clean}`, 3000, true);
       return res.status(200).json({ reports, viewerRole: v.role });
     }
 
-    // ── DELETE REPORT (admin only) ───────────────────────────
+    // ── DELETE REPORT (admin only): archive / unpublish. The action name is unchanged so the
+    // frontend keeps working. Reports, photos, children and the identity vault are NEVER hard-deleted
+    // (privacy policy). Hidden from every non-staff view and from rankings. Refused under legal hold.
     if (mode === "delete_report") {
       const v = await viewer();
       if (!v) return;
       if (v.role !== "admin") return res.status(403).json({ error: "Only admins can delete reports." });
-      const report = await findReport(body.reportId, "id,public_id,report_photos");
+      const report = await findReport(body.reportId, "id,public_id,status,archived_at,legal_hold");
       if (!report) return res.status(404).json({ error: "Report not found." });
-      for (const t of ["email_sends", "report_shares", "correction_requests"]) {
-        try {
-          const cr = await fetch(`${SB}/rest/v1/${t}?report_id=eq.${encodeURIComponent(report.id)}`, { method: "DELETE", headers: { ...sbHeaders, "Prefer": "return=minimal" } });
-          if (!cr.ok) log("error", "delete child failed", { status: cr.status });
-        } catch (_) { log("error", "delete child threw"); }
-      }
-      const r = await fetch(`${SB}/rest/v1/inspection_reports?id=eq.${encodeURIComponent(report.id)}`, { method: "DELETE", headers: { ...sbHeaders, "Prefer": "return=minimal" } });
-      if (!r.ok) { log("error", "delete report failed", { status: r.status }); return sendError(res, 500, "DELETE_FAILED", requestId); }
-      await writeAudit({ SB, SK }, { actor: v.user.id, action: "report_delete", target_type: "report", target_id: reportPublicId(report) || null, request_id: requestId, item_count: 1 });
-      return res.status(200).json({ success: true });
+      if (report.legal_hold === true) return res.status(403).json({ error: "LEGAL_HOLD", code: "LEGAL_HOLD" });
+      // Fail closed if we could not read the hold flag (migration 0008 not applied).
+      if (report.legal_hold !== false) return sendError(res, 503, "LEGAL_HOLD_COLUMN_MISSING", requestId);
+      if (isArchived(report)) return res.status(200).json({ success: true, archived: true });
+      const nowIso = new Date().toISOString();
+      const ok = await sbPatch(`inspection_reports?id=eq.${encodeURIComponent(report.id)}&legal_hold=eq.false`, {
+        status: "archived", archived_at: nowIso, archived_by: v.user.id, published_at: null,
+      });
+      if (!ok) return sendError(res, 500, "ARCHIVE_FAILED", requestId);
+      await writeAudit({ SB, SK }, { actor: v.user.id, action: "report_archive", target_type: "report", target_id: reportPublicId(report) || null, request_id: requestId, item_count: 1, meta: { kind: "unpublish" } });
+      return res.status(200).json({ success: true, archived: true });
     }
 
     // ── FLAG SALE IMPACT (realtor who loaded the report, or admin) ──
     if (mode === "flag_impact") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,submitted_by");
+      const report = await findReport(body.reportId, "id,submitted_by,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
+      if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (report.submitted_by !== v.user.id) return res.status(403).json({ error: "Only the report owner can flag a sale impact." });
       const flag = !!body.impacted;
       const ok = await sbPatch(`inspection_reports?id=eq.${encodeURIComponent(report.id)}`, { impacted_sale: flag, impacted_sale_at: flag ? new Date().toISOString() : null, impacted_sale_by: flag ? v.user.id : null });

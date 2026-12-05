@@ -13,7 +13,15 @@ alter table public.disputes
   add column if not exists legal_hold_set_at timestamptz;
 create index if not exists inspection_reports_legal_hold_idx on public.inspection_reports (legal_hold) where legal_hold;
 create index if not exists disputes_legal_hold_idx on public.disputes (legal_hold) where legal_hold;
-comment on column public.inspection_reports.legal_hold is 'When true, scripts/process-deletion-request.js skips this report. Set/cleared by counsel-approved staff via SQL only.';
+comment on column public.inspection_reports.legal_hold is 'When true, scripts/process-deletion-request.js skips this report and admin delete_report (archive) is refused. Set/cleared by counsel-approved staff via SQL only.';
+
+-- ── 1b. Archive / unpublish (admin delete_report). Reports are never hard-deleted.
+alter table public.inspection_reports
+  add column if not exists archived_at timestamptz,
+  add column if not exists archived_by uuid;
+create index if not exists inspection_reports_archived_idx
+  on public.inspection_reports (archived_at) where archived_at is not null;
+comment on column public.inspection_reports.archived_at is 'Set by admin delete_report (archive/unpublish). The row, photos and identity vault are kept. Hidden from non-staff views and from rankings.';
 
 -- ── 2. Reports are no longer auto-purged: the 90-day clock is retired. Nothing reads these columns any more.
 alter table public.inspection_reports alter column purge_originals_after drop not null;
