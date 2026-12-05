@@ -9,6 +9,8 @@
 
 import { useState, useEffect } from "react";
 import { reportLabel, formatCityState, present, locationLine, formatWhen } from "./privacyDisplay";
+import { isPublicReportId } from "./reportData.mjs";
+import { DISPUTE_FILING_ENABLED } from "./config";
 
 const C = {
   gold:"#C8A84B",base:"#0e0e0e",surface:"#111111",border:"#1e1e1e",border2:"#2a2a2a",
@@ -36,27 +38,19 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
   const [reason,setReason]=useState("");
   const [requestedGrade,setRequestedGrade]=useState("");
   const [sending,setSending]=useState(false);
-  const profile=session?.profile;
   const isAdmin=role==="admin";
-  const isSaved=report?.id&&String(report.id).includes("-");
+  // Reports are identified by their public "rpt_..." id only.
+  const publicId=isPublicReportId(report?.public_id)?report.public_id:(isPublicReportId(report?.id)?report.id:null);
+  const isSaved=!!publicId;
   const grade=present(report?.analysis?.inspectorGrade||report?.analysis?.inspector_grade||report?.inspector_grade||report?.inspectorGrade);
 
-  // Normalize a license number for comparison (strip punctuation/spaces, uppercase).
-  const normLic=v=>String(v||"").replace(/[^a-z0-9]/gi,"").toUpperCase();
-  const reportLic=normLic(report?.licenseNo||report?.license_no);
-  const myLic=normLic(profile?.license_number);
-  const reportSubmitter=report?.submittedBy||report?.submitted_by||null;
-
-  // Admin: any graded report, anytime. Inspector: only a report THEY uploaded
-  // whose license number matches their own inspector license.
-  const inspectorCanDispute =
-    role==="inspector" &&
-    !!myLic && !!reportLic && myLic===reportLic &&
-    !!profile?.id && reportSubmitter===profile.id;
-
-  const canDispute = isAdmin || inspectorCanDispute;
+  // Report rows no longer carry a license number or submitter id, so ownership
+  // cannot be proven in the browser. Only admins can file from here; the server
+  // still enforces who may dispute what.
+  const canDispute = isAdmin;
   // Only on a saved report that has a grade and isn't already being disputed.
-  if(!canDispute||!isSaved||!grade||disputing)return null;
+  // Filing stays off until api/disputes.js "file" resolves rpt_ ids (see config.js).
+  if(!DISPUTE_FILING_ENABLED||!canDispute||!isSaved||!grade||disputing)return null;
 
   const submit=async()=>{
     if(!reason.trim()){showToast&&showToast("Please explain why you're disputing this grade.","error");return;}
@@ -69,9 +63,9 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
         body:JSON.stringify({
           action:"file",
-          reportId:report.id,
+          reportId:publicId,
           reason:reason.trim(),
-          inspectorName:present(report.inspectorName||report.inspector_name)||null,
+          inspectorName:null,
           propertyAddress:formatCityState(report)||null,
           grade:present(grade)||null,
           requestedGrade,
