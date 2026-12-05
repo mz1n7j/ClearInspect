@@ -83,9 +83,11 @@ test("toReportView owner and invited share never serve report_text_excerpt, pii_
     assert.ok(!/report_text_excerpt|pii_enc|Jane raw|11111111-0000-4000-8000/.test(blob), blob);
   }
   const staff = toReportView(row, { staff: true });
-  assert.strictEqual(staff.id, row.id);
+  assert.strictEqual(staff.id, row.public_id);
   assert.strictEqual(staff.public_id, row.public_id);
+  assert.ok(!isInternalUuid(staff.id));
   assert.ok(!("pii_enc" in staff) && !("report_text_excerpt" in staff));
+  assert.ok(!JSON.stringify(staff).includes(row.id));
 });
 
 test("pii_enc-only rows: identity is decrypted for redaction and never returned", () => {
