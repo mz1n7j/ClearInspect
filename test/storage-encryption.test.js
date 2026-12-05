@@ -9,7 +9,23 @@ process.env.SUPABASE_URL = "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = "svc-test";
 const { encryptBytes, decryptBytes, isEncryptedBlob, photoAad } = require("../server/privacy/crypto");
 
-const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("synthetic-jpeg-bytes-for-tests")]);
+// Minimal structurally valid 1x1 JPEG (SOI + SOF0 + SOS + EOI). Optional APP1 EXIF/GPS for P2.
+function makeJpeg({ gps = false } = {}) {
+  const sofSos = Buffer.from([
+    0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+    0x00,
+    0xff, 0xd9,
+  ]);
+  if (!gps) return Buffer.concat([Buffer.from([0xff, 0xd8]), sofSos]);
+  const exif = Buffer.from("Exif\0\0MM\0\x2aGPS GPSLatitude 37.7749 GPSLongitude -122.4194", "latin1");
+  const app1 = Buffer.alloc(4 + exif.length);
+  app1[0] = 0xff; app1[1] = 0xe1;
+  app1.writeUInt16BE(2 + exif.length, 2);
+  exif.copy(app1, 4);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app1, sofSos]);
+}
+const JPEG = makeJpeg();
 const dataUrl = (b = JPEG, t = "image/jpeg") => `data:${t};base64,${b.toString("base64")}`;
 
 test("encryptBytes/decryptBytes: round trip, magic header, AAD binding, tamper and truncation detection", () => {
@@ -182,4 +198,36 @@ test("backfill refuses to run without the key and validates bucket names", async
   const saved = process.env.PII_KEK_B64; delete process.env.PII_KEK_B64;
   try { await assert.rejects(() => backfill(bfArgs([]), quiet), /PII_KEK_B64_NOT_CONFIGURED/); } finally { process.env.PII_KEK_B64 = saved; }
   assert.throws(() => bfArgs(["--buckets", "../etc"]), /NO_BUCKETS/);
+});
+
+const { stripImageMetadata, hasMetadataMarkers } = require("../server/privacy/stripImageMeta");
+
+test("P2: stripImageMetadata removes EXIF/GPS from a tagged JPEG and upload_photo encrypts the stripped bytes", async () => {
+  const tagged = makeJpeg({ gps: true });
+  assert.ok(tagged.includes(Buffer.from("GPSLatitude")) && hasMetadataMarkers(tagged));
+  const clean = stripImageMetadata(tagged, "image/jpeg");
+  assert.ok(!clean.includes(Buffer.from("GPS")) && !clean.includes(Buffer.from("Exif")) && !clean.includes(Buffer.from("GPSLatitude")));
+  assert.ok(!hasMetadataMarkers(clean));
+  assert.ok(clean[0] === 0xff && clean[1] === 0xd8);
+
+  const store = { buckets: ["inspection-photos"], objects: {} }; const puts = [];
+  installStorage(store, { puts });
+  const res = await call({ action: "upload_photo", dataUrl: dataUrl(tagged) });
+  assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+  const stored = store.objects[`inspection-photos/${res.body.path}`].bytes;
+  const plain = decryptBytes(stored, photoAad(res.body.path));
+  assert.ok(!plain.includes(Buffer.from("GPSLatitude")) && !plain.includes(Buffer.from("Exif")));
+  assert.ok(!Buffer.from(res.body.url.split(",")[1], "base64").includes(Buffer.from("GPSLatitude")), "preview is stripped too");
+});
+
+test("get_photos with the encryption key missing returns 503, not an empty 200", async () => {
+  const store = { buckets: ["inspection-photos"], objects: {}, reports: [{ ...PUBLIC_REPORT, report_photos: [] }] };
+  installStorage(store);
+  const saved = process.env.PII_KEK_B64; delete process.env.PII_KEK_B64;
+  try {
+    const res = await call({ action: "get_photos", reportId: "66666666-0000-4000-8000-000000000006" });
+    assert.strictEqual(res.code, 503);
+    assert.notStrictEqual(res.code, 200);
+    assert.ok(!res.body || !Array.isArray(res.body.photos) || res.body.error || res.body.code === "PRIVACY_KEYS_MISSING");
+  } finally { process.env.PII_KEK_B64 = saved; }
 });
