@@ -1,10 +1,11 @@
-const { cors, sendError } = require("../server/http");
+const { cors, sendError, noStore } = require("../server/http");
 const { billingEnabled } = require("../server/billing");
 const crypto = require("crypto");
-const { safeSignupRole, requireUser, getRole } = require("../server/authz");
+const { safeSignupRole, requireUser, getRole, toPublicProfile, PUBLIC_PROFILE_FIELDS } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
   if (cors(req, res, { methods: "POST, OPTIONS" })) return;
+  noStore(res);
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -87,20 +88,26 @@ module.exports = async function handler(req, res) {
       if (!signinRes.ok) return res.status(401).json({ error: "Invalid email or password." });
       const accessToken = signinData.access_token;
       const userId = signinData.user?.id;
+      const select = PUBLIC_PROFILE_FIELDS.join(",");
       const profileRes = await fetch(
-        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=*`,
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=${select}`,
         { headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` } }
       );
       const profiles = await profileRes.json();
-      let profile = profiles[0] || null;
-      // Best-effort engagement metrics (never block login on failure)
+      const profile = toPublicProfile((Array.isArray(profiles) && profiles[0]) || null);
+      // Best-effort engagement metrics (never block login on failure). Counters stay server-side; not returned.
       if (profile && userId) {
         try {
           const nowIso = new Date().toISOString();
+          // Read-modify the counters in a second, counters-only request so the public select never fetches them.
+          const curRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=login_count,session_count`, {
+            headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` },
+          });
+          const cur = (curRes.ok ? await curRes.json() : [])[0] || {};
           await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "Prefer": "return=minimal" },
-            body: JSON.stringify({ login_count: (profile.login_count || 0) + 1, session_count: (profile.session_count || 0) + 1, last_login_at: nowIso, last_seen_at: nowIso }),
+            body: JSON.stringify({ login_count: (cur.login_count || 0) + 1, session_count: (cur.session_count || 0) + 1, last_login_at: nowIso, last_seen_at: nowIso }),
           });
         } catch (e) { console.error("login metric error:", e.message); }
       }

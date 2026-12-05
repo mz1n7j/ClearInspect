@@ -102,6 +102,18 @@ function stripStaffOnly(analysis) {
   return out;
 }
 
+// Fields the live App.jsx / DisputeComponents actually read off the sign-in profile.
+// Everything else on the profiles row (stripe_customer_id, login/session counters, last_seen, …) stays server-side.
+const PUBLIC_PROFILE_FIELDS = [
+  "id", "email", "name", "license_number",
+  "subscription_status", "trial_started_at", "inspection_count",
+  "terms_accepted_at", "terms_version",
+];
+function toPublicProfile(row) {
+  if (!row || typeof row !== "object") return null;
+  return pick(row, PUBLIC_PROFILE_FIELDS);
+}
+
 const FORBIDDEN_USER_REPORT_KEYS = [
   "inspector_name", "company_name", "license_no", "property_address", "buyer_email",
   "seller_email", "realtor_email", "report_text_excerpt", "report_photos",
@@ -116,4 +128,5 @@ module.exports = {
   SELF_SIGNUP_ROLES, safeSignupRole,
   toUserReport, toUserAnalysis, stripStaffOnly, stateFromAddress, escHtml,
   USER_REPORT_FIELDS, USER_ANALYSIS_FIELDS, STAFF_ONLY_ANALYSIS_KEYS, FORBIDDEN_USER_REPORT_KEYS,
+  PUBLIC_PROFILE_FIELDS, toPublicProfile,
 };
