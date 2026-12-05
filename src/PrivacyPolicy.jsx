@@ -346,10 +346,16 @@ function inlineChildren(text) {
     const tok = m[0];
     if (tok.startsWith("**") && tok.endsWith("**")) {
       out.push(h("strong", { key: `b-${m.index}` }, tok.slice(2, -2)));
-    } else if (tok.startsWith("https://")) {
-      out.push(h("a", { key: `u-${m.index}`, href: tok, target: "_blank", rel: "noopener noreferrer", style: { color: GOLD } }, tok));
     } else {
-      out.push(h("a", { key: `e-${m.index}`, href: `mailto:${tok}`, style: { color: GOLD } }, tok));
+      // Sentence punctuation after a URL or email is text, not part of the link.
+      const link = tok.replace(/[.,;:)]+$/, "");
+      const trailing = tok.slice(link.length);
+      if (link.startsWith("https://")) {
+        out.push(h("a", { key: `u-${m.index}`, href: link, target: "_blank", rel: "noopener noreferrer", style: { color: GOLD } }, link));
+      } else {
+        out.push(h("a", { key: `e-${m.index}`, href: `mailto:${link}`, style: { color: GOLD } }, link));
+      }
+      if (trailing) out.push(trailing);
     }
     last = m.index + tok.length;
   }
