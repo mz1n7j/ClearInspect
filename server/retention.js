@@ -7,16 +7,19 @@
 // What this job deletes (and nothing else):
 //  (1) Orphan photo objects: objects in the private photo bucket that are older than ABANDONED_UPLOAD_DAYS (90) AND
 //      are not referenced by ANY inspection_reports.report_photos entry or inspector_templates row (i.e. uploaded
-//      but never attached to a report). If the reference lookup fails the sweep is skipped (fail closed).
+//      but never attached to a report) AND are not under a legal-hold report or prefix. If the reference lookup
+//      returns a non-200, a null body, or a non-array body, the sweep is skipped (fail closed) and nothing is deleted.
 //  (2) quarantine.report_ingest rows (and their raw file in the quarantine-raw bucket) whose status is NOT
-//      'approved' and that are past purge_after / older than 90 days: failed, rejected, or abandoned
-//      (received / redacting / needs_review) ingests that never became a report.
+//      'approved', that are older than 90 days by created_at ONLY (purge_after is ignored), and that are not
+//      under legal_hold: failed, rejected, or abandoned (received / redacting / needs_review) ingests that never
+//      became a report.
 //
 // Every deletion is written to the append-only audit log (action, bucket/internal id, count; never paths or PII).
 // Idempotent. Deleting an already-deleted storage object is a no-op. Nothing is deleted unless RETENTION_ENABLED
 // is exactly "true" (api/retention.js runs this as a dry run otherwise).
 const { writeAudit } = require("./audit");
 const { safeLog } = require("./privacy/log");
+const { normalizeStoragePath, pathPrefix, parseUtc } = require("./privacy/photoPath");
 
 const ABANDONED_UPLOAD_DAYS = 90;
 // Quarantine ingests in these states never became a report and may be cleaned up. "approved" is never deleted.
@@ -28,11 +31,9 @@ const MAX_PAGES = 20;
 function photoPaths(list, bucket) {
   const out = [];
   for (const p of Array.isArray(list) ? list : []) {
-    let path = typeof p === "string" ? p : p && typeof p.path === "string" ? p.path : "";
-    const m = path.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/([^?]+)/);
-    if (m) path = m[1] === bucket ? decodeURIComponent(m[2]) : "";
-    if (path.startsWith(bucket + "/")) path = path.slice(bucket.length + 1);
-    if (path && !path.includes("..")) out.push(path);
+    const raw = typeof p === "string" ? p : p && typeof p.path === "string" ? p.path : "";
+    const n = normalizeStoragePath(raw, bucket);
+    if (n) out.push(n);
   }
   return out;
 }
@@ -41,10 +42,17 @@ function makeClient(SB, SK) {
   const H = { apikey: SK, Authorization: `Bearer ${SK}` };
   const json = async (r) => { const t = await r.text(); return t ? JSON.parse(t) : null; };
   return {
-    async get(path) { const r = await fetch(`${SB}/rest/v1/${path}`, { headers: H }); if (!r.ok) throw Object.assign(new Error("DB_READ_FAILED"), { status: r.status }); return (await json(r)) || []; },
+    // Fail closed: a non-200, a null body, or a non-array body must not be treated as "no rows"
+    // (that would make every photo look like an orphan).
+    async get(path) {
+      const r = await fetch(`${SB}/rest/v1/${path}`, { headers: H });
+      if (!r.ok) throw Object.assign(new Error("DB_READ_FAILED"), { status: r.status });
+      const body = await json(r);
+      if (!Array.isArray(body)) throw Object.assign(new Error("DB_READ_FAILED"), { status: r.status, code: "NON_ARRAY_BODY" });
+      return body;
+    },
     async patch(path, body) { const r = await fetch(`${SB}/rest/v1/${path}`, { method: "PATCH", headers: { ...H, "Content-Type": "application/json", Prefer: "return=minimal" }, body: JSON.stringify(body) }); return r.ok; },
     async rpc(fn, args) { const r = await fetch(`${SB}/rest/v1/rpc/${fn}`, { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify(args) }); if (!r.ok) throw Object.assign(new Error("RPC_FAILED"), { status: r.status }); return json(r); },
-    // Storage list: returns entries with name, id (null for folders), created_at.
     async list(bucket, prefix, offset) {
       const r = await fetch(`${SB}/storage/v1/object/list/${encodeURIComponent(bucket)}`, { method: "POST", headers: { ...H, "Content-Type": "application/json" }, body: JSON.stringify({ prefix, limit: PAGE, offset, sortBy: { column: "created_at", order: "asc" } }) });
       if (!r.ok) throw Object.assign(new Error("STORAGE_LIST_FAILED"), { status: r.status });
@@ -69,8 +77,8 @@ async function listExpiredObjects(db, bucket, cutoffMs) {
       for (const e of entries) {
         const full = prefix ? `${prefix}/${e.name}` : e.name;
         if (!e.id) { if (depth < 3) await walk(full, depth + 1); continue; } // folder
-        const created = Date.parse(e.created_at || e.updated_at || "");
-        if (Number.isFinite(created) && created <= cutoffMs) expired.push(full);
+        const created = parseUtc(e.created_at || e.updated_at || "");
+        if (Number.isFinite(created) && created <= cutoffMs) expired.push(normalizeStoragePath(full, bucket) || full);
       }
       if (entries.length < PAGE) break;
     }
@@ -79,23 +87,41 @@ async function listExpiredObjects(db, bucket, cutoffMs) {
   return expired;
 }
 
-// Every photo path referenced by a report or a saved template (paths only; never logged).
+function isHeldPath(path, heldPrefixes, bucket) {
+  const n = normalizeStoragePath(path, bucket) || path;
+  const head = pathPrefix(n, bucket);
+  return heldPrefixes.has(head) || heldPrefixes.has(n);
+}
+
+// Every photo path referenced by a report or a saved template, plus prefixes of legal-hold reports.
+// Throws if a page cannot be read as an array (R7).
 async function referencedPhotoPaths(db, bucket) {
   const refs = new Set();
+  const heldPrefixes = new Set();
   for (let page = 0; page < MAX_PAGES * 10; page++) {
-    const rows = await db.get(`inspection_reports?select=id,report_photos&order=id.asc&limit=${PAGE}&offset=${page * PAGE}`);
-    for (const r of rows) for (const p of photoPaths(r.report_photos, bucket)) refs.add(p);
+    const rows = await db.get(`inspection_reports?select=id,public_id,submitted_by,report_photos,legal_hold&order=id.asc&limit=${PAGE}&offset=${page * PAGE}`);
+    for (const r of rows) {
+      for (const p of photoPaths(r.report_photos, bucket)) refs.add(p);
+      if (r.legal_hold === true) {
+        for (const x of [r.submitted_by, r.id, r.public_id]) if (x) heldPrefixes.add(String(x));
+      }
+    }
     if (rows.length < PAGE) break;
     if (page === MAX_PAGES * 10 - 1) throw Object.assign(new Error("REFERENCE_SCAN_INCOMPLETE"), { status: 0 });
   }
-  const RX = /[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp)/gi;
+  const RX = /(?:\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp)/gi;
   for (let page = 0; page < MAX_PAGES * 10; page++) {
     const rows = await db.get(`inspector_templates?select=user_id,template&order=user_id.asc&limit=${PAGE}&offset=${page * PAGE}`);
-    for (const r of rows) for (const m of JSON.stringify(r.template || {}).match(RX) || []) refs.add(m);
+    for (const r of rows) {
+      for (const m of JSON.stringify(r.template || {}).match(RX) || []) {
+        const n = normalizeStoragePath(m, bucket);
+        if (n) refs.add(n);
+      }
+    }
     if (rows.length < PAGE) break;
     if (page === MAX_PAGES * 10 - 1) throw Object.assign(new Error("REFERENCE_SCAN_INCOMPLETE"), { status: 0 });
   }
-  return refs;
+  return { refs, heldPrefixes };
 }
 
 async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket = process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos", rawBucket = process.env.QUARANTINE_RAW_BUCKET || "quarantine-raw", runId }) {
@@ -106,10 +132,11 @@ async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket =
   const audit = (action, target_type, target_id, item_count, meta = {}) =>
     dryRun ? Promise.resolve(true) : writeAudit({ SB, SK }, { actor: null, action, target_type, target_id, request_id: runId, item_count, meta: { ...meta, run_id: runId } });
 
-  // (1) Orphan photo objects: old AND unreferenced by every report / template.
+  // (1) Orphan photo objects: old AND unreferenced AND not under a legal-hold report/prefix.
   try {
-    const referenced = await referencedPhotoPaths(db, bucket); // throws => skip the sweep entirely
-    const expired = (await listExpiredObjects(db, bucket, cutoff.getTime())).filter((p) => !referenced.has(p));
+    const { refs, heldPrefixes } = await referencedPhotoPaths(db, bucket); // throws => skip the sweep entirely
+    const expired = (await listExpiredObjects(db, bucket, cutoff.getTime()))
+      .filter((p) => !refs.has(normalizeStoragePath(p, bucket) || p) && !isHeldPath(p, heldPrefixes, bucket));
     for (let i = 0; i < expired.length; i += 100) {
       const chunk = expired.slice(i, i + 100);
       if (dryRun) { summary.abandoned_photo_objects_deleted += chunk.length; continue; }
@@ -120,13 +147,13 @@ async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket =
     }
   } catch (_) { summary.errors++; safeLog("error", "retention orphan sweep failed", { route: "/api/retention", code: "ORPHAN_SWEEP_FAILED" }); }
 
-  // (2) Abandoned / failed quarantine ingests + their raw uploads (service-role RPCs; migration 0008 filters
-  // status <> 'approved' in SQL, and rows are re-checked here so an older RPC version can never delete an approved ingest).
+  // (2) Abandoned / failed quarantine ingests older than 90 days by created_at (service-role RPCs;
+  // migration 0008 filters status, legal_hold and created_at in SQL; rows are re-checked here).
   try {
     for (let page = 0; page < MAX_PAGES; page++) {
-      const listed = (await db.rpc("retention_list_quarantine", { cutoff: cutoffIso, max_rows: PAGE })) || [];
-      if (!listed.length) break;
-      const rows = listed.filter((r) => r && typeof r.status === "string" && CLEANABLE_QUARANTINE_STATUS.has(r.status));
+      const listed = await db.rpc("retention_list_quarantine", { cutoff: cutoffIso, max_rows: PAGE });
+      if (!Array.isArray(listed) || !listed.length) break;
+      const rows = listed.filter((r) => r && typeof r.status === "string" && CLEANABLE_QUARANTINE_STATUS.has(r.status) && r.legal_hold === false);
       if (rows.length < listed.length) { summary.errors++; safeLog("error", "retention quarantine list returned ineligible rows", { route: "/api/retention", code: "QUARANTINE_FILTER_MISMATCH" }); }
       if (!rows.length) break;
       if (dryRun) { summary.quarantine_rows_deleted += rows.length; summary.raw_objects_deleted += rows.length; break; }
@@ -146,4 +173,4 @@ async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket =
   return summary;
 }
 
-module.exports = { runRetention, photoPaths, listExpiredObjects, referencedPhotoPaths, ABANDONED_UPLOAD_DAYS, CLEANABLE_QUARANTINE_STATUS };
+module.exports = { runRetention, photoPaths, listExpiredObjects, referencedPhotoPaths, isHeldPath, ABANDONED_UPLOAD_DAYS, CLEANABLE_QUARANTINE_STATUS };

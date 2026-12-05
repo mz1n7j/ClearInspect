@@ -229,3 +229,37 @@ test("the script is not an HTTP endpoint and writes no backup of removed values"
   const src = fs.readFileSync(path.join(__dirname, "../scripts/process-deletion-request.js"), "utf8");
   assert.ok(!/writeFileSync|appendFileSync|console\.log/.test(src), "no files written, no console.log of values");
 });
+
+test("S4b: re-redaction removes character-spaced and obfuscated forms of the requester's email", async () => {
+  const db = makeDb();
+  const spaced = "b u y e r . t e s t @ e x a m p l e . t e s t";
+  const atDot = "buyer.test at example dot test";
+  const dotted = "b.u.y.e.r.t.e.s.t.@.e.x.a.m.p.l.e.t.e.s.t";
+  db.inspection_reports[0].analysis_data = {
+    summary: `Contact ${spaced} or ${atDot}. Also ${dotted}. Trust stays 77.`,
+    trustScore: 77,
+  };
+  db.inspection_reports[0].analysis_enc = encryptField(JSON.stringify(db.inspection_reports[0].analysis_data), aadA(rid(1)));
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-S4B", "--execute"]);
+  assert.strictEqual(S.failures, 0);
+  const flat = JSON.stringify(db.inspection_reports[0].analysis_data);
+  assert.ok(!/buyer\.test|example\.test|b u y e r|at example dot/i.test(flat), flat);
+  assert.strictEqual(db.inspection_reports[0].analysis_data.trustScore, 77);
+});
+
+test("S4b: --email and --user-id must name the same account; a mismatch refuses and writes nothing", async () => {
+  const db = makeDb(); const before = clone(db.inspection_reports[0]);
+  installFetch(db);
+  await assert.rejects(
+    () => run(parseArgs(["--email", REQ, "--user-id", U2, "--request-ref", "DSR-MM", "--execute"]), { log() {} }),
+    (e) => e instanceof CliError && e.code === "REQUESTER_MISMATCH" && e.exit === 2
+  );
+  assert.deepStrictEqual(db.inspection_reports[0], before);
+  assert.ok(!db.calls.some((c) => c.method === "PATCH"));
+  assert.strictEqual(db.audit_log.length, 0);
+
+  // Matching pair still works.
+  const { S } = await go(db, ["--email", REQ, "--user-id", U1, "--request-ref", "DSR-OK", "--execute"]);
+  assert.strictEqual(S.requester_profile_found, true);
+  assert.ok(S.reports_deidentified >= 1);
+});
