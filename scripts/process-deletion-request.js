@@ -158,6 +158,12 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
   let profiles = [];
   if (userId) profiles = await db.get(`profiles?id=eq.${userId}&select=id,email,name&limit=1`);
   else profiles = (await db.get(`profiles?email=ilike.${encodeURIComponent(likeEscape(opts.email))}&select=id,email,name&limit=5`)).filter((p) => lc(p.email) === opts.email);
+  if (opts.email && opts.userId) {
+    // Both identifiers were given: they must name the same account, or we refuse (no writes).
+    if (profiles.length !== 1 || lc(profiles[0].email) !== opts.email || String(profiles[0].id) !== opts.userId) {
+      throw new CliError("REQUESTER_MISMATCH", 2);
+    }
+  }
   if (profiles.length === 1) {
     S.requester_profile_found = true; userId = userId || profiles[0].id;
     if (profiles[0].email) emails.add(lc(profiles[0].email));

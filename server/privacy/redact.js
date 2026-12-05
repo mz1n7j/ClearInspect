@@ -125,20 +125,66 @@ function redact(text) {
 
 // Remove exact known identity values (inspector/company/license/street/party emails/name parts) that the
 // regexes might miss. Values come from the server-side ingest context only; never logged or returned.
+
+// Obfuscated / character-spaced forms of an email so re-redaction cannot leave "j o h n @ e x a m p l e . t e s t"
+// or "john at example dot test". Bounded: one optional separator between each fixed character (linear time).
+function emailForms(email) {
+  const raw = String(email || "").trim();
+  if (raw.length < 5 || !raw.includes("@")) return [];
+  const e = raw.toLowerCase();
+  const at = e.indexOf("@");
+  const local = e.slice(0, at), domain = e.slice(at + 1);
+  if (!local || !domain) return [];
+  const spaced = (s, sep) => s.split("").join(sep);
+  return [
+    spaced(e, " "), spaced(e, "."), spaced(e, " . "),
+    `${local} at ${domain}`,
+    `${local} at ${domain.replace(/\./g, " dot ")}`,
+    `${spaced(local, " ")} at ${spaced(domain, " ")}`,
+    `${local} [at] ${domain.replace(/\./g, " [dot] ")}`,
+    `${local} (at) ${domain.replace(/\./g, " (dot) ")}`,
+  ].filter((f) => f.length >= 5);
+}
+
+function emailCharPattern(email) {
+  const e = String(email || "").trim();
+  if (e.length < 5 || !e.includes("@") || e.length > 128) return null;
+  return e.split("").map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s.]*");
+}
+
+function expandKnown(known = []) {
+  const out = [];
+  for (const v of known) {
+    out.push(v);
+    out.push(...emailForms(v));
+  }
+  return out;
+}
+
 function scrubKnown(text, known = []) {
   let s = String(text == null ? "" : text);
   const needles = [];
-  for (const v of known) {
+  const emails = [];
+  for (const v of expandKnown(known)) {
     const t = String(v || "").trim();
     if (t.length < 3) continue;
     needles.push(t);
+    if (String(v || "").includes("@") && !emails.includes(String(v).trim())) emails.push(String(v).trim());
     // Individual name / company words (>= 4 chars, not common words) so "Pat Doe" also catches "Doe".
-    for (const part of t.split(/[\s,]+/)) if (part.length >= 4 && !/^(?:inspection|inspections|services|home|homes|company|group|texas|llc|inc)$/i.test(part)) needles.push(part);
+    // Do not split emails on dots (that would push "com", "test", etc.).
+    if (!t.includes("@") && !/\bat\b/i.test(t)) {
+      for (const part of t.split(/[\s,]+/)) if (part.length >= 4 && !/^(?:inspection|inspections|services|home|homes|company|group|texas|llc|inc)$/i.test(part)) needles.push(part);
+    }
   }
   needles.sort((a, b) => b.length - a.length);
   for (const n of needles) {
     const rx = new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
     s = s.replace(rx, "[REDACTED]");
+  }
+  // Catch irregular spacing / dotting of the requester's email that the exact needles missed.
+  for (const e of emails) {
+    const pat = emailCharPattern(e);
+    if (pat) s = s.replace(new RegExp(pat, "gi"), "[REDACTED]");
   }
   return s;
 }
@@ -217,4 +263,4 @@ function assertPublishable(payload, known = []) {
 // Image metadata policy: files must be re-encoded (decode -> pixels -> new JPEG/PNG) so EXIF/XMP/IPTC/PDF info are gone.
 // Faces: run detection/blur before publish; no raw image is ever served. (Implement with sharp + a face detector; not stubbed here.)
 
-module.exports = { scan, redact, redactDeep, scrubKnown, stripEmailDrafts, containsKnown, scanDeep, assertPublishable, PATTERNS, MAX_TEXT };
+module.exports = { scan, redact, redactDeep, scrubKnown, stripEmailDrafts, containsKnown, scanDeep, assertPublishable, emailForms, expandKnown, PATTERNS, MAX_TEXT };
