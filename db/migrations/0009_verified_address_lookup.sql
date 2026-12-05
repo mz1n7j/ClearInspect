@@ -12,6 +12,8 @@ alter table public.inspection_reports
   add column if not exists val_sharing_consent boolean not null default false,  -- explicit opt-in; existing rows stay false
   add column if not exists val_sharing_consent_source text,
   add column if not exists val_sharing_consented_at timestamptz,
+  add column if not exists val_sharing_consent_version text,
+  add column if not exists val_sharing_client_consented_at timestamptz,
   add column if not exists val_sharing_withdrawn_at timestamptz,
   add column if not exists val_display_hold boolean not null default false,
   add column if not exists inspector_identity_ok boolean not null default false;
@@ -45,7 +47,9 @@ create table if not exists public.val_access_requests (
   trec_license_hash text,                                -- blindIndex('trec|'+digits); never plaintext
   trec_check_result text check (trec_check_result is null or trec_check_result in ('active','inactive','unconfirmed')),
   trec_check_at timestamptz,
-  link_path text check (link_path is null or link_path in ('listing_agreement','buyer_representation','contract','client_authorization')),
+  link_path text check (link_path is null or link_path in ('listing','contract','client')),
+  listing_ref text,
+  client_account_id uuid,
   closing_date date,
   attested_at timestamptz not null,
   status text not null default 'received'
@@ -106,7 +110,7 @@ create table if not exists public.val_proof_documents (
   id uuid primary key default gen_random_uuid(),
   public_id text not null unique,                        -- evd_
   request_id uuid not null references public.val_access_requests(id),
-  kind text not null check (kind in ('ownership_proof','executed_contract','realtor_authorization','authority_doc','other')),
+  kind text not null check (kind in ('proof','authority','contract','listing_evidence','other')),
   content_type text not null check (content_type in ('application/pdf','image/jpeg','image/png','image/webp')),
   declared_size_bytes integer not null,
   size_bytes integer,
@@ -199,6 +203,22 @@ create table if not exists public.api_rate_limits (
   primary key (bucket, key, window_start)
 );
 
+-- ── 9b. Realtor client confirmations (hashed token, 7-day expiry)
+create table if not exists public.val_realtor_confirmations (
+  id uuid primary key default gen_random_uuid(),
+  token_hash text not null unique,
+  realtor_request_id uuid not null references public.val_access_requests(id),
+  client_account_id uuid not null,
+  address_hash text not null,
+  address_key text,
+  expires_at timestamptz not null,
+  confirmed_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index if not exists val_realtor_confirmations_request_idx on public.val_realtor_confirmations (realtor_request_id);
+create index if not exists val_realtor_confirmations_client_idx on public.val_realtor_confirmations (client_account_id);
+
 -- ── 10. Lock down ────────────────────────────────────────────────────────────────────────────────────────
 alter table public.val_access_requests enable row level security;
 alter table public.val_access_grants enable row level security;
@@ -206,9 +226,10 @@ alter table public.val_proof_documents enable row level security;
 alter table public.val_treated_photos enable row level security;
 alter table public.val_address_withholds enable row level security;
 alter table public.val_access_log enable row level security;
+alter table public.val_realtor_confirmations enable row level security;
 alter table public.api_rate_limits enable row level security;
 revoke all on public.val_access_requests, public.val_access_grants, public.val_proof_documents, public.val_treated_photos,
-  public.val_address_withholds, public.val_access_log, public.api_rate_limits from anon, authenticated, public;
+  public.val_address_withholds, public.val_access_log, public.val_realtor_confirmations, public.api_rate_limits from anon, authenticated, public;
 revoke all on sequence public.val_access_log_id_seq from anon, authenticated, public;
 revoke all on function public.val_enforce_grant_cap() from public, anon, authenticated;
 

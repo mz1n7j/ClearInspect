@@ -2,7 +2,7 @@
 // Records ids and codes only: acct_/grt_/addr_/rpt_/img_/vrq_ refs, action, reviewer, coarse client info.
 const { chicagoIso, accountRef } = require("./watermark");
 
-const ACTIONS = new Set(["verification_submitted", "evidence_uploaded", "approved", "denied", "needs_more_evidence", "revoked", "expired",
+const ACTIONS = new Set(["verification_submitted", "confirmation_emailed", "confirmation_looked_up", "confirmation_accepted", "confirmation_revoked", "evidence_uploaded", "approved", "denied", "needs_more_evidence", "revoked", "expired",
   "view", "photo_view", "withhold_requested", "withhold_applied", "withhold_rejected", "withhold_cleared", "consent_given",
   "consent_withdrawn", "staff_access", "ban", "unban", "cap_changed", "grant_closed", "proof_deleted", "photo_qa"]);
 
