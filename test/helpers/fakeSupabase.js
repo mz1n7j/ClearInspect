@@ -45,6 +45,19 @@ function makeFake({ users = {}, profiles = [] } = {}) {
     const u = String(url); const m = (opts.method || "GET").toUpperCase();
     db.calls.push({ url: u, method: m });
     if (u.includes("api.stripe.com")) throw new Error("unexpected Stripe call");
+    if (u.includes("api.resend.com")) {
+      db.emails = db.emails || [];
+      let body = {};
+      try { body = JSON.parse(opts.body || "{}"); } catch (_) {}
+      db.emails.push(body);
+      return reply({ id: "email-" + db.emails.length });
+    }
+    if (u.includes("/auth/v1/admin/users")) {
+      let email = "";
+      try { email = String(new URL(u).searchParams.get("email") || "").toLowerCase(); } catch (_) {}
+      const found = Object.values(users).filter((x) => String(x.email || "").toLowerCase() === email);
+      return reply({ users: found });
+    }
     if (u.includes("/auth/v1/user")) {
       const t = String((opts.headers || {}).Authorization || "").replace(/^Bearer /, "");
       return users[t] ? reply(users[t]) : reply({}, 401);

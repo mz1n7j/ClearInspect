@@ -86,13 +86,14 @@ async function jpegWithGps(w = 640, h = 480) {
 async function grantFor(who, role = "buyer", extra = {}) {
   const r = await call(who, { action: "request_create", role, address: ADDR, legalName: "Pat Example", attested: true, ...extra });
   assert.strictEqual(r.statusCode, 200, JSON.stringify(r.body));
-  const kind = { owner: "ownership_proof", buyer: "executed_contract", realtor: "realtor_authorization" }[role];
+  const kind = { owner: "proof", buyer: "contract", realtor: "listing_evidence" }[role];
   const pdf = Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.from("synthetic proof document for tests")]);
-  const u = await call(who, { action: "evidence_upload_url", requestId: r.body.requestId, kind, contentType: "application/pdf", sizeBytes: pdf.length });
+  const u = await call(who, { action: "evidence_upload", requestId: r.body.requestId, kind, contentType: "application/pdf", bytes: pdf.length });
   assert.strictEqual(u.statusCode, 200, JSON.stringify(u.body));
+  assert.ok(u.body.uploadUrl && u.body.evidenceId && u.body.method === "PUT" && u.body.expiresAt && u.body.maxBytes);
   const key = decodeURIComponent(u.body.uploadUrl.split("/object/upload/sign/")[1].split("?")[0]);
   fake.objects.set(key, pdf); // the browser PUTs to the signed URL
-  const f = await call(who, { action: "evidence_finalize", evidenceId: u.body.evidenceId });
+  const f = await call(who, { action: "evidence_finalize", requestId: r.body.requestId, evidenceId: u.body.evidenceId });
   assert.strictEqual(f.statusCode, 200, JSON.stringify(f.body));
   const checklist = { proof_consistent: "Y", buyer_contract_executed: "Y", realtor_license_active: "active", realtor_authorization_matches_address: "Y", cad_match: "match" };
   const d = await call("analyst", { action: "ops_decide", requestId: r.body.requestId, decision: "approve", checklist });
@@ -117,8 +118,12 @@ test("flag off: every action (even unauthenticated) gets the same 404 VAL_UNAVAI
 
 test("auth: 401 without a session; EMAIL_UNCONFIRMED before any consumer action; staff actions need a staff role", async () => {
   setup();
-  assert.strictEqual((await call(null, { action: "grants_list" })).statusCode, 401);
-  assert.strictEqual((await call("bogus", { action: "grants_list" })).statusCode, 401);
+  const unauth = await call(null, { action: "grants_list" });
+  assert.strictEqual(unauth.statusCode, 401);
+  assert.strictEqual(unauth.headers["cache-control"], "no-store, private");
+  const badtok = await call("bogus", { action: "grants_list" });
+  assert.strictEqual(badtok.statusCode, 401);
+  assert.strictEqual(badtok.headers["cache-control"], "no-store, private");
   const u = await call("unconfirmed", { action: "request_create", role: "buyer", address: ADDR, legalName: "Pat Example", attested: true });
   assert.strictEqual(u.statusCode, 403); assert.strictEqual(u.body.code, "EMAIL_UNCONFIRMED");
   for (const who of ["buyer", "realtor", "owner"]) {
@@ -140,7 +145,7 @@ test("request_create: constant shape, never reads inspection_reports, encrypts n
   assert.deepStrictEqual(Object.keys(a.body), Object.keys(b.body));
   assert.ok(/^vrq_[A-Za-z0-9_-]{22}$/.test(a.body.requestId));
   assert.ok(!fake.reads.includes("inspection_reports"), "no existence lookup");
-  const r = await call("realtor", { action: "request_create", role: "realtor", address: ADDR, legalName: "Riley Agent", attested: true, trecLicense: "0654321", linkPath: "listing_agreement" });
+  const r = await call("realtor", { action: "request_create", role: "realtor", address: ADDR, legalName: "Riley Agent", attested: true, trecLicense: "0654321", linkPath: "listing", listingRef: "MLS-0001" });
   assert.strictEqual(r.statusCode, 200);
   const stored = JSON.stringify(fake.tables.val_access_requests);
   for (const plain of ["Pat Example", "Riley Agent", "0654321", "654321", "Example St", "EXAMPLE", "78701"]) assert.ok(!stored.includes(plain), `no plaintext ${plain} at rest`);
@@ -154,7 +159,7 @@ test("request_create: constant shape, never reads inspection_reports, encrypts n
 test("request_create validation: realtor needs a TREC number AND a written-authorization path; attestation; address", async () => {
   setup();
   const base = { action: "request_create", address: ADDR, legalName: "Riley Agent", attested: true };
-  assert.strictEqual((await call("realtor", { ...base, role: "realtor", linkPath: "listing_agreement" })).body.code, "TREC_LICENSE_REQUIRED");
+  assert.strictEqual((await call("realtor", { ...base, role: "realtor", linkPath: "listing", listingRef: "MLS-0001" })).body.code, "TREC_LICENSE_REQUIRED");
   assert.strictEqual((await call("realtor", { ...base, role: "realtor", trecLicense: "0654321" })).body.code, "AUTHORIZATION_PATH_REQUIRED", "license alone is not enough");
   assert.strictEqual((await call("realtor", { ...base, role: "realtor", trecLicense: "0654321", linkPath: "client_email" })).body.code, "AUTHORIZATION_PATH_REQUIRED");
   assert.strictEqual((await call("buyer", { ...base, role: "buyer", attested: "yes" })).body.code, "ATTESTATION_REQUIRED");
@@ -164,13 +169,8 @@ test("request_create validation: realtor needs a TREC number AND a written-autho
 
 test("realtor approval requires staff-verified TREC license plus an authorization document for that address", async () => {
   setup();
-  const r = await call("realtor", { action: "request_create", role: "realtor", address: ADDR, legalName: "Riley Agent", attested: true, trecLicense: "0654321", linkPath: "listing_agreement" });
-  const noDoc = await call("analyst", { action: "ops_decide", requestId: r.body.requestId, decision: "approve", checklist: { realtor_license_active: "active", realtor_authorization_matches_address: "Y" } });
-  assert.strictEqual(noDoc.body.code, "REQUIRED_EVIDENCE_MISSING");
-  const pdf = Buffer.from("%PDF-1.4\nsynthetic listing agreement");
-  const u = await call("realtor", { action: "evidence_upload_url", requestId: r.body.requestId, kind: "realtor_authorization", contentType: "application/pdf", sizeBytes: pdf.length });
-  fake.objects.set(`val-quarantine/${r.body.requestId}/${u.body.evidenceId}`, pdf);
-  assert.strictEqual((await call("realtor", { action: "evidence_finalize", evidenceId: u.body.evidenceId })).statusCode, 200);
+  const r = await call("realtor", { action: "request_create", role: "realtor", address: ADDR, legalName: "Riley Agent", attested: true, trecLicense: "0654321", linkPath: "listing", listingRef: "MLS-0001" });
+  // Listing evidence is optional (the listingRef + staff check is the authorization); TREC + address-link still required.
   const unverified = await call("analyst", { action: "ops_decide", requestId: r.body.requestId, decision: "approve", checklist: { realtor_license_active: "unconfirmed", realtor_authorization_matches_address: "Y" } });
   assert.strictEqual(unverified.body.code, "TREC_LICENSE_NOT_VERIFIED");
   const noAuth = await call("analyst", { action: "ops_decide", requestId: r.body.requestId, decision: "approve", checklist: { realtor_license_active: "active" } });
@@ -187,12 +187,12 @@ test("realtor approval requires staff-verified TREC license plus an authorizatio
 test("evidence: MIME allowlist, size cap, server path, 10-minute window, magic-byte check, encrypted restricted copy, quarantine deleted", async () => {
   setup();
   const r = await call("buyer", { action: "request_create", role: "buyer", address: ADDR, legalName: "Pat Example", attested: true });
-  const ask = (o) => call("buyer", { action: "evidence_upload_url", requestId: r.body.requestId, kind: "executed_contract", contentType: "application/pdf", sizeBytes: 1000, ...o });
+  const ask = (o) => call("buyer", { action: "evidence_upload", requestId: r.body.requestId, kind: "contract", contentType: "application/pdf", bytes: 1000, ...o });
   assert.strictEqual((await ask({ contentType: "image/svg+xml" })).statusCode, 415);
   assert.strictEqual((await ask({ contentType: "text/html" })).statusCode, 415);
-  assert.strictEqual((await ask({ sizeBytes: 10 * 1024 * 1024 + 1 })).statusCode, 413);
-  assert.strictEqual((await ask({ kind: "ownership_proof" })).body.code, "EVIDENCE_KIND_INVALID", "buyer cannot file owner proof kinds");
-  assert.strictEqual((await call("other", { action: "evidence_upload_url", requestId: r.body.requestId, kind: "executed_contract", contentType: "application/pdf", sizeBytes: 10 })).body.code, "VAL_UNAVAILABLE", "foreign request");
+  assert.strictEqual((await ask({ bytes: 10 * 1024 * 1024 + 1 })).statusCode, 413);
+  assert.strictEqual((await ask({ kind: "proof" })).body.code, "EVIDENCE_KIND_INVALID", "buyer cannot file owner proof kinds");
+  assert.strictEqual((await call("other", { action: "evidence_upload", requestId: r.body.requestId, kind: "contract", contentType: "application/pdf", bytes: 10 })).body.code, "VAL_UNAVAILABLE", "foreign request");
 
   const ok = await ask({});
   assert.strictEqual(ok.statusCode, 200);
@@ -203,7 +203,7 @@ test("evidence: MIME allowlist, size cap, server path, 10-minute window, magic-b
   // Wrong bytes for the declared type => rejected and the quarantine copy is deleted.
   const qkey = `val-quarantine/${r.body.requestId}/${ok.body.evidenceId}`;
   fake.objects.set(qkey, Buffer.from("<html>not a pdf at all</html>"));
-  const bad = await call("buyer", { action: "evidence_finalize", evidenceId: ok.body.evidenceId });
+  const bad = await call("buyer", { action: "evidence_finalize", requestId: r.body.requestId, evidenceId: ok.body.evidenceId });
   assert.strictEqual(bad.body.code, "EVIDENCE_REJECTED");
   assert.ok(!fake.objects.has(qkey));
 
@@ -212,7 +212,7 @@ test("evidence: MIME allowlist, size cap, server path, 10-minute window, magic-b
   const lkey = `val-quarantine/${r.body.requestId}/${late.body.evidenceId}`;
   fake.objects.set(lkey, Buffer.from("%PDF-1.4 synthetic"));
   fake.tables.val_proof_documents.find((d) => d.public_id === late.body.evidenceId).upload_expires_at = new Date(Date.now() - 1000).toISOString();
-  assert.strictEqual((await call("buyer", { action: "evidence_finalize", evidenceId: late.body.evidenceId })).statusCode, 410);
+  assert.strictEqual((await call("buyer", { action: "evidence_finalize", requestId: r.body.requestId, evidenceId: late.body.evidenceId })).statusCode, 410);
   assert.ok(!fake.objects.has(lkey));
 
   // Good upload => encrypted copy in val-proofs, quarantine copy gone, single use.
@@ -220,17 +220,19 @@ test("evidence: MIME allowlist, size cap, server path, 10-minute window, magic-b
   const gkey = `val-quarantine/${r.body.requestId}/${good.body.evidenceId}`;
   const pdf = Buffer.from("%PDF-1.4 synthetic contract bytes");
   fake.objects.set(gkey, pdf);
-  const fin = await call("buyer", { action: "evidence_finalize", evidenceId: good.body.evidenceId });
+  assert.strictEqual((await call("buyer", { action: "evidence_finalize", requestId: "vrq_" + "A".repeat(22), evidenceId: good.body.evidenceId })).body.code, "VAL_UNAVAILABLE");
+  const fin = await call("buyer", { action: "evidence_finalize", requestId: r.body.requestId, evidenceId: good.body.evidenceId });
   assert.deepStrictEqual(fin.body, { evidenceId: good.body.evidenceId, status: "stored" });
   assert.ok(!fake.objects.has(gkey), "quarantine copy deleted");
   const restricted = fake.objects.get(`val-proofs/${r.body.requestId}/${good.body.evidenceId}`);
   assert.ok(isEncryptedBlob(restricted) && !restricted.includes(Buffer.from("synthetic contract")));
   assert.ok(decryptBytes(restricted, `val-proofs:${r.body.requestId}/${good.body.evidenceId}`).equals(pdf));
   // Staff read is decrypted server-side and logged.
-  const sg = await call("analyst", { action: "ops_evidence_get", evidenceId: good.body.evidenceId });
+  assert.strictEqual((await call("analyst", { action: "ops_evidence_get", evidenceId: good.body.evidenceId })).body.code, "VAL_UNAVAILABLE", "proof files are admin-only");
+  const sg = await call("admin", { action: "ops_evidence_get", evidenceId: good.body.evidenceId });
   assert.ok(Buffer.from(sg.body).equals(pdf));
   assert.strictEqual(sg.headers["cache-control"], "no-store, private");
-  assert.ok(fake.tables.val_access_log.some((l) => l.action === "staff_access" && l.reviewer_id === USERS.analyst.id));
+  assert.ok(fake.tables.val_access_log.some((l) => l.action === "staff_access" && l.reviewer_id === USERS.admin.id));
 });
 
 test("val_view: unauthorized grants all get the identical generic 403; no existence distinction", async () => {
@@ -299,9 +301,9 @@ test("cap: 3 grants per account; in-flight requests count; slot frees on close; 
   assert.deepStrictEqual([fourth.statusCode, fourth.body.code], [409, "VAL_CAP_REACHED"]);
   // Approve all three.
   for (const id of ids) {
-    const u = await call("buyer", { action: "evidence_upload_url", requestId: id, kind: "executed_contract", contentType: "application/pdf", sizeBytes: 20 });
+    const u = await call("buyer", { action: "evidence_upload", requestId: id, kind: "contract", contentType: "application/pdf", bytes: 20 });
     fake.objects.set(`val-quarantine/${id}/${u.body.evidenceId}`, Buffer.from("%PDF-1.4 synthetic"));
-    await call("buyer", { action: "evidence_finalize", evidenceId: u.body.evidenceId });
+    await call("buyer", { action: "evidence_finalize", requestId: id, evidenceId: u.body.evidenceId });
     assert.strictEqual((await call("analyst", { action: "ops_decide", requestId: id, decision: "approve", checklist: { buyer_contract_executed: "Y" } })).statusCode, 200);
   }
   const list = await call("buyer", { action: "grants_list" });
@@ -403,9 +405,9 @@ test("owner withhold (free): staff verify ownership first; then every active gra
   // New requests still get the constant "received" (no signal), but staff cannot approve one at a withheld address.
   const r = await call("other", { action: "request_create", role: "buyer", address: ADDR, legalName: "Pat Example", attested: true });
   assert.deepStrictEqual(r.body.status, "received");
-  const u = await call("other", { action: "evidence_upload_url", requestId: r.body.requestId, kind: "executed_contract", contentType: "application/pdf", sizeBytes: 20 });
+  const u = await call("other", { action: "evidence_upload", requestId: r.body.requestId, kind: "contract", contentType: "application/pdf", bytes: 20 });
   fake.objects.set(`val-quarantine/${r.body.requestId}/${u.body.evidenceId}`, Buffer.from("%PDF-1.4 synthetic"));
-  await call("other", { action: "evidence_finalize", evidenceId: u.body.evidenceId });
+  await call("other", { action: "evidence_finalize", requestId: r.body.requestId, evidenceId: u.body.evidenceId });
   assert.strictEqual((await call("analyst", { action: "ops_decide", requestId: r.body.requestId, decision: "approve", checklist: { buyer_contract_executed: "Y" } })).body.code, "ADDRESS_WITHHELD");
   assert.ok(!fake.calls.some((c) => c.url.includes("stripe")), "no Stripe call anywhere in the withhold flow");
   // Admin can clear; staff reject path.
@@ -428,7 +430,13 @@ test("sharing consent: uploader-only opt-in for existing reports and withdrawal;
   assert.deepStrictEqual((await call("buyer", { action: "val_view", grantId })).body.reports, [], "existing reports stay out until opt-in");
   assert.strictEqual((await call("other", { action: "consent_grant", reportId: rep.public_id, attested: true })).body.code, "VAL_UNAVAILABLE", "only the uploader");
   assert.strictEqual((await call("uploader", { action: "consent_grant", reportId: rep.public_id })).body.code, "ATTESTATION_REQUIRED");
-  assert.deepStrictEqual((await call("uploader", { action: "consent_grant", reportId: rep.public_id, attested: true })).body, { ok: true, sharingConsent: true });
+  assert.strictEqual((await call("uploader", { action: "consent_grant", reportId: rep.public_id, sharingConsent: { shareWithVerified: false, consentVersion: "v1" } })).body.code, "ATTESTATION_REQUIRED");
+  assert.strictEqual((await call("uploader", { action: "consent_grant", reportId: rep.public_id, sharingConsent: { shareWithVerified: true, consentVersion: "v0" } })).body.code, "ATTESTATION_REQUIRED");
+  const granted = await call("uploader", { action: "consent_grant", reportId: rep.public_id, sharingConsent: { shareWithVerified: true, consentVersion: "v1", consentedAt: "2026-12-01T12:00:00.000Z" } });
+  assert.deepStrictEqual(granted.body, { ok: true, sharingConsent: true });
+  assert.strictEqual(rep.val_sharing_consent_version, "v1");
+  assert.strictEqual(rep.val_sharing_client_consented_at, "2026-12-01T12:00:00.000Z");
+  assert.ok(rep.val_sharing_consented_at && rep.val_sharing_consented_at !== "2026-12-01T12:00:00.000Z", "server time is stored as the consent timestamp");
   assert.strictEqual(rep.address_match_status, "confident");
   assert.strictEqual(rep.address_hash, HASH(), "address hash derived from the encrypted vault address");
   assert.strictEqual((await call("buyer", { action: "val_view", grantId })).body.reports.length, 1);
@@ -475,4 +483,77 @@ test("access log: admin query needs a filter, is paged, and log rows are never P
   const p = await fetch("http://sb.local/rest/v1/val_access_log?id=eq.1", { method: "PATCH", body: "{}" });
   assert.strictEqual(p.ok, false);
   assert.strictEqual((await call("analyst", { action: "ops_access_log", grantId })).statusCode, 403, "admin only");
+});
+
+test("realtor one-click client confirmation: email only on a matching grant, hashed token, lookup is city + display name, accept required before approve, later revoke ends the grant", async () => {
+  setup();
+  process.env.RESEND_API_KEY = "re_test";
+  process.env.EMAIL_FROM = "noreply@example.test";
+  try {
+    const client = await grantFor("owner", "owner");
+    fake.emails = [];
+    // No match (unknown email): still received, no email, staff cannot approve as confirmed.
+    const miss = await call("realtor", { action: "request_create", role: "realtor", address: ADDR, legalName: "Riley Agent", attested: true, trecLicense: "0654321", linkPath: "client", clientEmail: "nobody@example.test" });
+    assert.deepStrictEqual([miss.statusCode, miss.body.status], [200, "received"]);
+    assert.strictEqual((fake.emails || []).length, 0);
+    // Match: email goes to the client; request still looks the same to the realtor.
+    const filed = await call("realtor", { action: "request_create", role: "realtor", address: ADDR, legalName: "Riley Agent", attested: true, trecLicense: "0654321", linkPath: "client", clientEmail: "owner@example.test" });
+    assert.deepStrictEqual([filed.statusCode, filed.body.status, Object.keys(filed.body).sort()], [200, "received", ["requestId", "status"]]);
+    assert.strictEqual(fake.emails.length, 1);
+    assert.strictEqual(fake.emails[0].to, "owner@example.test");
+    const link = String(fake.emails[0].text || fake.emails[0].html).match(/https:\/\/www\.inspectortrust\.com\/\?val_confirm=([A-Za-z0-9_-]+)/);
+    assert.ok(link, "email contains the confirm link");
+    const token = link[1];
+    assert.ok(!JSON.stringify(fake.tables.val_realtor_confirmations).includes(token), "raw token is not stored");
+    assert.ok(fake.tables.val_access_log.some((l) => l.action === "confirmation_emailed"));
+    assert.ok(!JSON.stringify(fake.emails[0]).includes("Example St"), "email has no street address");
+
+    // Wrong account, garbage token, expired → generic unavailability.
+    assert.strictEqual((await call("buyer", { action: "realtor_confirm_info", token })).body.code, "VAL_UNAVAILABLE");
+    assert.strictEqual((await call("owner", { action: "realtor_confirm_lookup", token: "nope-token-value-xxxx" })).body.code, "VAL_UNAVAILABLE");
+
+    const info = await call("owner", { action: "realtor_confirm_info", token });
+    assert.strictEqual(info.statusCode, 200, JSON.stringify(info.body));
+    assert.strictEqual(info.body.addressDisplay, "Austin, TX");
+    assert.strictEqual(info.body.realtorDisplayName, "Riley Agent");
+    assert.ok(!JSON.stringify(info.body).includes("Example St") && !JSON.stringify(info.body).includes("78701") && !JSON.stringify(info.body).includes("0654321") && !JSON.stringify(info.body).includes("owner@"));
+    // Alias name:
+    assert.strictEqual((await call("owner", { action: "realtor_confirm_lookup", token })).body.addressDisplay, "Austin, TX");
+
+    // Staff cannot approve until the client confirms (no proof file on the client path).
+    const early = await call("analyst", { action: "ops_decide", requestId: filed.body.requestId, decision: "approve", checklist: { realtor_license_active: "active", realtor_authorization_matches_address: "Y" } });
+    assert.strictEqual(early.body.code, "CLIENT_CONFIRMATION_REQUIRED");
+
+    const accepted = await call("owner", { action: "realtor_confirm", token });
+    assert.deepStrictEqual(accepted.body, { ok: true, status: "confirmed" });
+    assert.ok(fake.tables.val_access_log.some((l) => l.action === "confirmation_accepted"));
+    // Idempotent, and the alias works:
+    assert.deepStrictEqual((await call("owner", { action: "realtor_confirm_accept", token })).body, { ok: true, status: "confirmed" });
+
+    const approved = await call("analyst", { action: "ops_decide", requestId: filed.body.requestId, decision: "approve", checklist: { realtor_license_active: "active" } });
+    assert.strictEqual(approved.statusCode, 200, JSON.stringify(approved.body));
+    const grantId = approved.body.grantId;
+    assert.strictEqual((await call("realtor", { action: "val_view", grantId })).statusCode, 200);
+
+    // Later revoke (same token) ends the realtor grant.
+    const rev = await call("owner", { action: "realtor_confirm_revoke", token });
+    assert.deepStrictEqual(rev.body, { ok: true, status: "revoked" });
+    assert.strictEqual(fake.tables.val_access_grants.find((g) => g.public_id === grantId).status, "revoked");
+    assert.strictEqual(fake.tables.val_access_grants.find((g) => g.public_id === grantId).revoke_reason_code, "client_revoked");
+    assert.strictEqual((await call("realtor", { action: "val_view", grantId })).body.code, "VAL_UNAVAILABLE");
+    assert.ok(fake.tables.val_access_log.some((l) => l.action === "confirmation_revoked"));
+  } finally {
+    delete process.env.RESEND_API_KEY;
+    delete process.env.EMAIL_FROM;
+  }
+});
+
+test("evidence_upload_url is an alias of evidence_upload, and a filename is never required or stored", async () => {
+  setup();
+  const r = await call("buyer", { action: "request_create", role: "buyer", address: ADDR, legalName: "Pat Example", attested: true });
+  const u = await call("buyer", { action: "evidence_upload_url", requestId: r.body.requestId, kind: "contract", contentType: "application/pdf", bytes: 20, filename: "Pat-contract.pdf" });
+  assert.strictEqual(u.statusCode, 200);
+  assert.ok(/^evd_/.test(u.body.evidenceId) && u.body.uploadUrl);
+  const stored = JSON.stringify(fake.tables.val_proof_documents);
+  assert.ok(!stored.includes("Pat-contract") && !stored.includes(".pdf"));
 });

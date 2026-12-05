@@ -46,7 +46,7 @@ test("grant end dates by role", () => {
   assert.strictEqual(grantEnd({ role: "owner" }, null, now), null);
   assert.strictEqual(grantEnd({ role: "buyer", closing_date: "2027-01-15" }, null, now), "2027-02-14T23:59:59.000Z");
   assert.strictEqual(grantEnd({ role: "buyer" }, null, now), "2027-03-01T12:00:00.000Z");
-  assert.strictEqual(grantEnd({ role: "realtor", link_path: "listing_agreement" }, null, now), "2026-12-31T12:00:00.000Z");
+  assert.strictEqual(grantEnd({ role: "realtor", link_path: "listing" }, null, now), "2026-12-31T12:00:00.000Z");
   assert.strictEqual(grantEnd({ role: "realtor", link_path: "contract", closing_date: "2027-01-15" }, null, now), "2027-02-14T23:59:59.000Z");
   assert.strictEqual(grantEnd({ role: "buyer" }, "2020-01-01", now), false, "past end rejected");
   assert.strictEqual(grantEnd({ role: "buyer" }, "2029-01-01", now), false, "more than a year rejected");
@@ -162,12 +162,17 @@ test("analyze ingest: sharingConsent defaults to false, and VAL columns are not 
     await run({});
     await run({ sharingConsent: "true" });
     await run({ sharingConsent: true });
-    const [, omitted, stringy, yes] = fake.tables.inspection_reports;
-    assert.deepStrictEqual([omitted.val_sharing_consent, stringy.val_sharing_consent, yes.val_sharing_consent], [false, false, true], "only boolean true opts in");
-    assert.strictEqual(yes.val_sharing_consent_source, "upload_checkbox");
-    assert.strictEqual(yes.address_match_status, "confident");
-    assert.ok(/^[0-9a-f]{64}$/.test(yes.address_hash));
-    assert.ok(!JSON.stringify(yes).includes("Example St"), "no plaintext address");
+    await run({ sharingConsent: { shareWithVerified: true, consentVersion: "v1", consentedAt: "2026-11-01T00:00:00.000Z" } });
+    await run({ sharingConsent: { shareWithVerified: false, consentVersion: "v1" } });
+    const [, omitted, stringy, yesBool, yesObj, noObj] = fake.tables.inspection_reports;
+    assert.deepStrictEqual([omitted.val_sharing_consent, stringy.val_sharing_consent, yesBool.val_sharing_consent, yesObj.val_sharing_consent, noObj.val_sharing_consent], [false, false, true, true, false], "only boolean true or the v1 object opts in");
+    assert.strictEqual(yesBool.val_sharing_consent_source, "upload_checkbox");
+    assert.strictEqual(yesObj.val_sharing_consent_version, "v1");
+    assert.strictEqual(yesObj.val_sharing_client_consented_at, "2026-11-01T00:00:00.000Z");
+    assert.ok(yesObj.val_sharing_consented_at !== "2026-11-01T00:00:00.000Z", "server timestamp is used");
+    assert.strictEqual(yesBool.address_match_status, "confident");
+    assert.ok(/^[0-9a-f]{64}$/.test(yesBool.address_hash));
+    assert.ok(!JSON.stringify(yesBool).includes("Example St"), "no plaintext address");
   } finally { delete process.env.AI_ANALYSIS_ENABLED; delete process.env.UPLOAD_SHARING_CONSENT_ENABLED; }
 });
 
@@ -202,4 +207,37 @@ test("no withhold-fee remnants anywhere in VAL code", () => {
     const s = fs.readFileSync(path.join(__dirname, "..", f), "utf8");
     assert.ok(!/\bstripe\b|api\.stripe|VAL_WITHHOLD_FEE|checkout|pending_payment/i.test(s), f);
   }
+});
+
+test("parseSharingConsent: object form, boolean back-compat, everything else is no consent", () => {
+  const { parseSharingConsent } = require("../server/val/consent");
+  assert.deepStrictEqual(parseSharingConsent(true), { consent: true, version: "v1", clientConsentedAt: null });
+  assert.deepStrictEqual(
+    parseSharingConsent({ shareWithVerified: true, consentVersion: "v1", consentedAt: "2026-12-01T12:00:00.000Z" }),
+    { consent: true, version: "v1", clientConsentedAt: "2026-12-01T12:00:00.000Z" }
+  );
+  for (const v of [false, "true", 1, null, undefined, {}, { shareWithVerified: true }, { shareWithVerified: true, consentVersion: "v2" }, { shareWithVerified: false, consentVersion: "v1" }, { shareWithVerified: "true", consentVersion: "v1" }]) {
+    assert.strictEqual(parseSharingConsent(v).consent, false);
+  }
+});
+
+test("migration 0010 is additive; 0009+0010 use frontend kind and linkPath names", () => {
+  const fs = require("fs");
+  const path = require("path");
+  const a = fs.readFileSync(path.join(__dirname, "..", "db", "migrations", "0009_verified_address_lookup.sql"), "utf8");
+  const b = fs.readFileSync(path.join(__dirname, "..", "db", "migrations", "0010_val_confirmations_and_consent.sql"), "utf8");
+  assert.ok(a.includes("val_realtor_confirmations") && b.includes("create table if not exists public.val_realtor_confirmations"));
+  assert.ok(b.includes("add column if not exists val_sharing_consent_version"));
+  assert.match(a, /kind in \('proof','authority','contract','listing_evidence','other'\)/);
+  assert.match(a, /link_path in \('listing','contract','client'\)/);
+  assert.match(b, /link_path in \('listing','contract','client'\)/);
+  assert.ok(!/stripe|fee|payment/i.test(b));
+});
+
+test("vercel.json does not widen connect-src (Frontend owns the CSP addition at launch)", () => {
+  const cfg = require("../vercel.json");
+  const csp = cfg.headers[0].headers.find((h) => h.key === "Content-Security-Policy-Report-Only").value;
+  const connect = csp.match(/connect-src ([^;]+);/)[1];
+  assert.strictEqual(connect, "'self'");
+  assert.ok(cfg.crons.some((c) => c.path === "/api/val-maintenance"));
 });
