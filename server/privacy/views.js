@@ -48,8 +48,8 @@ function assignViewId(out, row, public_id, staff) {
   delete out.pii_enc; delete out.analysis_enc; delete out.report_text_excerpt;
   delete out.license_hash;
   // Every client (including staff) uses rpt_ public ids. Endpoints resolve them server-side.
-  if (public_id) { out.id = public_id; out.public_id = public_id; }
-  else delete out.id;
+  if (public_id) { out.id = public_id; out.public_id = public_id; out.reportPublicId = public_id; }
+  else { delete out.id; delete out.reportPublicId; }
   if (out.id && isInternalUuid(out.id)) delete out.id;
   return out;
 }

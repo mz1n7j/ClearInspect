@@ -261,8 +261,8 @@ function toLegacyReportView(row, opts = {}) {
     // already stripped by toPublicAnalysis), never the raw row.analysis_data or pii_enc.
     out.analysis_data = analysis;
   }
-  const createdAt = row.published_at || row.inspection_date || row.created_at;
-  if (createdAt) out.created_at = createdAt;
+  // Real created_at only. Do not fall back to inspection_date (redacted) or published_at.
+  if (row.created_at) out.created_at = row.created_at;
   return out;
 }
 

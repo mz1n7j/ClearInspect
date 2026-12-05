@@ -144,12 +144,24 @@ function scrubKnown(text, known = []) {
 }
 
 // Deep redact every string in a JSON-able value (model output, findings, etc.).
-// Party-email drafts sometimes land in recommendation / summary. Bounded; requires both a greeting and "Subject:".
+// Party-email drafts sometimes land in recommendation / summary. Bounded and conservative:
+// strip (1) greeting + "Subject:" blocks, and (2) line-starting salutations ("Dear buyer,",
+// "Dear <name>,") through a sign-off line. Ordinary report prose without a sign-off is left intact.
+const SIGN_OFF = "(?:Sincerely|Best regards|Kind regards|Warm regards|Best wishes|Yours truly|Yours sincerely|Cordially|Respectfully|Thank you|Thanks|Regards|Best)\\s*,?";
 function stripEmailDrafts(text) {
-  const s = String(text == null ? "" : text);
+  let s = String(text == null ? "" : text);
   if (!s) return s;
-  if (!/\b(?:Dear|Hello|Hi)\b/i.test(s) || !/\bSubject\s*:/i.test(s)) return s;
-  return s.replace(/\b(?:Dear|Hello|Hi)\b[\s\S]{0,4000}?\bSubject\s*:[\s\S]{0,8000}/gi, "[EMAIL REMOVED]");
+  if (/\b(?:Dear|Hello|Hi)\b/i.test(s) && /\bSubject\s*:/i.test(s)) {
+    s = s.replace(/\b(?:Dear|Hello|Hi)\b[\s\S]{0,4000}?\bSubject\s*:[\s\S]{0,8000}/gi, "[EMAIL REMOVED]");
+  }
+  // Salutation at start-of-string or start-of-line, short addressee, required comma; then body;
+  // then a sign-off that occupies its own line (optional short name line after). No sign-off => no strip.
+  const letter = new RegExp(
+    "(?:^|\\n)[ \\t]*(?:Dear|Hello|Hi)\\b[^\\n]{0,80},[ \\t]*\\n[\\s\\S]{0,8000}?\\n[ \\t]*" + SIGN_OFF + "[ \\t]*(?:\\n[ \\t]*[^\\n]{0,80})?(?=\\n|$)",
+    "gi"
+  );
+  s = s.replace(letter, "\n[EMAIL REMOVED]");
+  return s;
 }
 
 // Deep redact every string in a JSON-able value (model output, findings, etc.).
