@@ -557,3 +557,19 @@ test("evidence_upload_url is an alias of evidence_upload, and a filename is neve
   const stored = JSON.stringify(fake.tables.val_proof_documents);
   assert.ok(!stored.includes("Pat-contract") && !stored.includes(".pdf"));
 });
+
+test("evidence_upload_url accepts sizeBytes (bytes is an alias) and returns a tokenized URL plus only Content-Type and x-upsert", async () => {
+  setup();
+  const r = await call("buyer", { action: "request_create", role: "buyer", address: ADDR, legalName: "Pat Example", attested: true });
+  const u = await call("buyer", { action: "evidence_upload_url", requestId: r.body.requestId, kind: "contract", contentType: "application/pdf", sizeBytes: 20 });
+  assert.strictEqual(u.statusCode, 200, JSON.stringify(u.body));
+  assert.ok(/^evd_/.test(u.body.evidenceId));
+  assert.strictEqual(u.body.method, "PUT");
+  const url = new URL(u.body.uploadUrl);
+  assert.ok(url.searchParams.get("token"));
+  assert.ok(url.pathname.startsWith("/storage/v1/object/upload/sign/"));
+  assert.deepStrictEqual(u.body.headers, { "Content-Type": "application/pdf", "x-upsert": "false" });
+  assert.ok(!Object.keys(u.body.headers).some((k) => /authorization|cookie|apikey/i.test(k)));
+  const viaBytes = await call("buyer", { action: "evidence_upload", requestId: r.body.requestId, kind: "contract", contentType: "application/pdf", bytes: 20 });
+  assert.strictEqual(viaBytes.statusCode, 200, JSON.stringify(viaBytes.body));
+});
