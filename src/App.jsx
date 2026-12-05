@@ -1328,7 +1328,7 @@ export default function App() {
   const deleteReport=async(reportId)=>{
     if(!session?.token)return;
     if(!isPublicReportId(reportId)){showToast("This report cannot be deleted from here.","error");return;}
-    if(!confirm("Permanently delete this report? This cannot be undone."))return;
+    if(!confirm("Archive this report? It will be unpublished and hidden from non-staff views. The record is kept."))return;
     try{
       const res=await fetch("/api/analyze",{
         method:"POST",
@@ -1338,9 +1338,9 @@ export default function App() {
       const data=await res.json();
       if(data.success){
         setReports(r=>r.filter(rpt=>rpt.id!==reportId));
-        showToast("Report deleted successfully.");
+        showToast("Report archived.");
       } else if(data.code==="LEGAL_HOLD"||data.error==="LEGAL_HOLD") showToast("This report is on hold and can't be removed right now.","error");
-      else showToast(data.error||"Delete failed","error");
+      else showToast(data.error||"Archive failed","error");
     }catch{showToast("Network error","error");}
   };
 
@@ -1863,8 +1863,8 @@ export default function App() {
                         
                         {isAdmin&&isPublicReportId(r.id)&&(
                           <button
-                            title="Delete report"
-                            aria-label="Delete report"
+                            title="Archive report"
+                            aria-label="Archive report"
                             onClick={e=>{e.stopPropagation();deleteReport(r.id);}}
                             onMouseEnter={e=>{e.currentTarget.style.color=C.red;}}
                             onMouseLeave={e=>{e.currentTarget.style.color=C.dim;}}
