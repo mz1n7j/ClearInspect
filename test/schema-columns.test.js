@@ -13,9 +13,13 @@ const PRE_MIGRATION = [
   "report_text_excerpt", "retention_until", "trust_score", "fraud_risk", "balance_score", "inspector_grade",
   "completeness_score", "technical_score", "objectivity_score", "analysis_data", "completed_at",
 ];
-const mig = fs.readFileSync(path.join(ROOT, "db/migrations/0003_retention_review_kgate.sql"), "utf8");
-const block = mig.slice(mig.indexOf("alter table public.inspection_reports"), mig.indexOf(";", mig.indexOf("alter table public.inspection_reports")));
-const KNOWN = new Set([...PRE_MIGRATION, ...[...block.matchAll(/add column if not exists (\w+)/g)].map((m) => m[1])]);
+const migDir = path.join(ROOT, "db/migrations");
+const added = [];
+for (const f of fs.readdirSync(migDir).filter((n) => n.endsWith(".sql"))) {
+  const mig = fs.readFileSync(path.join(migDir, f), "utf8");
+  added.push(...[...mig.matchAll(/add column if not exists (\w+)/g)].map((m) => m[1]));
+}
+const KNOWN = new Set([...PRE_MIGRATION, ...added]);
 
 const files = (dir) => fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true })
   .flatMap((d) => (d.isDirectory() ? files(path.join(dir, d.name)) : d.name.endsWith(".js") ? [path.join(dir, d.name)] : []));
