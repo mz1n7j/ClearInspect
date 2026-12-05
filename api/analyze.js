@@ -34,7 +34,6 @@ const AI_DISABLED_BODY = Object.freeze({
 });
 
 const ROUTE = "/api/analyze";
-const RETENTION_DAYS = 90; // privacy policy: identifiable originals deleted within 90 days (api/retention.js)
 const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const piiAad = (id) => `inspection_reports:${id}:pii`;
@@ -242,7 +241,7 @@ module.exports = async function handler(req, res) {
       }
       if (resolvedYear && resolvedAge == null) resolvedAge = now.getFullYear() - resolvedYear;
 
-      // Save the quarantined record FIRST. No plaintext identity, no excerpt; originals purge after 90 days.
+      // Save the quarantined record FIRST. No plaintext identity, no excerpt; reports are retained (never auto-purged).
       const saved = await sbPost("inspection_reports", {
         id, public_id, submitted_by: userId,
         inspector_name: null, company_name: null, license_no: null, property_address: null,
@@ -257,7 +256,6 @@ module.exports = async function handler(req, res) {
           .slice(0, 100).map((p) => ({ path: p.path, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) })) : [],
         status: "analyzing", review_status: "pending",
         quarantined_at: now.toISOString(),
-        purge_originals_after: new Date(now.getTime() + RETENTION_DAYS * 864e5).toISOString(),
         created_at: now.toISOString(),
       });
       if (!saved) return sendError(res, 500, "INGEST_SAVE_FAILED", requestId);

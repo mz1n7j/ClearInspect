@@ -1,23 +1,29 @@
-// 90-day retention of identifiable originals (privacy policy commitment).
-// Deletes: (1) every object in the private photo bucket older than 90 days, (2) the identity vault + legacy
-// plaintext identity columns + photo references on inspection_reports past purge_originals_after / 90 days,
-// (3) quarantine.report_ingest rows and their raw files. Every deletion is written to the append-only audit
-// log (who = "system:retention" actor null + action, what = pseudonymous/internal id or bucket, when, count).
-// Idempotent: only rows with originals_purged_at IS NULL / purged_at IS NULL are selected, and deleting an
-// already-deleted storage object is a no-op. No PII (paths, names, emails) is ever logged or audited.
+// Retention job: cleanup of ABANDONED / FAILED uploads only. It NEVER deletes report originals.
+//
+// Policy (InspectLegal privacy policy): inspection reports, their identity vault (pii_enc), their linked photos and
+// their model output are kept indefinitely in restricted, encrypted storage; a consumer deletion request is handled
+// by the staff-run scripts/process-deletion-request.js (legal-hold aware), not by this cron.
+//
+// What this job deletes (and nothing else):
+//  (1) Orphan photo objects: objects in the private photo bucket that are older than ABANDONED_UPLOAD_DAYS (90) AND
+//      are not referenced by ANY inspection_reports.report_photos entry or inspector_templates row (i.e. uploaded
+//      but never attached to a report). If the reference lookup fails the sweep is skipped (fail closed).
+//  (2) quarantine.report_ingest rows (and their raw file in the quarantine-raw bucket) whose status is NOT
+//      'approved' and that are past purge_after / older than 90 days: failed, rejected, or abandoned
+//      (received / redacting / needs_review) ingests that never became a report.
+//
+// Every deletion is written to the append-only audit log (action, bucket/internal id, count; never paths or PII).
+// Idempotent. Deleting an already-deleted storage object is a no-op. Nothing is deleted unless RETENTION_ENABLED
+// is exactly "true" (api/retention.js runs this as a dry run otherwise).
 const { writeAudit } = require("./audit");
 const { safeLog } = require("./privacy/log");
 
-const RETENTION_DAYS = 90;
+const ABANDONED_UPLOAD_DAYS = 90;
+// Quarantine ingests in these states never became a report and may be cleaned up. "approved" is never deleted.
+const CLEANABLE_QUARANTINE_STATUS = new Set(["received", "redacting", "needs_review", "rejected", "failed"]);
 const DAY_MS = 864e5;
 const PAGE = 500;
 const MAX_PAGES = 20;
-
-const LEGACY_IDENTITY_NULLS = {
-  pii_enc: null, inspector_name: null, company_name: null, license_no: null, property_address: null,
-  buyer_email: null, seller_email: null, realtor_email: null, report_text_excerpt: null, inspection_date: null,
-  report_photos: [],
-};
 
 function photoPaths(list, bucket) {
   const out = [];
@@ -73,50 +79,55 @@ async function listExpiredObjects(db, bucket, cutoffMs) {
   return expired;
 }
 
+// Every photo path referenced by a report or a saved template (paths only; never logged).
+async function referencedPhotoPaths(db, bucket) {
+  const refs = new Set();
+  for (let page = 0; page < MAX_PAGES * 10; page++) {
+    const rows = await db.get(`inspection_reports?select=id,report_photos&order=id.asc&limit=${PAGE}&offset=${page * PAGE}`);
+    for (const r of rows) for (const p of photoPaths(r.report_photos, bucket)) refs.add(p);
+    if (rows.length < PAGE) break;
+    if (page === MAX_PAGES * 10 - 1) throw Object.assign(new Error("REFERENCE_SCAN_INCOMPLETE"), { status: 0 });
+  }
+  const RX = /[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp)/gi;
+  for (let page = 0; page < MAX_PAGES * 10; page++) {
+    const rows = await db.get(`inspector_templates?select=user_id,template&order=user_id.asc&limit=${PAGE}&offset=${page * PAGE}`);
+    for (const r of rows) for (const m of JSON.stringify(r.template || {}).match(RX) || []) refs.add(m);
+    if (rows.length < PAGE) break;
+    if (page === MAX_PAGES * 10 - 1) throw Object.assign(new Error("REFERENCE_SCAN_INCOMPLETE"), { status: 0 });
+  }
+  return refs;
+}
+
 async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket = process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos", rawBucket = process.env.QUARANTINE_RAW_BUCKET || "quarantine-raw", runId }) {
   const db = makeClient(SB, SK);
-  const cutoff = new Date(now.getTime() - RETENTION_DAYS * DAY_MS);
+  const cutoff = new Date(now.getTime() - ABANDONED_UPLOAD_DAYS * DAY_MS);
   const cutoffIso = cutoff.toISOString();
-  const nowIso = now.toISOString();
-  const summary = { cutoff: cutoffIso, dryRun, reports_purged: 0, photo_objects_deleted: 0, quarantine_rows_deleted: 0, raw_objects_deleted: 0, errors: 0 };
+  const summary = { cutoff: cutoffIso, dryRun, abandoned_photo_objects_deleted: 0, quarantine_rows_deleted: 0, raw_objects_deleted: 0, errors: 0 };
   const audit = (action, target_type, target_id, item_count, meta = {}) =>
     dryRun ? Promise.resolve(true) : writeAudit({ SB, SK }, { actor: null, action, target_type, target_id, request_id: runId, item_count, meta: { ...meta, run_id: runId } });
 
-  // (1) Report rows: identity vault + legacy plaintext + linked photos.
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const rows = await db.get(`inspection_reports?originals_purged_at=is.null&or=(purge_originals_after.lte.${encodeURIComponent(nowIso)},created_at.lte.${encodeURIComponent(cutoffIso)})&select=id,public_id,report_photos&order=created_at.asc&limit=${PAGE}`);
-    if (!rows.length) break;
-    for (const row of rows) {
-      const paths = photoPaths(row.report_photos, bucket);
-      if (dryRun) { summary.reports_purged++; summary.photo_objects_deleted += paths.length; continue; }
-      const rm = await db.remove(bucket, paths);
-      if (!rm.ok) { summary.errors++; safeLog("error", "retention photo delete failed", { route: "/api/retention", code: "STORAGE_DELETE_FAILED" }); continue; } // retried next run
-      const ok = await db.patch(`inspection_reports?id=eq.${encodeURIComponent(row.id)}&originals_purged_at=is.null`, { ...LEGACY_IDENTITY_NULLS, originals_purged_at: nowIso });
-      if (!ok) { summary.errors++; continue; }
-      summary.reports_purged++;
-      summary.photo_objects_deleted += rm.deleted;
-      await audit("retention_purge_report_originals", "report", row.public_id || row.id, 1 + rm.deleted, { kind: "identity_vault+photos", bucket });
-    }
-    if (dryRun || rows.length < PAGE) break;
-  }
-
-  // (2) Any remaining photo objects older than 90 days (orphans: uploaded but never attached / already-purged rows).
+  // (1) Orphan photo objects: old AND unreferenced by every report / template.
   try {
-    const expired = await listExpiredObjects(db, bucket, cutoff.getTime());
+    const referenced = await referencedPhotoPaths(db, bucket); // throws => skip the sweep entirely
+    const expired = (await listExpiredObjects(db, bucket, cutoff.getTime())).filter((p) => !referenced.has(p));
     for (let i = 0; i < expired.length; i += 100) {
       const chunk = expired.slice(i, i + 100);
-      if (dryRun) { summary.photo_objects_deleted += chunk.length; continue; }
+      if (dryRun) { summary.abandoned_photo_objects_deleted += chunk.length; continue; }
       const rm = await db.remove(bucket, chunk);
       if (!rm.ok) { summary.errors++; continue; }
-      summary.photo_objects_deleted += rm.deleted;
-      if (rm.deleted) await audit("retention_delete_storage_objects", "storage_bucket", bucket, rm.deleted, { kind: "expired_objects", bucket });
+      summary.abandoned_photo_objects_deleted += rm.deleted;
+      if (rm.deleted) await audit("retention_delete_abandoned_upload", "storage_bucket", bucket, rm.deleted, { kind: "unreferenced_photo", bucket });
     }
-  } catch (_) { summary.errors++; safeLog("error", "retention storage sweep failed", { route: "/api/retention", code: "STORAGE_LIST_FAILED" }); }
+  } catch (_) { summary.errors++; safeLog("error", "retention orphan sweep failed", { route: "/api/retention", code: "ORPHAN_SWEEP_FAILED" }); }
 
-  // (3) quarantine.report_ingest rows + their raw uploads (service-role RPCs from migration 0003).
+  // (2) Abandoned / failed quarantine ingests + their raw uploads (service-role RPCs; migration 0008 filters
+  // status <> 'approved' in SQL, and rows are re-checked here so an older RPC version can never delete an approved ingest).
   try {
     for (let page = 0; page < MAX_PAGES; page++) {
-      const rows = (await db.rpc("retention_list_quarantine", { cutoff: cutoffIso, max_rows: PAGE })) || [];
+      const listed = (await db.rpc("retention_list_quarantine", { cutoff: cutoffIso, max_rows: PAGE })) || [];
+      if (!listed.length) break;
+      const rows = listed.filter((r) => r && typeof r.status === "string" && CLEANABLE_QUARANTINE_STATUS.has(r.status));
+      if (rows.length < listed.length) { summary.errors++; safeLog("error", "retention quarantine list returned ineligible rows", { route: "/api/retention", code: "QUARANTINE_FILTER_MISMATCH" }); }
       if (!rows.length) break;
       if (dryRun) { summary.quarantine_rows_deleted += rows.length; summary.raw_objects_deleted += rows.length; break; }
       const paths = rows.map((r) => r.storage_path).filter((p) => typeof p === "string" && p && !p.includes(".."));
@@ -125,14 +136,14 @@ async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket =
       const n = Number(await db.rpc("retention_delete_quarantine", { ids: rows.map((r) => r.id) })) || 0;
       summary.raw_objects_deleted += rm.deleted;
       summary.quarantine_rows_deleted += n;
-      for (const r of rows) await audit("retention_delete_quarantine_original", "quarantine_ingest", r.id, 1, { kind: "raw_upload", bucket: rawBucket });
-      if (rows.length < PAGE) break;
+      for (const r of rows) await audit("retention_delete_quarantine_upload", "quarantine_ingest", r.id, 1, { kind: "abandoned_raw_upload", bucket: rawBucket });
+      if (listed.length < PAGE) break;
     }
-  } catch (_) { summary.errors++; safeLog("error", "retention quarantine purge failed", { route: "/api/retention", code: "QUARANTINE_PURGE_FAILED" }); }
+  } catch (_) { summary.errors++; safeLog("error", "retention quarantine cleanup failed", { route: "/api/retention", code: "QUARANTINE_CLEANUP_FAILED" }); }
 
-  const total = summary.reports_purged + summary.photo_objects_deleted + summary.quarantine_rows_deleted + summary.raw_objects_deleted;
-  if (!dryRun) await audit("retention_run", "job", "retention-90d", total, { cutoff: cutoffIso, result: summary.errors ? "partial" : "ok" });
+  const total = summary.abandoned_photo_objects_deleted + summary.quarantine_rows_deleted + summary.raw_objects_deleted;
+  if (!dryRun) await audit("retention_run", "job", "abandoned-upload-cleanup", total, { cutoff: cutoffIso, result: summary.errors ? "partial" : "ok" });
   return summary;
 }
 
-module.exports = { runRetention, photoPaths, listExpiredObjects, RETENTION_DAYS, LEGACY_IDENTITY_NULLS };
+module.exports = { runRetention, photoPaths, listExpiredObjects, referencedPhotoPaths, ABANDONED_UPLOAD_DAYS, CLEANABLE_QUARANTINE_STATUS };

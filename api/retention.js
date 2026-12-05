@@ -1,4 +1,6 @@
-// api/retention.js — daily Vercel Cron (see vercel.json). Enforces the 90-day deletion of identifiable originals.
+// api/retention.js — daily Vercel Cron (see vercel.json). Cleans up ABANDONED / FAILED uploads only (orphan photo
+// objects never attached to a report; non-approved quarantine ingests). It never deletes report originals,
+// report photos, or the identity vault: reports are kept in restricted, encrypted storage (see server/retention.js).
 // Auth: Authorization: Bearer ${CRON_SECRET} (Vercel Cron sends it). Fails closed: if CRON_SECRET is unset or
 // wrong, nothing runs. Deletes only when RETENTION_ENABLED === "true" (otherwise dry run). No CORS (never called from a browser). Responses contain counts only.
 const crypto = require("crypto");
@@ -21,8 +23,8 @@ module.exports = async function handler(req, res) {
   const runId = newRequestId();
   if (!SB || !SK) return sendError(res, 500, "DB_NOT_CONFIGURED", runId);
   const q = req.query || {};
-  // Deletion is irreversible. Until RETENTION_ENABLED is exactly "true" (set once counsel confirms no legal hold
-  // covers production originals) the job only reports what it WOULD delete.
+  // Deletion is irreversible. Until RETENTION_ENABLED is exactly "true" (set only after a dry run is reviewed and the
+  // owner confirms) the job only reports what it WOULD delete.
   const enabled = process.env.RETENTION_ENABLED === "true";
   const dryRun = !enabled || q.dryRun === "1" || q.dryRun === "true" || (req.body && req.body.dryRun === true);
   try {
