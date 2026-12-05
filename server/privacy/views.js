@@ -7,7 +7,7 @@ const { redactDeep } = require("./redact");
 
 const LOCATION_KEYS = ["state", "metro", "county", "city", "zip3"];
 // Fields derived from model output: hidden from non-staff until a staff reviewer approves the record.
-const MODEL_OUTPUT_KEYS = ["summary", "findings", "analysis", "completeness_flags", "trust_score", "balance_score",
+const MODEL_OUTPUT_KEYS = ["summary", "findings", "analysis", "analysis_data", "completeness_flags", "trust_score", "balance_score",
   "completeness_score", "technical_score", "objectivity_score"];
 
 function reportPublicId(row) {
