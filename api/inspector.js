@@ -1,10 +1,11 @@
 const { safeLog } = require("../server/privacy/log");
-const { cors, sendError } = require("../server/http");
+const { cors, sendError, noStore } = require("../server/http");
 // api/inspector.js — inspector registration, directory, profiles, conflict detection
 const { billingEnabled, sendFreeBeta } = require("../server/billing");
 const { requireUser, getRole, isAdminRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
+  noStore(res);
   if (cors(req, res, { methods: "POST, GET, OPTIONS" })) return;
 
   const SUPABASE_URL = process.env.SUPABASE_URL;

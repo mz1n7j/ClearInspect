@@ -1,7 +1,9 @@
+const { noStore } = require("../server/http");
 // /api/metrics — engagement metrics.
 //   action "ping"  : any signed-in user; accrues active session time (visible-tab heartbeat).
 //   action "kpis"  : ADMIN only; returns per-user engagement data for the Insights page.
 module.exports = async function handler(req, res) {
+  noStore(res);
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
