@@ -284,3 +284,8 @@ test("AdminDeleteButton no longer trusts localStorage for the role", () => {
   assert.doesNotMatch(f, /adminUserId/);
   assert.match(f, /deleteInspector\(token/);
 });
+
+test("archived reports are never ranked; legal hold has a friendly message", () => {
+  assert.match(read("staffViews.jsx"), /function isRankable\(r\) \{\n  if \(r\.status === "archived" \|\| r\.archived_at\) return false;/);
+  assert.match(read("App.jsx"), /data\.code==="LEGAL_HOLD"/);
+});

@@ -1339,7 +1339,8 @@ export default function App() {
       if(data.success){
         setReports(r=>r.filter(rpt=>rpt.id!==reportId));
         showToast("Report deleted successfully.");
-      } else showToast(data.error||"Delete failed","error");
+      } else if(data.code==="LEGAL_HOLD"||data.error==="LEGAL_HOLD") showToast("This report is on hold and can't be removed right now.","error");
+      else showToast(data.error||"Delete failed","error");
     }catch{showToast("Network error","error");}
   };
 
