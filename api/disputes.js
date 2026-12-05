@@ -35,6 +35,21 @@ function toPublicReportId(internalId) {
   if (!internalId || !process.env.PUBLIC_ID_HMAC_KEY_B64) return null;
   try { return require("../server/privacy/crypto").publicId("rpt", internalId); } catch (_) { return null; }
 }
+// Restore filed_by_email from pii_enc for staff responses; never return the ciphertext vault.
+function hydrateFiledByEmail(row) {
+  if (!row || typeof row !== "object") return row;
+  let email = row.filed_by_email || null;
+  if (!email && row.pii_enc && process.env.PII_KEK_B64) {
+    try {
+      const { decryptField } = require("../server/privacy/crypto");
+      const enc = typeof row.pii_enc === "string" ? JSON.parse(row.pii_enc) : row.pii_enc;
+      const pii = JSON.parse(decryptField(enc, `disputes:${row.id}:pii`));
+      if (pii && pii.filedByEmail) email = pii.filedByEmail;
+    } catch (_) {}
+  }
+  const { pii_enc, ...rest } = row;
+  return { ...rest, filed_by_email: email };
+}
 const svcHeaders = (extra) => ({
   apikey: SERVICE_KEY,
   Authorization: `Bearer ${SERVICE_KEY}`,
@@ -206,7 +221,7 @@ module.exports = async (req, res) => {
         res.status(500).json({ error: "Could not load disputes." });
         return;
       }
-      const disputes = await r.json();
+      const disputes = (await r.json()).map(hydrateFiledByEmail);
       res.status(200).json({ disputes });
       return;
     }
@@ -246,7 +261,7 @@ module.exports = async (req, res) => {
       // carries a requested_grade becomes that report's "Modified Grade" overlay
       // (surfaced via the "active" action's modifiedGrades map). Rejecting changes
       // nothing. Resolving either way clears the "Disputing" state.
-      res.status(200).json({ success: true, dispute: updated[0] || null });
+      res.status(200).json({ success: true, dispute: updated[0] ? hydrateFiledByEmail(updated[0]) : null });
       return;
     }
 

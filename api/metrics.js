@@ -53,7 +53,7 @@ module.exports = async function handler(req, res) {
       // reports uploaded per user
       const repMap = {};
       try {
-        const rr = await fetch(`${SB}/rest/v1/reports?select=submitted_by&limit=10000`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+        const rr = await fetch(`${SB}/rest/v1/inspection_reports?select=submitted_by&limit=10000`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
         const reps = await rr.json();
         if (Array.isArray(reps)) for (const r of reps) { if (r.submitted_by) repMap[r.submitted_by] = (repMap[r.submitted_by] || 0) + 1; }
       } catch (e) { console.error("kpis reports error:", e.message); }
