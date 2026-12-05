@@ -57,6 +57,19 @@ test("owner/share analysis never includes email-draft fields; draft-shaped text 
   assert.ok(/EMAIL REMOVED/.test(a.recommendation));
   assert.strictEqual(a.summary, "Roof wear is typical.");
   assert.ok(!/Dear Buyer/.test(stripEmailDrafts(draft)));
+
+  const letter = "Dear buyer,\n\nThe roof needs work at the property.\n\nSincerely,\nPat";
+  const named = "Dear Jane Doe,\n\nPlease review the enclosed findings.\n\nBest regards,\nSam";
+  assert.ok(!/Dear buyer|roof needs work|Sincerely|Pat/i.test(stripEmailDrafts(letter)), stripEmailDrafts(letter));
+  assert.ok(/EMAIL REMOVED/.test(stripEmailDrafts(letter)));
+  assert.ok(!/Dear Jane|enclosed findings|Best regards|Sam/i.test(stripEmailDrafts(named)));
+  // Conservative: report prose, including incidental "dear" / "hi", is not stripped without a sign-off.
+  const prose = "The attic showed staining. The inspector noted wear consistent with age. GFCI missing in the kitchen.";
+  assert.strictEqual(stripEmailDrafts(prose), prose);
+  const incidental = "The family was dear to the neighbors. Hi voltage at the panel is within range.";
+  assert.strictEqual(stripEmailDrafts(incidental), incidental);
+  const noSignOff = "Dear buyer, the roof is aged but serviceable. Recommend a licensed roofer.";
+  assert.strictEqual(stripEmailDrafts(noSignOff), noSignOff);
 });
 
 test("toReportView owner and invited share never serve report_text_excerpt, pii_enc, or the internal uuid", () => {
@@ -152,6 +165,21 @@ test("Cache-Control no-store is on the shared helper used by authenticated /api 
   const res2 = { headers: headers2, setHeader(k, v) { headers2[k] = v; }, status() { return this; }, json() { return this; } };
   sendError(res2, 401, "AUTH_REQUIRED", "req-1");
   assert.strictEqual(headers2["Cache-Control"], "no-store");
+});
+
+test("yearly and stripe-webhook responses set Cache-Control: no-store", async () => {
+  const mk = () => { const r = { headers: {}, setHeader(k, v) { r.headers[k] = v; }, status(c) { r.code = c; return r; }, json(b) { r.body = b; return r; }, end() { return r; }, removeHeader() {} }; return r; };
+  const orig = global.fetch; global.fetch = async () => { throw new Error("network"); };
+  try {
+    delete require.cache[require.resolve("../api/yearly.js")];
+    const y = mk();
+    await require("../api/yearly.js")({ method: "POST", headers: {}, body: {} }, y);
+    assert.strictEqual(y.headers["Cache-Control"], "no-store");
+    delete require.cache[require.resolve("../api/stripe-webhook.js")];
+    const w = mk();
+    await require("../api/stripe-webhook.js")({ method: "POST", headers: {}, body: {} }, w);
+    assert.strictEqual(w.headers["Cache-Control"], "no-store");
+  } finally { global.fetch = orig; }
 });
 
 test("photo upload allowlist is jpeg/png/webp only (no SVG) and the bucket policy matches", () => {

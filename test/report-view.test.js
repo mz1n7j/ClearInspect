@@ -25,13 +25,13 @@ const ROW = {
   },
 };
 
-test("toLegacyReportView: analysis_data is the same allowlisted analysis; created_at prefers published_at, then inspection_date, then created_at", () => {
+test("toLegacyReportView: analysis_data is the same allowlisted analysis; created_at is the real column or omitted, never inspection_date", () => {
   const out = toLegacyReportView({ ...ROW, published_at: "2026-04-01T00:00:00Z" });
   assert.ok(out.analysis_data, "analysis_data present for the live frontend");
   assert.strictEqual(out.analysis_data, out.analysis);
   assert.strictEqual(out.analysis_data.summary, "Synthetic summary.");
   assert.deepStrictEqual(out.analysis_data.dealBreakers, [{ item: "Roof", severity: "critical" }]);
-  assert.strictEqual(out.created_at, "2026-04-01T00:00:00Z");
+  assert.strictEqual(out.created_at, "2026-03-04T05:06:07Z");
   for (const k of [...STAFF_ONLY_KEYS, "emailBuyer", "emailSeller", "emailRealtor", "pii_enc"]) {
     assert.ok(!(k in out), k);
     assert.ok(!(k in (out.analysis_data || {})), k);
@@ -42,9 +42,10 @@ test("toLegacyReportView: analysis_data is the same allowlisted analysis; create
   assert.ok(LEGACY_REPORT_FORBIDDEN_KEYS.includes("pii_enc"));
   assert.ok(!LEGACY_REPORT_FORBIDDEN_KEYS.includes("analysis_data"));
 
-  assert.strictEqual(toLegacyReportView({ ...ROW, published_at: undefined }).created_at, "2026-03-01");
-  assert.strictEqual(toLegacyReportView({ ...ROW, published_at: undefined, inspection_date: null }).created_at, "2026-03-04T05:06:07Z");
-  assert.ok(!("created_at" in toLegacyReportView({ ...ROW, published_at: undefined, inspection_date: null, created_at: null })));
+  assert.strictEqual(toLegacyReportView({ ...ROW, published_at: undefined }).created_at, "2026-03-04T05:06:07Z");
+  assert.notStrictEqual(toLegacyReportView({ ...ROW }).created_at, ROW.inspection_date);
+  assert.ok(!("created_at" in toLegacyReportView({ ...ROW, created_at: null })));
+  assert.ok(!("created_at" in toLegacyReportView({ ...ROW, created_at: undefined, inspection_date: "2026-03-01" })));
   assert.ok(!("analysis_data" in toLegacyReportView({ ...ROW, analysis_data: null, analysis: null })));
 });
 

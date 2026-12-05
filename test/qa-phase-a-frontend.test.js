@@ -53,7 +53,10 @@ test("report rows expose id=public_id, created_at, status, analysis_data, and ow
   assert.strictEqual(owner.public_id, PUBLIC);
   assert.ok(!/55555555/.test(JSON.stringify(owner)));
   assert.strictEqual(owner.status, "complete");
-  assert.strictEqual(owner.created_at, "2026-03-05T00:00:00Z");
+  assert.strictEqual(owner.created_at, "2026-03-04T05:06:07Z");
+  assert.strictEqual(owner.reportPublicId, PUBLIC);
+  assert.strictEqual(owner.id, owner.public_id);
+  assert.strictEqual(owner.id, owner.reportPublicId);
   assert.strictEqual(owner.analysis_data.summary, "Roof wear consistent with age.");
   assert.deepStrictEqual(owner.analysis_data, owner.analysis);
   assert.strictEqual(owner.impacted_sale, true);
@@ -205,4 +208,58 @@ test("flag_impact is owner-writable only and get_reports returns the persisted f
   assert.ok(out.analysis_data);
   assert.strictEqual(out.impacted_sale, true);
   assert.strictEqual(out.can_flag, true);
+});
+
+test("report rows and ingest responses emit id, public_id, and reportPublicId, all equal to the public_id", async () => {
+  const row = approvedRow();
+  const owner = toReportView(row, { staff: false, isOwner: true });
+  const staff = toReportView(row, { staff: true });
+  for (const out of [owner, staff]) {
+    assert.strictEqual(out.id, PUBLIC);
+    assert.strictEqual(out.public_id, PUBLIC);
+    assert.strictEqual(out.reportPublicId, PUBLIC);
+    assert.match(out.id, /^rpt_[A-Za-z0-9_-]{22}$/);
+  }
+
+  process.env.AI_ANALYSIS_ENABLED = "true";
+  process.env.AI_DAILY_SPEND_CAP_USD = process.env.AI_DAILY_SPEND_CAP_USD || "25";
+  process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "anthropic-test";
+  const inserted = [];
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url); const m = opts.method || "GET";
+    const ok = (j, s = 200) => ({ ok: s < 400, status: s, json: async () => j, text: async () => JSON.stringify(j) });
+    if (u.includes("/auth/v1/user")) return ok({ id: "u-owner", email: "owner@example.test" });
+    if (u.includes("/rest/v1/profiles")) return ok([{ role: "realtor", subscription_status: "free_beta", inspection_count: 0 }]);
+    if (u.includes("api.anthropic.com")) return ok({ content: [{ type: "text", text: JSON.stringify({ summary: "Roof wear consistent with age.", trustScore: 80 }) }] });
+    if (u.includes("/rest/v1/audit_log")) return ok(undefined, 201);
+    if (u.includes("/rest/v1/inspection_reports") && m === "POST") {
+      const body = JSON.parse(opts.body || "{}");
+      inserted.push(body);
+      return ok([body], 201);
+    }
+    if (u.includes("/rest/v1/inspection_reports") && m === "PATCH") {
+      const body = JSON.parse(opts.body || "{}");
+      inserted.forEach((r) => Object.assign(r, body));
+      return ok(inserted);
+    }
+    if (u.includes("/rest/v1/inspection_reports")) return ok(inserted);
+    if (u.includes("/rest/v1/")) return ok([], 201);
+    return ok([]);
+  };
+  try {
+    const res = await call("../api/analyze", {
+      mode: "analyze",
+      reportText: "Synthetic report text. ".repeat(20),
+      inspectorName: "Sample Inspector A",
+      propertyAddress: "1 Example Way, Testville, TX 00000",
+      yearBuilt: 1994, propertyType: "Single family",
+    }, { authorization: "Bearer owner" });
+    assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+    assert.strictEqual(res.body.id, res.body.public_id);
+    assert.strictEqual(res.body.id, res.body.reportPublicId);
+    assert.strictEqual(res.body.id, res.body.reportId);
+    assert.match(res.body.id, /^rpt_[A-Za-z0-9_-]{22}$/);
+  } finally {
+    delete process.env.AI_ANALYSIS_ENABLED;
+  }
 });
