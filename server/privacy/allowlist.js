@@ -4,6 +4,7 @@
 // (no inspector-level scores/grades/rankings until counsel conditions are met).
 // Founder rule: inspector names stay hidden from everyone.
 
+const { stripEmailDrafts } = require("./redact");
 const pick = (obj, keys) =>
   Object.fromEntries(keys.filter((k) => obj && obj[k] !== undefined).map((k) => [k, obj[k]]));
 
@@ -144,6 +145,17 @@ function toPublicAnalysis(a, opts = {}) {
     else if (STRING_LIST_KEYS.includes(k)) out[k] = sanitizeStrings(out[k]) || [];
     else if (SCORE_KEYS.includes(k)) { const n = Number(out[k]); if (Number.isFinite(n) && out[k] !== "" && out[k] !== null) out[k] = Math.max(0, Math.min(100, Math.round(n))); else delete out[k]; }
     else if (TEXT_KEYS.includes(k)) { const t = shortText(out[k], 2000); if (t === undefined) delete out[k]; else out[k] = t; }
+  }
+  // Owner / share / subscriber views: never include party-email draft fields, and strip draft-shaped
+  // copy that the model sometimes writes into recommendation / summary / lists.
+  if (!opts.staff) {
+    for (const k of ["emailBuyer", "emailSeller", "emailRealtor"]) delete out[k];
+    for (const k of TEXT_KEYS) if (typeof out[k] === "string") out[k] = stripEmailDrafts(out[k]);
+    for (const k of STRING_LIST_KEYS) if (Array.isArray(out[k])) out[k] = out[k].map((x) => (typeof x === "string" ? stripEmailDrafts(x) : x));
+    for (const listK of ["dealBreakers", "notableIssues", "minorObservations"]) {
+      if (!Array.isArray(out[listK])) continue;
+      for (const f of out[listK]) if (f && typeof f.recommendation === "string") f.recommendation = stripEmailDrafts(f.recommendation);
+    }
   }
   return out;
 }

@@ -4,6 +4,7 @@
 const { toLegacyReportView, completenessFlags, toPublicAnalysis } = require("./allowlist");
 const { gateRecord } = require("./kgate");
 const { redactDeep } = require("./redact");
+const { isInternalUuid } = require("./reportRef");
 
 const LOCATION_KEYS = ["state", "metro", "county", "city", "zip3"];
 // Fields derived from model output: hidden from non-staff until a staff reviewer approves the record.
@@ -16,13 +17,46 @@ function reportPublicId(row) {
   try { return require("./crypto").publicId("rpt", row.id); } catch (_) { return undefined; }
 }
 
-// Legacy plaintext identity values on a row (server-side only) used to scrub model text before display.
+// Identity values used to scrub model text before display. Prefer the pii_enc vault (what ingest
+// writes today, and what the legacy backfill stored) and fall back to plaintext columns.
+function decryptRowIdentity(row) {
+  if (!row || !row.pii_enc) return {};
+  try {
+    const { decryptField } = require("./crypto");
+    const enc = typeof row.pii_enc === "string" ? JSON.parse(row.pii_enc) : row.pii_enc;
+    const pii = JSON.parse(decryptField(enc, `inspection_reports:${row.id}:pii`));
+    return pii && typeof pii === "object" ? pii : {};
+  } catch (_) { return {}; }
+}
+
 function knownIdentity(row = {}, extra = {}) {
-  const addr = String(row.property_address || extra.propertyAddress || "");
+  const pii = decryptRowIdentity(row);
+  const addr = String(pii.propertyAddress || row.property_address || extra.propertyAddress || "");
   const [street, city] = addr.split(",").map((x) => x.trim());
-  return [row.inspector_name, row.company_name, row.license_no, street, city, row.buyer_email, row.seller_email, row.realtor_email,
-    extra.inspectorName, extra.companyName, extra.licenseNo, extra.buyerEmail, extra.sellerEmail, extra.realtorEmail]
-    .filter((v) => v && String(v).trim().length >= 3 && !/^unknown$/i.test(String(v).trim()));
+  const license = pii.licenseNo || row.license_no || extra.licenseNo || "";
+  const licenseDigits = String(license).replace(/\D/g, "");
+  return [
+    pii.inspectorName, pii.companyName, pii.licenseNo, pii.propertyAddress, pii.buyerEmail, pii.sellerEmail, pii.realtorEmail,
+    row.inspector_name, row.company_name, row.license_no, street, city, row.buyer_email, row.seller_email, row.realtor_email,
+    extra.inspectorName, extra.companyName, extra.licenseNo, extra.buyerEmail, extra.sellerEmail, extra.realtorEmail,
+    licenseDigits && licenseDigits.length >= 3 ? licenseDigits : "",
+  ].filter((v) => v && String(v).trim().length >= 3 && !/^unknown$/i.test(String(v).trim()));
+}
+
+function assignViewId(out, row, public_id, staff) {
+  if (!out) return out;
+  delete out.pii_enc; delete out.analysis_enc; delete out.report_text_excerpt;
+  if (staff) {
+    // Admins may receive the internal uuid (delete / photos tools). Still never return pii_enc.
+    if (row && row.id != null) out.id = row.id;
+    if (public_id) out.public_id = public_id;
+    return out;
+  }
+  // Owner, invited share, and any other non-admin view: id is the public_id. Never the uuid.
+  if (public_id) { out.id = public_id; out.public_id = public_id; }
+  else delete out.id;
+  if (out.id && isInternalUuid(out.id)) delete out.id;
+  return out;
 }
 
 const isApproved = (row) => !!row && row.review_status === "approved";
@@ -37,7 +71,7 @@ function toReportView(row, ctx = {}) {
   if (ctx.staff) {
     const out = toLegacyReportView({ ...row, public_id }, { staff: true });
     out.review_status = row.review_status || "legacy_unreviewed";
-    return redactDeep(out, known);
+    return assignViewId(redactDeep(out, known), row, public_id, true);
   }
 
   const approved = isApproved(row);
@@ -58,7 +92,7 @@ function toReportView(row, ctx = {}) {
     delete out.completeness_flags;
     if (gate) out.completeness_flags = completenessFlags(toPublicAnalysis(row.analysis_data || {}));
   }
-  return redactDeep(out, known);
+  return assignViewId(redactDeep(out, known), row, public_id, false);
 }
 
 function pickState(row) {
@@ -67,4 +101,4 @@ function pickState(row) {
   return s.length === 2 ? { state: s } : {};
 }
 
-module.exports = { toReportView, reportPublicId, knownIdentity, isApproved, MODEL_OUTPUT_KEYS };
+module.exports = { toReportView, reportPublicId, knownIdentity, decryptRowIdentity, isApproved, MODEL_OUTPUT_KEYS };
