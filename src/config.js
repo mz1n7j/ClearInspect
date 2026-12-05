@@ -23,7 +23,7 @@ export const PUBLIC_REGISTRY_ENABLED = String(
 // are advertised and no approved copy is bundled. Rebuild with
 // VITE_PRIVACY_PAGES_ENABLED=true once Legal signs off on the content.
 export const PRIVACY_PAGES_ENABLED = String(
-  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_PRIVACY_PAGES_ENABLED) || "false"
+  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_PRIVACY_PAGES_ENABLED) || "true"
 ).toLowerCase() === "true";
 
 // Inspector letter grades, rankings, Inspector of the Month, and

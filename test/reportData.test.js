@@ -238,10 +238,12 @@ test("report ids sent to the API are public ids (flag_impact, delete, share, par
 
 test("flags that need unmerged backend work default to false", () => {
   const cfg = read("config.js");
-  for (const name of ["PAYMENTS_ENABLED", "PUBLIC_REGISTRY_ENABLED", "PRIVACY_PAGES_ENABLED", "GRADES_ENABLED", "REPORT_PHOTOS_ENABLED", "DISPUTE_FILING_ENABLED", "REVIEW_QUEUE_ANALYST_ENABLED"]) {
+  for (const name of ["PAYMENTS_ENABLED", "PUBLIC_REGISTRY_ENABLED", "GRADES_ENABLED", "REPORT_PHOTOS_ENABLED", "DISPUTE_FILING_ENABLED", "REVIEW_QUEUE_ANALYST_ENABLED"]) {
     assert.match(cfg, new RegExp(`export const ${name} = String\\(`), name);
   }
-  assert.equal((cfg.match(/\|\| "false"/g) || []).length, 7);
+  assert.equal((cfg.match(/\|\| "false"/g) || []).length, 6);
+  // the founder approved publishing /privacy on Dec 4, 2026
+  assert.match(cfg, /VITE_PRIVACY_PAGES_ENABLED\) \|\| "true"/);
   // the photo tab and dispute filing are gated by those flags
   assert.match(read("App.jsx"), /REPORT_PHOTOS_ENABLED\?\["photos"\]/);
   assert.match(read("DisputeComponents.jsx"), /!DISPUTE_FILING_ENABLED\|\|/);
