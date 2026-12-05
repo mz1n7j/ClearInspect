@@ -1,6 +1,9 @@
 // api/share.js — emailing report links and opening shared reports (invited, signed-in recipient only).
 const crypto = require("crypto");
 const { requireUser, requireRole } = require("../server/auth");
+const { requireConfirmedEmail } = require("../server/authz");
+const { rateLimit, clientKey } = require("../server/rateLimit");
+const { writeShareToken, writeRecipientEmail, readRecipientEmail, hashShareToken, hydrateReportSecrets } = require("../server/privacy/atRest");
 const { cors, sendError, newRequestId, noStore } = require("../server/http");
 const { safeLog } = require("../server/privacy/log");
 const { toReportView } = require("../server/privacy/views");
@@ -47,6 +50,8 @@ module.exports = async function handler(req, res) {
       // CR-06: only the report's submitter (or a DB-verified admin) may share it.
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
+      const shareRl = await rateLimit({ SB: SUPABASE_URL, SK: SUPABASE_KEY, bucket: "share", key: clientKey(req, user.id), limit: 10, windowMs: 3600_000 });
+      if (!shareRl.ok) return res.status(429).json({ error: "RATE_LIMITED", requestId });
       const { reportId, recipientEmail, senderName } = body;
       if (!reportId || !recipientEmail) return res.status(400).json({ error: "Report ID and recipient email required." });
       if (!EMAIL_RX.test(String(recipientEmail))) return res.status(400).json({ error: "INVALID_EMAIL" });
@@ -57,10 +62,14 @@ module.exports = async function handler(req, res) {
       if (!RESEND_API_KEY) { log("error", "email not configured"); return sendError(res, 500, "EMAIL_NOT_CONFIGURED", requestId); }
 
       const token = crypto.randomBytes(32).toString("hex");
+      const shareId = crypto.randomUUID();
       const storeRes = await fetch(`${SUPABASE_URL}/rest/v1/report_shares`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...SB_HEADERS, "Prefer": "return=minimal" },
-        body: JSON.stringify({ report_id: report.id, recipient_email: String(recipientEmail).toLowerCase(), token, expires_at: new Date(Date.now() + 7 * 864e5).toISOString(), accessed: false, created_at: new Date().toISOString() }),
+        body: JSON.stringify({
+          id: shareId, report_id: report.id, expires_at: new Date(Date.now() + 7 * 864e5).toISOString(), accessed: false, created_at: new Date().toISOString(),
+          ...writeShareToken(token), ...writeRecipientEmail(shareId, recipientEmail, "share"),
+        }),
       });
       if (!storeRes.ok) { log("error", "report_shares insert failed", { status: storeRes.status }); return sendError(res, 500, "SHARE_CREATE_FAILED", requestId); }
 
@@ -93,22 +102,29 @@ module.exports = async function handler(req, res) {
       if (!token) return res.status(400).json({ error: "Token required." });
       const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (!user) return;
-      const shares = await sbGet(`report_shares?token=eq.${encodeURIComponent(token)}&select=report_id,recipient_email,expires_at`);
+      if (!requireConfirmedEmail(user, res)) return;
+      const hash = hashShareToken(token);
+      const cols = "id,report_id,recipient_email,recipient_email_enc,expires_at,token_hash,token";
+      let shares = await sbGet(`report_shares?token_hash=eq.${encodeURIComponent(hash)}&select=${cols}`);
+      if (!shares.length) shares = await sbGet(`report_shares?token=eq.${encodeURIComponent(token)}&select=${cols}`); // dual-read during migration
       if (shares.length === 0) return res.status(404).json({ error: "Invalid share link." });
       const share = shares[0];
       if (new Date(share.expires_at) < new Date()) return res.status(410).json({ error: "This share link has expired." });
-      const invited = String(share.recipient_email || "").toLowerCase();
+      const invited = readRecipientEmail(share, "share");
       if (!invited || String(user.email || "").toLowerCase() !== invited) {
         return res.status(403).json({ error: "This report was shared with a different email address.", code: "EMAIL_MISMATCH" });
       }
-      await fetch(`${SUPABASE_URL}/rest/v1/report_shares?token=eq.${encodeURIComponent(token)}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...SB_HEADERS }, body: JSON.stringify({ accessed: true }) });
+      const patchQ = share.token_hash
+        ? `report_shares?token_hash=eq.${encodeURIComponent(hash)}`
+        : `report_shares?token=eq.${encodeURIComponent(token)}`;
+      await fetch(`${SUPABASE_URL}/rest/v1/${patchQ}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...SB_HEADERS }, body: JSON.stringify({ accessed: true }) });
 
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,review_status,completed_at,published_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,analysis_data_enc,review_status,completed_at,published_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
       const report = (await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=${REPORT_COLS}`))[0] || null;
       if (!report) return res.status(404).json({ error: "Report not found." });
       // Invited subscriber view: never staff fields; model output only once approved; location + flags k-gated.
       const index = await fetchGroupIndex(sbGet);
-      return res.status(200).json({ success: true, report: toReportView(report, { invited: true, index }) });
+      return res.status(200).json({ success: true, report: toReportView(hydrateReportSecrets(report), { invited: true, index }) });
     }
 
     return res.status(400).json({ error: "Invalid action." });
