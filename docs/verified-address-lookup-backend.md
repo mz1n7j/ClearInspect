@@ -1,7 +1,7 @@
 # Verified Address Lookup (VAL): backend (dormant)
 
 Status: built on `val-backend` (from `privacy-policy-backend` @ bd3ed61, the branch head at push time; it includes 742ba8b). **Everything is off.** `VAL_ENABLED` is off
-unless exactly `"true"`, and it does not go on without Ryan. Migration `0009_verified_address_lookup.sql` is **not applied**.
+unless exactly `"true"`, and it does not go on without Ryan. Migrations `0009_verified_address_lookup.sql` and `0010_val_confirmations_and_consent.sql` are **not applied**.
 
 Spec: Legal's VAL spec v0.2 (approved). Plan: InspectDevBackend VAL plan. Contract: InspectDevFrontend VAL plan §4.
 Ryan's decisions applied: owner withhold is **free** (takes effect after staff verify ownership; revokes every active
@@ -17,7 +17,7 @@ served only through `/api/val`); merging dormant code is approved.
 | `VAL_PROOF_DELETION_EXECUTE` | Maintenance cron actually deletes proofs due for deletion. Otherwise it is a dry run (counts only). |
 | `VAL_IMAGE_PURE_JS` | Force the pure-JS image path (testing). Default uses sharp. |
 
-Turn-on order: apply 0009 -> deploy -> QA canaries -> consent flag -> `VAL_ENABLED` (Ryan) -> after a dry-run report, `VAL_PROOF_DELETION_EXECUTE`.
+Turn-on order: apply 0009+0010 -> deploy -> QA canaries -> consent flag -> `VAL_ENABLED` (Ryan) -> after a dry-run report, `VAL_PROOF_DELETION_EXECUTE`.
 
 ## API: `POST /api/val` `{action, ...}`, `Authorization: Bearer <session>`
 
@@ -31,7 +31,7 @@ unknown id): **`403 VAL_UNAVAILABLE`**, identical in every case. `401 AUTH_REQUI
 | Action | Request | Response |
 |---|---|---|
 | `request_create` | `role` (`owner`\|`buyer`\|`realtor`), `address{line1,unit?,city,state,zip5}`, `legalName`, `entityName?`, `attested:true`, `closingDate?` (YYYY-MM-DD, buyer / realtor contract path), realtor: `trecLicense` + `linkPath` (`listing`\|`contract`\|`client`), plus `listingRef` (listing) or `clientEmail` (client) | `{requestId:"vrq_…", status:"received"}` for every address. Never reads reports. Client-path emails are sent only when the email already has an active grant at the address; the response is the same either way. `409 VAL_CAP_REACHED` when active grants + in-flight requests >= cap (3). |
-| `evidence_upload` (alias `evidence_upload_url`) | `requestId`, `kind` (`proof`\|`authority`\|`contract`\|`listing_evidence`), `contentType`, `bytes` (size in bytes, <= 10 MB). No filename. | `{evidenceId:"evd_…", uploadUrl}` plus `method:"PUT"`, `headers`, `expiresAt`, `maxBytes`. Browser PUTs the file to `uploadUrl`. Frontend adds the exact Supabase storage host to `connect-src` at launch (this branch does not change the CSP). Max 5 per kind, 10 per request. |
+| `evidence_upload` (alias `evidence_upload_url`) | `requestId`, `kind` (`proof`\|`authority`\|`contract`\|`listing_evidence`), `contentType`, `sizeBytes` (size in bytes, <= 10 MB; `bytes` accepted as an alias). No filename. | `{evidenceId:"evd_…", uploadUrl}` plus `method:"PUT"`, `headers:{"Content-Type", "x-upsert"}`, `expiresAt`, `maxBytes`. The signed `uploadUrl` already includes the token in the query string, so the browser PUT sends only those two headers (never Authorization). Frontend adds the exact Supabase storage host to `connect-src` at launch (this branch does not change the CSP). Max 5 per kind, 10 per request. |
 | `evidence_finalize` | `requestId`, `evidenceId` | `{evidenceId, status:"stored"}`. `requestId` must match the evidence's request, otherwise `403 VAL_UNAVAILABLE`. 10-minute window (`410 UPLOAD_EXPIRED`). Verifies size and magic bytes (`422 EVIDENCE_REJECTED`), encrypts into `val-proofs`, deletes the quarantine copy. |
 | `request_list` | — | `{requests:[{requestId, role, status, updatedAt, message, evidence:[{evidenceId, kind, status}]}]}`. Status `received\|needs_more_evidence\|approved\|denied\|expired\|closed`. No address on requests. `message` only for needs_more_evidence / denied (staff-written, generic). |
 | `grants_list` | — | `{max, used, grants:[{grantId:"grt_…", role, addressDisplay, address:{display,line1,unit,city,state,zip5}, startsAt, endsAt, status:"active"}]}` |

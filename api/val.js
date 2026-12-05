@@ -278,7 +278,7 @@ async function evidenceUploadUrl(ctx) {
   const r = await myRequest(ctx, body.requestId, "id,public_id,role,status");
   if (!r || !IN_FLIGHT.includes(r.status)) return unavailable(res);
   const kind = canonKind(str(body.kind, 40)), contentType = str(body.contentType, 60).toLowerCase();
-  const size = Number(body.bytes != null ? body.bytes : body.sizeBytes);
+  const size = Number(body.sizeBytes != null ? body.sizeBytes : body.bytes);
   if (!KINDS_BY_ROLE[r.role].has(kind)) return err(res, 400, "EVIDENCE_KIND_INVALID");
   if (!EVIDENCE_TYPES.has(contentType)) return err(res, 415, "EVIDENCE_TYPE_NOT_ALLOWED");
   if (!Number.isInteger(size) || size < 1 || size > MAX_EVIDENCE_BYTES) return err(res, 413, "EVIDENCE_TOO_LARGE");

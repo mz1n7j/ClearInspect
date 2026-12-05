@@ -241,3 +241,16 @@ test("vercel.json does not widen connect-src (Frontend owns the CSP addition at 
   assert.strictEqual(connect, "'self'");
   assert.ok(cfg.crons.some((c) => c.path === "/api/val-maintenance"));
 });
+
+test("buildSignedUploadUrl puts the token in the query string for every Supabase response shape", () => {
+  const { buildSignedUploadUrl } = require("../server/val/sb");
+  const SB = "https://uvgroujcitnpcnvqrnwe.supabase.co";
+  const token = "signed-upload-token";
+  const expectUrl = `${SB}/storage/v1/object/upload/sign/val-quarantine/vrq_x/evd_y?token=${token}`;
+  assert.strictEqual(buildSignedUploadUrl(SB, { url: `/object/upload/sign/val-quarantine/vrq_x/evd_y?token=${token}` }), expectUrl);
+  assert.strictEqual(buildSignedUploadUrl(SB, { url: "/object/upload/sign/val-quarantine/vrq_x/evd_y", token }), expectUrl);
+  assert.strictEqual(buildSignedUploadUrl(SB, { signedURL: "/storage/v1/object/upload/sign/val-quarantine/vrq_x/evd_y", token }), expectUrl);
+  assert.strictEqual(buildSignedUploadUrl(SB, { signedUrl: expectUrl }), expectUrl);
+  assert.strictEqual(buildSignedUploadUrl(SB, { url: "/object/upload/sign/val-quarantine/vrq_x/evd_y" }), null, "token missing");
+  assert.strictEqual(buildSignedUploadUrl(SB, { token }), null, "path missing");
+});

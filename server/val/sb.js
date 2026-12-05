@@ -36,14 +36,14 @@ function client({ SB, SK }) {
     },
     storage: {
       // Signed upload URL (Supabase: POST /object/upload/sign/{bucket}/{path}). x-upsert false => one object only.
+      // The returned URL already includes the token in the query string, so the browser PUT only needs
+      // Content-Type and x-upsert (never Authorization).
       async signUpload(bucket, path) {
         if (!ok()) return null;
         try {
           const r = await fetch(`${SB}/storage/v1/object/upload/sign/${encPath(bucket, path)}`, { method: "POST", headers: H({ "Content-Type": "application/json", "x-upsert": "false" }), body: "{}" });
           if (!r.ok) return null;
-          const d = await r.json();
-          const rel = d && (d.url || d.signedURL);
-          return rel ? `${SB}/storage/v1${rel.startsWith("/") ? "" : "/"}${rel}` : null;
+          return buildSignedUploadUrl(SB, await r.json());
         } catch (_) { return null; }
       },
       async get(bucket, path) {
@@ -66,4 +66,27 @@ function client({ SB, SK }) {
 }
 
 const q = (v) => encodeURIComponent(String(v));
-module.exports = { client, q };
+
+// Assemble a PUT URL that already carries the token as a query param. Accepts the usual
+// Supabase shapes (relative /object/..., /storage/v1/..., or an absolute URL, plus a
+// separate `token` field). Returns null when the token is missing — the client will not
+// send Authorization.
+function buildSignedUploadUrl(SB, d) {
+  if (!SB || !d || typeof d !== "object") return null;
+  const rel = d.url || d.signedURL || d.signedUrl;
+  if (!rel || typeof rel !== "string") return null;
+  let url;
+  try {
+    if (/^https?:\/\//i.test(rel)) url = new URL(rel);
+    else {
+      const pathPart = rel.startsWith("/") ? rel : `/${rel}`;
+      url = new URL(pathPart.startsWith("/storage/v1/") ? `${SB}${pathPart}` : `${SB}/storage/v1${pathPart}`);
+    }
+  } catch (_) { return null; }
+  const token = typeof d.token === "string" ? d.token : "";
+  if (token && !url.searchParams.get("token")) url.searchParams.set("token", token);
+  if (!url.searchParams.get("token")) return null;
+  return url.toString();
+}
+
+module.exports = { client, q, buildSignedUploadUrl };
