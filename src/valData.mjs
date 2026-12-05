@@ -24,49 +24,56 @@ export const isVrqId = (v) => typeof v === "string" && RE_VRQ.test(v);
 export const isGrtId = (v) => typeof v === "string" && RE_GRT.test(v);
 export const isImgId = (v) => typeof v === "string" && RE_IMG.test(v);
 export const isEvdId = (v) => typeof v === "string" && RE_EVD.test(v);
+const RE_WHD = idRe("whd");
+
 export const isAcctId = (v) => typeof v === "string" && RE_ACCT.test(v);
+export const isWhdId = (v) => typeof v === "string" && RE_WHD.test(v);
 export const isRptId = (v) => typeof v === "string" && isPublicReportId(v);
 
 export const ROLES = ["owner", "buyer", "realtor"];
-export const LINK_PATHS = ["listing", "contract", "client"];
-export const REQUEST_STATUSES = ["received", "needs_more_evidence", "approved", "denied", "revoked", "expired", "closed"];
+export const LINK_PATHS = ["listing_agreement", "buyer_representation", "contract", "client_authorization"];
+export const REQUEST_STATUSES = ["received", "needs_more_evidence", "approved", "denied", "expired", "closed"];
+export const WITHHOLD_STATUSES = ["pending_review", "active", "rejected", "cleared"];
+export const FINDING_CATEGORIES = ["significant_defect", "notable_issue", "minor_observation"];
+export const FINDING_SEVERITIES = ["critical", "major", "moderate", "minor"];
 
 // ── Evidence file rules (client side; the server re-checks) ───────────
 export const EVIDENCE_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
 export const EVIDENCE_MAX_BYTES = 10 * 1024 * 1024;
-export const EVIDENCE_MAX_PER_KIND = 5;
+export const EVIDENCE_MAX_PER_REQUEST = 10;
 export const EVIDENCE_ACCEPT = "application/pdf,image/jpeg,image/png,image/webp";
 
-export function evidenceRejection(file, existingCount = 0) {
+export function evidenceRejection(file, existingCount = 0, maxBytes = EVIDENCE_MAX_BYTES) {
   if (!file || typeof file !== "object") return "type";
   if (!EVIDENCE_TYPES.includes(file.type)) return "type";
   if (!(file.size > 0)) return "empty";
-  if (file.size > EVIDENCE_MAX_BYTES) return "size";
-  if (existingCount >= EVIDENCE_MAX_PER_KIND) return "count";
+  const cap = Number.isInteger(maxBytes) && maxBytes > 0 ? Math.min(maxBytes, EVIDENCE_MAX_BYTES) : EVIDENCE_MAX_BYTES;
+  if (file.size > cap) return "size";
+  if (existingCount >= EVIDENCE_MAX_PER_REQUEST) return "count";
   return null;
 }
 
-// Evidence kinds by role. `required` means at least one file.
-export function evidenceSlots(role, { entity = false, linkPath = "" } = {}) {
+// Evidence kinds by role, matching the backend contract. `required` means at least one file.
+export function evidenceSlots(role, { entity = false } = {}) {
   if (role === "owner") {
-    return [{ kind: "proof", required: true }, ...(entity ? [{ kind: "authority", required: true }] : [])];
+    return [
+      { kind: "ownership_proof", required: true },
+      ...(entity ? [{ kind: "authority_doc", required: true }] : []),
+      { kind: "other", required: false },
+    ];
   }
-  if (role === "buyer") return [{ kind: "contract", required: true }];
-  if (role === "realtor") {
-    if (linkPath === "contract") return [{ kind: "contract", required: true }];
-    if (linkPath === "listing") return [{ kind: "listing_evidence", required: false }];
-    return [];
-  }
+  if (role === "buyer") return [{ kind: "executed_contract", required: true }, { kind: "other", required: false }];
+  if (role === "realtor") return [{ kind: "realtor_authorization", required: true }, { kind: "other", required: false }];
   return [];
 }
 
 // ── Request form ──────────────────────────────────────────────────────
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const clean = (v, max = 200) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+export const trecDigits = (v) => String(v == null ? "" : v).replace(/\D/g, "").slice(0, 10);
 
 export const emptyRequestForm = () => ({
   role: "", line1: "", unit: "", city: "", state: "", zip5: "", legalName: "", entityName: "",
-  trecLicense: "", linkPath: "", listingRef: "", clientEmail: "", attested: false,
+  trecLicense: "", linkPath: "", closingDate: "", attested: false,
 });
 
 export function validateRequestForm(form, filesByKind = {}) {
@@ -80,12 +87,15 @@ export function validateRequestForm(form, filesByKind = {}) {
   if (!clean(f.legalName)) errors.legalName = true;
   if (f.role === "realtor") {
     // An active license alone is never enough: a link path is required too.
-    if (!/^[A-Za-z0-9-]{3,16}$/.test(clean(f.trecLicense, 16))) errors.trecLicense = true;
+    const digits = trecDigits(f.trecLicense);
+    if (digits.length < 4 || digits.length > 10) errors.trecLicense = true;
     if (!LINK_PATHS.includes(f.linkPath)) errors.linkPath = true;
-    if (f.linkPath === "listing" && !clean(f.listingRef)) errors.listingRef = true;
-    if (f.linkPath === "client" && !EMAIL_RE.test(clean(f.clientEmail, 254))) errors.clientEmail = true;
   }
-  const slots = evidenceSlots(f.role, { entity: !!clean(f.entityName), linkPath: f.linkPath });
+  const date = clean(f.closingDate, 10);
+  if (date && (f.role === "buyer" || (f.role === "realtor" && f.linkPath === "contract"))) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) errors.closingDate = true;
+  }
+  const slots = evidenceSlots(f.role, { entity: !!clean(f.entityName) });
   for (const s of slots) {
     if (s.required && !((filesByKind && filesByKind[s.kind]) || []).length) errors.evidence = true;
   }
@@ -107,16 +117,16 @@ export function buildRequestBody(form) {
       state: clean(f.state, 2).toUpperCase(),
       zip5: clean(f.zip5, 5),
     },
-    legalName: clean(f.legalName),
+    legalName: clean(f.legalName, 120),
     attested: true,
   };
-  if (clean(f.entityName)) body.entityName = clean(f.entityName);
+  if (clean(f.entityName)) body.entityName = clean(f.entityName, 160);
   if (f.role === "realtor") {
-    body.trecLicense = clean(f.trecLicense, 16);
+    body.trecLicense = trecDigits(f.trecLicense);
     body.linkPath = f.linkPath;
-    if (f.linkPath === "listing") body.listingRef = clean(f.listingRef);
-    if (f.linkPath === "client") body.clientEmail = clean(f.clientEmail, 254).toLowerCase();
   }
+  const date = clean(f.closingDate, 10);
+  if (date && (f.role === "buyer" || (f.role === "realtor" && f.linkPath === "contract"))) body.closingDate = date;
   return body;
 }
 
@@ -138,6 +148,9 @@ export function mapValError(status, code) {
   if (status === 401) return "auth";
   if (status === 429 || code === "RATE_LIMITED") return "rate";
   if (code === "EMAIL_UNCONFIRMED") return "email";
+  if (code === "VAL_CAP_REACHED") return "cap";
+  if (status === 410 || code === "UPLOAD_EXPIRED") return "expired";
+  if (code === "EVIDENCE_REJECTED") return "rejected";
   if (status === 403 || status === 404 || code === "VAL_UNAVAILABLE") return "unavailable";
   return "error";
 }
@@ -202,6 +215,22 @@ export function normalizeRequests(data) {
   return out;
 }
 
+export function normalizeWithholds(data) {
+  const list = data && typeof data === "object" && Array.isArray(data.withholds) ? data.withholds : [];
+  const out = [];
+  for (const w of list) {
+    if (!w || !isWhdId(w.withholdId)) continue;
+    if (!WITHHOLD_STATUSES.includes(w.status)) continue;
+    out.push({
+      withholdId: w.withholdId,
+      status: w.status,
+      requestedAt: typeof w.requestedAt === "string" ? w.requestedAt.slice(0, 40) : "",
+      appliedAt: typeof w.appliedAt === "string" ? w.appliedAt.slice(0, 40) : "",
+    });
+  }
+  return out;
+}
+
 const SEVERITY_RE = /^[a-z][a-z _-]{0,23}$/;
 
 export function normalizeValView(data) {
@@ -210,8 +239,19 @@ export function normalizeValView(data) {
   const w = d.watermark && typeof d.watermark === "object" ? d.watermark : null;
   // Fail closed: no valid watermark reference, no view.
   if (!w || !isAcctId(w.accountRef)) return null;
-  const display = str(d.address && d.address.display, 200);
+  const srcAddr = d.address && typeof d.address === "object" ? d.address : {};
+  const display = str(srcAddr.display, 200);
   if (!display) return null;
+  // Allowlisted address fields only. The UI shows `display` as the heading
+  // and does not parse or rearrange the structured parts.
+  const address = {
+    display,
+    line1: str(srcAddr.line1, 200),
+    unit: str(srcAddr.unit, 40),
+    city: str(srcAddr.city, 80),
+    state: str(srcAddr.state, 2).toUpperCase(),
+    zip5: str(srcAddr.zip5, 5),
+  };
   const reports = [];
   for (const r of Array.isArray(d.reports) ? d.reports.slice(0, 20) : []) {
     if (!r || !isRptId(r.id)) continue;
@@ -222,10 +262,11 @@ export function normalizeValView(data) {
       const description = str(x.description, 1500);
       if (!description) continue;
       const sev = typeof x.severity === "string" ? x.severity.toLowerCase().trim() : "";
+      const cat = typeof x.category === "string" ? x.category.toLowerCase().trim() : "";
       findings.push({
         component: str(x.component, 120),
-        category: str(x.category, 120),
-        severity: SEVERITY_RE.test(sev) ? sev : "observation",
+        category: FINDING_CATEGORIES.includes(cat) ? cat : "",
+        severity: FINDING_SEVERITIES.includes(sev) ? sev : (SEVERITY_RE.test(sev) ? sev : "moderate"),
         description,
       });
     }
@@ -249,7 +290,7 @@ export function normalizeValView(data) {
     });
   }
   return {
-    address: { display },
+    address,
     reports,
     watermark: {
       accountRef: w.accountRef,
@@ -271,10 +312,11 @@ export function normalizeConfirmInfo(data) {
 export const isConfirmToken = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{16,200}$/.test(v);
 
 // ── Evidence upload (signed single-use URL, then finalize) ────────────
-// The server returns { evidenceId: "evd_...", uploadUrl } (10 minutes,
-// single use, private quarantine bucket, server-generated evd_ path). The
-// browser PUTs the file straight to that URL. The CSP must allow the
-// Supabase storage host in connect-src (launch step, not in this change).
+// The server returns { evidenceId, uploadUrl, method:"PUT", headers, expiresAt,
+// maxBytes } (10-minute finalize window, private quarantine bucket, server-
+// generated evd_ path). The browser sends the file to uploadUrl with the
+// returned method and headers (no credentials, no referrer). The CSP must
+// allow the Supabase storage host in connect-src (a launch step).
 export function isAllowedUploadUrl(u) {
   let url;
   try {
@@ -291,23 +333,44 @@ export function isAllowedUploadUrl(u) {
   );
 }
 
-// Only the content type and size go to the server. The file NAME is never
-// sent (names often hold personal data).
+// Only Content-Type and x-upsert are forwarded. Never Authorization or Cookie.
+export function pickUploadHeaders(headers, contentType) {
+  const out = {};
+  if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (typeof k !== "string" || typeof v !== "string") continue;
+      if (v.length > 200) continue;
+      const n = k.toLowerCase();
+      if (n === "content-type" || n === "x-upsert") out[k] = v;
+    }
+  }
+  if (!Object.keys(out).some((k) => k.toLowerCase() === "content-type")) out["Content-Type"] = contentType;
+  return out;
+}
+
+// Only the content type and size go to the issue call. The file NAME is never sent.
 export async function uploadEvidence(token, requestId, kind, file, fetchImpl) {
   const f = fetchImpl || fetch;
   const bad = evidenceRejection(file, 0);
   if (bad) return { ok: false, kind: "file" };
   const issued = await callVal(token, {
-    action: "evidence_upload", requestId, kind, contentType: file.type, bytes: file.size,
+    action: "evidence_upload_url", requestId, kind, contentType: file.type, sizeBytes: file.size,
   }, f);
   if (!issued.ok) return { ok: false, kind: issued.kind };
   const d = issued.data || {};
   if (!isEvdId(d.evidenceId) || !isAllowedUploadUrl(d.uploadUrl)) return { ok: false, kind: "error" };
+  const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
+  if (method !== "PUT") return { ok: false, kind: "error" };
+  const maxBytes = Number(d.maxBytes);
+  if (Number.isInteger(maxBytes) && maxBytes > 0 && file.size > maxBytes) return { ok: false, kind: "file" };
+  if (d.expiresAt && !Number.isNaN(Date.parse(d.expiresAt)) && Date.parse(d.expiresAt) < Date.now()) {
+    return { ok: false, kind: "expired" };
+  }
   let put;
   try {
     put = await f(d.uploadUrl, {
       method: "PUT",
-      headers: { "Content-Type": file.type },
+      headers: pickUploadHeaders(d.headers, file.type),
       body: file,
       credentials: "omit",
       referrerPolicy: "no-referrer",
@@ -332,7 +395,17 @@ export async function fetchValBlob(token, payload, typePrefix, fetchImpl, maxByt
   } catch {
     return { ok: false, kind: "error", blob: null };
   }
-  if (!res.ok) return { ok: false, kind: mapValError(res.status), blob: null };
+  if (!res.ok) {
+    let code;
+    try {
+      const ct = (res.headers && typeof res.headers.get === "function" && res.headers.get("content-type")) || "";
+      if (String(ct).includes("json")) {
+        const errBody = await res.json();
+        code = errBody && typeof errBody === "object" ? errBody.code : undefined;
+      }
+    } catch { /* ignore */ }
+    return { ok: false, kind: mapValError(res.status, code), blob: null };
+  }
   let blob;
   try {
     blob = await res.blob();

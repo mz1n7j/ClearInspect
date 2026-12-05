@@ -73,27 +73,30 @@ test("evidence rules: pdf/jpeg/png/webp only, 10 MB cap, 5 per kind", async () =
   assert.equal(d.evidenceRejection({ type: "image/png", size: 0 }), "empty");
   assert.equal(d.evidenceRejection({ type: "image/png", size: 10 * 1024 * 1024 }), null);
   assert.equal(d.evidenceRejection({ type: "image/png", size: 10 * 1024 * 1024 + 1 }), "size");
-  assert.equal(d.evidenceRejection({ type: "image/png", size: 5 }, 5), "count");
+  assert.equal(d.evidenceRejection({ type: "image/png", size: 5 }, 10), "count");
+  assert.equal(d.evidenceRejection({ type: "image/png", size: 5 }, 9), null);
+  assert.equal(d.evidenceRejection({ type: "image/png", size: 100 }, 0, 50), "size", "honors a tighter maxBytes");
 });
 
 test("request form: realtor needs a TREC license AND an address-link path; license alone cannot be submitted", async () => {
   const d = await load("valData.mjs");
   const base = { ...d.emptyRequestForm(), role: "realtor", line1: "123 Example St", city: "Austin", state: "TX", zip5: "78701", legalName: "Pat Example", attested: true };
-  let e = d.validateRequestForm({ ...base, trecLicense: "123456" }, {});
+  const auth = { realtor_authorization: [{ type: "application/pdf", size: 5 }] };
+  let e = d.validateRequestForm({ ...base, trecLicense: "123456" }, auth);
   assert.ok(e.linkPath, "link path required");
-  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "listing" }, {});
-  assert.ok(e.listingRef);
-  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "listing", listingRef: "MLS 0001" }, {});
+  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "listing_agreement" }, auth);
   assert.deepEqual(e, {});
   e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "contract" }, {});
-  assert.ok(e.evidence, "contract path needs the executed contract");
-  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "contract" }, { contract: [{ type: "application/pdf", size: 5 }] });
+  assert.ok(e.evidence, "realtor needs written authorization evidence");
+  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "contract" }, auth);
   assert.deepEqual(e, {});
-  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "client", clientEmail: "not-an-email" }, {});
-  assert.ok(e.clientEmail);
-  e = d.validateRequestForm({ ...base, trecLicense: "", linkPath: "client", clientEmail: "client@example.com" }, {});
-  assert.ok(e.trecLicense);
-  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "client", clientEmail: "client@example.com", attested: false }, {});
+  e = d.validateRequestForm({ ...base, trecLicense: "12", linkPath: "client_authorization" }, auth);
+  assert.ok(e.trecLicense, "TREC must be 4 to 10 digits");
+  e = d.validateRequestForm({ ...base, trecLicense: "TREC-123456", linkPath: "buyer_representation" }, auth);
+  assert.deepEqual(e, {}, "punctuation is stripped from the license");
+  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "listing" }, auth);
+  assert.ok(e.linkPath, "legacy listing path is rejected");
+  e = d.validateRequestForm({ ...base, trecLicense: "123456", linkPath: "client_authorization", attested: false }, auth);
   assert.ok(e.attest);
 });
 
@@ -101,10 +104,13 @@ test("request form: owner needs proof (and authority for an entity); buyer needs
   const d = await load("valData.mjs");
   const base = { ...d.emptyRequestForm(), line1: "123 Example St", city: "Austin", state: "TX", zip5: "78701", legalName: "Pat Example", attested: true };
   assert.ok(d.validateRequestForm({ ...base, role: "owner" }, {}).evidence);
-  assert.deepEqual(d.validateRequestForm({ ...base, role: "owner" }, { proof: [{}] }), {});
-  assert.ok(d.validateRequestForm({ ...base, role: "owner", entityName: "Example LLC" }, { proof: [{}] }).evidence);
-  assert.deepEqual(d.validateRequestForm({ ...base, role: "owner", entityName: "Example LLC" }, { proof: [{}], authority: [{}] }), {});
+  assert.deepEqual(d.validateRequestForm({ ...base, role: "owner" }, { ownership_proof: [{}] }), {});
+  assert.ok(d.validateRequestForm({ ...base, role: "owner", entityName: "Example LLC" }, { ownership_proof: [{}] }).evidence);
+  assert.deepEqual(d.validateRequestForm({ ...base, role: "owner", entityName: "Example LLC" }, { ownership_proof: [{}], authority_doc: [{}] }), {});
   assert.ok(d.validateRequestForm({ ...base, role: "buyer" }, {}).evidence);
+  assert.deepEqual(d.validateRequestForm({ ...base, role: "buyer" }, { executed_contract: [{}] }), {});
+  assert.ok(d.validateRequestForm({ ...base, role: "buyer", closingDate: "not-a-date" }, { executed_contract: [{}] }).closingDate);
+  assert.deepEqual(d.validateRequestForm({ ...base, role: "buyer", closingDate: "2026-08-01" }, { executed_contract: [{}] }), {});
   assert.ok(d.validateRequestForm({ ...base, role: "uploader" }, {}).role, "the uploader role is not a grant role");
   assert.ok(d.validateRequestForm({ ...base, role: "owner", state: "Texas" }, { proof: [{}] }).state);
   assert.ok(d.validateRequestForm({ ...base, role: "owner", zip5: "7870" }, { proof: [{}] }).zip5);
@@ -112,14 +118,17 @@ test("request form: owner needs proof (and authority for an entity); buyer needs
 
 test("buildRequestBody sends only the fields for the role and no files or file names", async () => {
   const d = await load("valData.mjs");
-  const owner = d.buildRequestBody({ ...d.emptyRequestForm(), role: "owner", line1: " 123 Example St ", unit: "", city: "Austin", state: "tx", zip5: "78701", legalName: "Pat Example", trecLicense: "999999", clientEmail: "x@example.com", attested: true });
+  const owner = d.buildRequestBody({ ...d.emptyRequestForm(), role: "owner", line1: " 123 Example St ", unit: "", city: "Austin", state: "tx", zip5: "78701", legalName: "Pat Example", trecLicense: "999999", attested: true });
   assert.deepEqual(Object.keys(owner).sort(), ["action", "address", "attested", "legalName", "role"]);
   assert.equal(owner.address.state, "TX");
   assert.equal(owner.address.line1, "123 Example St");
-  const realtor = d.buildRequestBody({ ...d.emptyRequestForm(), role: "realtor", line1: "1 A St", city: "Austin", state: "TX", zip5: "78701", legalName: "Pat Example", trecLicense: "123456", linkPath: "client", clientEmail: "Client@Example.com", attested: true });
-  assert.equal(realtor.linkPath, "client");
-  assert.equal(realtor.clientEmail, "client@example.com");
+  const realtor = d.buildRequestBody({ ...d.emptyRequestForm(), role: "realtor", line1: "1 A St", city: "Austin", state: "TX", zip5: "78701", legalName: "Pat Example", trecLicense: "TREC-123456", linkPath: "client_authorization", attested: true });
+  assert.equal(realtor.linkPath, "client_authorization");
+  assert.equal(realtor.trecLicense, "123456");
   assert.equal("listingRef" in realtor, false);
+  assert.equal("clientEmail" in realtor, false);
+  const buyer = d.buildRequestBody({ ...d.emptyRequestForm(), role: "buyer", line1: "1 A St", city: "Austin", state: "TX", zip5: "78701", legalName: "Pat Example", closingDate: "2026-08-01", attested: true });
+  assert.equal(buyer.closingDate, "2026-08-01");
 });
 
 // ── network layer ─────────────────────────────────────────────────────
@@ -145,6 +154,11 @@ test("403 and 404 map to ONE generic error; 401 is auth; 429 is rate; unconfirme
   assert.equal(d.mapValError(401), "auth");
   assert.equal(d.mapValError(429), "rate");
   assert.equal(d.mapValError(403, "EMAIL_UNCONFIRMED"), "email");
+  assert.equal(d.mapValError(409, "VAL_CAP_REACHED"), "cap");
+  assert.equal(d.mapValError(429, "RATE_LIMITED"), "rate");
+  assert.equal(d.mapValError(410, "UPLOAD_EXPIRED"), "expired");
+  assert.equal(d.mapValError(410), "expired");
+  assert.equal(d.mapValError(422, "EVIDENCE_REJECTED"), "rejected");
   assert.equal(d.mapValError(500), "error");
   const fake = async () => ({ ok: false, status: 403, json: async () => ({ code: "VAL_UNAVAILABLE", message: "secret detail", address: FAKE_ADDR }) });
   const r = await d.callVal("tok", { action: "val_view", grantId: GRT }, fake);
@@ -160,15 +174,18 @@ test("normalizeValView keeps the allowlist and drops planted keys (scores, origi
   dirty.reports[0].fraud_risk = "high";
   dirty.reports[0].findings[0].reviewerEmail = "pat@example.com";
   dirty.reports[0].photos[0].storagePath = "private/x.jpg";
-  dirty.address.zip5 = "78701";
+  dirty.address.secretNote = "do not keep";
   const v = d.normalizeValView(dirty);
   const text = JSON.stringify(v);
-  for (const bad of ["Inspector A", "91", "uuid", "original", "Pat Buyer", "grade", "fraud", "pat@example.com", "storagePath", "private/x.jpg"]) assert.ok(!text.includes(bad), bad);
+  for (const bad of ["Inspector A", "original", "Pat Buyer", "grade", "fraud", "pat@example.com", "storagePath", "private/x.jpg", "secretNote", "internalId", "inspectorName", "trust_score"]) assert.ok(!text.includes(bad), bad);
   assert.deepEqual(Object.keys(v).sort(), ["address", "reports", "watermark"]);
+  assert.deepEqual(Object.keys(v.address).sort(), ["city", "display", "line1", "state", "unit", "zip5"]);
   assert.deepEqual(Object.keys(v.reports[0]).sort(), ["findings", "id", "inspectionYear", "photos"]);
   assert.deepEqual(Object.keys(v.reports[0].findings[0]).sort(), ["category", "component", "description", "severity"]);
   assert.deepEqual(Object.keys(v.reports[0].photos[0]).sort(), ["caption", "height", "id", "width"]);
   assert.equal(v.reports[0].inspectionYear, 2024);
+  assert.equal(v.watermark.notice, "Confidential. For the verified user only. No redistribution.");
+  assert.equal(v.watermark.accountRef, ACCT);
 });
 
 test("normalizeValView fails closed without a valid acct_ watermark, drops bad ids, and allows empty reports", async () => {
@@ -192,7 +209,7 @@ test("grants and requests: only valid ids and statuses survive; no address on re
   assert.equal(JSON.stringify(r).includes(FAKE_ADDR), false);
 });
 
-test("evidence upload: signed URL, direct PUT, then finalize; file name never sent; foreign hosts refused", async () => {
+test("evidence upload: evidence_upload_url, returned method and headers on PUT, sizeBytes, then finalize; file name never sent; foreign hosts refused", async () => {
   const d = await load("valData.mjs");
   assert.equal(d.isAllowedUploadUrl("https://exampleproject.supabase.co/storage/v1/object/upload/sign/q/evd_x?token=t"), true);
   assert.equal(d.isAllowedUploadUrl("http://exampleproject.supabase.co/storage/v1/object/upload/sign/q/x"), false);
@@ -200,36 +217,65 @@ test("evidence upload: signed URL, direct PUT, then finalize; file name never se
   assert.equal(d.isAllowedUploadUrl("https://exampleproject.supabase.co.evil.com/storage/v1/x"), false);
   assert.equal(d.isAllowedUploadUrl("https://u:p@exampleproject.supabase.co/storage/v1/x"), false);
   assert.equal(d.isAllowedUploadUrl("not a url"), false);
+  const signed = "https://exampleproject.supabase.co/storage/v1/object/upload/sign/q/" + EVD + "?token=t";
+  const issueBody = {
+    evidenceId: EVD, uploadUrl: signed, method: "PUT",
+    headers: { "Content-Type": "application/pdf", "x-upsert": "false", Authorization: "Bearer leaked", Cookie: "x=1" },
+    expiresAt: "2099-01-01T00:00:00Z", maxBytes: 10 * 1024 * 1024,
+  };
   const calls = [];
   const fake = async (url, init) => {
     calls.push([url, init]);
     if (url === "/api/val") {
       const b = JSON.parse(init.body);
-      if (b.action === "evidence_upload") return { ok: true, status: 200, json: async () => ({ evidenceId: EVD, uploadUrl: "https://exampleproject.supabase.co/storage/v1/object/upload/sign/q/" + EVD + "?token=t" }) };
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (b.action === "evidence_upload_url") return { ok: true, status: 200, json: async () => issueBody };
+      return { ok: true, status: 200, json: async () => ({ evidenceId: EVD, status: "stored" }) };
     }
     return { ok: true, status: 200 };
   };
   const file = { name: "Pat-Example-Deed.pdf", type: "application/pdf", size: 2048 };
-  const r = await d.uploadEvidence("tok", VRQ, "proof", file, fake);
+  const r = await d.uploadEvidence("tok", VRQ, "ownership_proof", file, fake);
   assert.equal(r.ok, true);
   assert.equal(calls.length, 3);
   const issue = JSON.parse(calls[0][1].body);
-  assert.deepEqual(issue, { action: "evidence_upload", requestId: VRQ, kind: "proof", contentType: "application/pdf", bytes: 2048 });
+  assert.deepEqual(issue, { action: "evidence_upload_url", requestId: VRQ, kind: "ownership_proof", contentType: "application/pdf", sizeBytes: 2048 });
   assert.equal(JSON.stringify(calls.map((c) => (typeof c[1].body === "string" ? c[1].body : ""))).includes("Pat-Example"), false);
   assert.equal(calls[1][1].method, "PUT");
   assert.equal(calls[1][1].body, file);
   assert.equal(calls[1][1].credentials, "omit");
+  assert.equal(calls[1][1].referrerPolicy, "no-referrer");
   assert.equal(calls[1][1].headers.Authorization, undefined, "the bearer token never goes to the storage host");
+  assert.equal(calls[1][1].headers.Cookie, undefined);
+  assert.deepEqual(calls[1][1].headers, { "Content-Type": "application/pdf", "x-upsert": "false" });
   assert.deepEqual(JSON.parse(calls[2][1].body), { action: "evidence_finalize", requestId: VRQ, evidenceId: EVD });
-  // a bad file never reaches the network
   const none = [];
-  const bad = await d.uploadEvidence("tok", VRQ, "proof", { type: "image/gif", size: 5 }, async (...a) => { none.push(a); });
+  const bad = await d.uploadEvidence("tok", VRQ, "ownership_proof", { type: "image/gif", size: 5 }, async (...a) => { none.push(a); });
   assert.equal(bad.ok, false); assert.equal(none.length, 0);
-  // a foreign upload URL is refused before any PUT
   const sent = [];
-  const evil = await d.uploadEvidence("tok", VRQ, "proof", file, async (url, init) => { sent.push(url); return { ok: true, status: 200, json: async () => ({ evidenceId: EVD, uploadUrl: "https://evil.example.com/storage/v1/x" }) }; });
+  const evil = await d.uploadEvidence("tok", VRQ, "ownership_proof", file, async (url, init) => { sent.push(url); return { ok: true, status: 200, json: async () => ({ ...issueBody, uploadUrl: "https://evil.example.com/storage/v1/x" }) }; });
   assert.equal(evil.ok, false); assert.deepEqual(sent, ["/api/val"]);
+  // respect maxBytes from the issue response
+  const oversized = await d.uploadEvidence("tok", VRQ, "ownership_proof", file, async () => ({ ok: true, status: 200, json: async () => ({ ...issueBody, maxBytes: 100 }) }));
+  assert.equal(oversized.ok, false);
+  // an expired finalize window never PUTs
+  const putCalls = [];
+  const expired = await d.uploadEvidence("tok", VRQ, "ownership_proof", file, async (url, init) => {
+    putCalls.push(url);
+    return { ok: true, status: 200, json: async () => ({ ...issueBody, expiresAt: "2020-01-01T00:00:00Z" }) };
+  });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.kind, "expired");
+  assert.deepEqual(putCalls, ["/api/val"]);
+  // finalize 410 UPLOAD_EXPIRED maps to expired
+  let n = 0;
+  const fin = await d.uploadEvidence("tok", VRQ, "ownership_proof", file, async (url) => {
+    n += 1;
+    if (url === "/api/val" && n === 1) return { ok: true, status: 200, json: async () => issueBody };
+    if (url !== "/api/val") return { ok: true, status: 200 };
+    return { ok: false, status: 410, json: async () => ({ code: "UPLOAD_EXPIRED", error: "UPLOAD_EXPIRED" }) };
+  });
+  assert.equal(fin.ok, false);
+  assert.equal(fin.kind, "expired");
 });
 
 // ── watermark ─────────────────────────────────────────────────────────
@@ -287,6 +333,30 @@ test("copy lint: marketing says 'for verified owners and buyers', never open sea
   assert.equal(VAL_COPY.emptyView, "No shareable reports are available for this address.");
   assert.equal(VAL_COPY.deniedGeneric, "Verification was not successful.");
   assert.equal(VAL_COPY.capOf(2, 3), "2 of 3 verified properties");
+  assert.equal(VAL_COPY.emailUnconfirmed, "Confirm your email to continue");
+  assert.equal(VAL_COPY.rateLimited, "Please try again later.");
+  assert.ok(VAL_COPY.capReachedError);
+  assert.ok(VAL_COPY.uploadExpired);
+  assert.ok(VAL_COPY.evidenceRejected);
+  assert.equal(VAL_COPY.withholdAction, "Withhold reports for this address");
+  assert.match(read("valCopy.mjs"), /LEGAL-REVIEW: owner withhold/);
+});
+
+test("withhold list: only whd_ ids and known statuses; no address", async () => {
+  const d = await load("valData.mjs");
+  const WHD = "whd_" + "H".repeat(22);
+  const list = d.normalizeWithholds({
+    withholds: [
+      { withholdId: WHD, status: "pending_review", requestedAt: "2026-12-04T00:00:00Z", appliedAt: null, addressDisplay: FAKE_ADDR },
+      { withholdId: "nope", status: "active" },
+      { withholdId: WHD, status: "weird" },
+    ],
+  });
+  assert.equal(list.length, 1);
+  assert.deepEqual(Object.keys(list[0]).sort(), ["appliedAt", "requestedAt", "status", "withholdId"]);
+  assert.equal(JSON.stringify(list).includes(FAKE_ADDR), false);
+  assert.ok(d.isWhdId(WHD));
+  assert.equal(d.isWhdId(GRT), false);
 });
 
 // ── render tests (esbuild bundle of valViews.jsx, server-side render) ──
@@ -349,18 +419,36 @@ test("render: home lists only this account's grants; cap indicator; button disab
   const d = await load("valData.mjs");
   const grants = d.normalizeGrants({ max: 3, used: 2, grants: [{ grantId: GRT, role: "owner", addressDisplay: FAKE_ADDR, status: "active" }] });
   const requests = d.normalizeRequests([{ requestId: VRQ, role: "buyer", status: "received", updatedAt: "2026-12-04" }, { requestId: "vrq_" + "G".repeat(22), role: "owner", status: "denied", updatedAt: "2026-12-04" }]);
-  let html = render(h(v.ValHome, { grants, requests, onOpen() {}, onRequest() {}, onAddEvidence() {} }));
+  const WHD = "whd_" + "H".repeat(22);
+  const withholds = d.normalizeWithholds({ withholds: [{ withholdId: WHD, status: "pending_review", requestedAt: "2026-12-04" }] });
+  let html = render(h(v.ValHome, { grants, requests, withholds, onOpen() {}, onRequest() {}, onAddEvidence() {}, onWithhold() {} }));
   assert.ok(html.includes("2 of 3 verified properties"));
   assert.ok(html.includes("For verified owners and buyers."));
   assert.ok(html.includes(FAKE_ADDR));
   assert.ok(html.includes("Verification was not successful."));
-  assert.doesNotMatch(html, /vrq_|grt_/, "opaque ids are not printed");
+  assert.ok(html.includes("Withhold reports for this address"));
+  assert.ok(html.includes("Under review"));
+  assert.doesNotMatch(html, /vrq_|grt_|whd_/, "opaque ids are not printed");
   assert.doesNotMatch(html, /<button[^>]*disabled[^>]*>Request access/);
   const capped = d.normalizeGrants({ max: 3, used: 3, grants: [] });
-  html = render(h(v.ValHome, { grants: capped, requests: [], onOpen() {}, onRequest() {}, onAddEvidence() {} }));
+  html = render(h(v.ValHome, { grants: capped, requests: [], withholds: [], onOpen() {}, onRequest() {}, onAddEvidence() {} }));
   assert.match(html, /<button[^>]*disabled=""[^>]*>Request access to a property<\/button>/);
   assert.ok(html.includes("Contact us to request a higher limit."));
   assert.doesNotMatch(html, /\b\d+ (reports?|results?|matches)\b/i);
+  const buyerOnly = d.normalizeGrants({ max: 3, used: 1, grants: [{ grantId: GRT, role: "buyer", addressDisplay: FAKE_ADDR, status: "active" }] });
+  html = render(h(v.ValHome, { grants: buyerOnly, requests: [], onOpen() {}, onRequest() {}, onAddEvidence() {}, onWithhold() {} }));
+  assert.doesNotMatch(html, /Withhold reports for this address/, "withhold is owner-only");
+});
+
+test("render: property view withhold is owner-only; server watermark notice is used", async () => {
+  const v = compileViews();
+  const d = await load("valData.mjs");
+  const view = d.normalizeValView(goodView({ watermark: { accountRef: ACCT, issuedAt: "2026-12-04T22:47:00-06:00", issuedAtUtc: "2026-12-05T04:47:00Z", notice: "Custom server notice." } }));
+  const owner = render(h(v.ValPropertyView, { view, grantId: GRT, role: "owner", token: "tok", onBack() {}, onCloseGrant() {}, onWithhold() {}, now: new Date("2026-12-05T04:47:00Z") }));
+  assert.ok(owner.includes("Withhold reports for this address"));
+  assert.ok(owner.includes("Custom server notice."));
+  const buyer = render(h(v.ValPropertyView, { view, grantId: GRT, role: "buyer", token: "tok", onBack() {}, onCloseGrant() {}, onWithhold() {} }));
+  assert.doesNotMatch(buyer, /Withhold reports for this address/);
 });
 
 test("render: wizard step 1 offers owner, buyer, realtor and routes uploaders to My Reports; no address box on the home screen", async () => {
@@ -400,7 +488,7 @@ function build(env) {
   return { files, all };
 }
 
-const VAL_STRINGS = ["Verified properties", "verified owners and buyers", "No shareable reports", "val_view", "grants_list", "request_list", "request_create", "evidence_upload", "evidence_finalize", "grant_close", "val_photo", "val_pdf", "realtor_confirm", "val_confirm", "grt_", "vrq_", "acct_", "evd_", "VAL_UNAVAILABLE", "data-val-", "Treated defect photos", "Verification was not successful", "Close this verification", "attest that the evidence", "Request access to a property"];
+const VAL_STRINGS = ["Verified properties", "verified owners and buyers", "No shareable reports", "val_view", "grants_list", "request_list", "request_create", "evidence_upload_url", "evidence_finalize", "grant_close", "val_photo", "val_pdf", "realtor_confirm_lookup", "realtor_confirm_accept", "val_confirm", "withhold_request", "withhold_list", "grt_", "vrq_", "acct_", "evd_", "whd_", "VAL_UNAVAILABLE", "data-val-", "Treated defect photos", "Verification was not successful", "Close this verification", "Withhold reports for this address", "attest that the evidence", "Request access to a property", "Confirm your email to continue"];
 const CONSENT_STRINGS = ["Share this report", "shareWithVerified", "consentVersion", "sharingConsent", "withdraw this anytime"];
 
 test("BUILD flags off: dist has no VAL chunk, no VAL strings and no consent text", () => {
@@ -418,6 +506,12 @@ test("BUILD flags on: VAL chunk is lazy, screens compile, consent ships in the m
   assert.ok(main);
   assert.ok(on.all.includes("No shareable reports are available for this address."));
   assert.ok(on.all.includes("Share this report"));
+  assert.ok(on.all.includes("evidence_upload_url"));
+  assert.ok(on.all.includes("realtor_confirm_lookup"));
+  assert.ok(on.all.includes("realtor_confirm_accept"));
+  assert.ok(on.all.includes("withhold_request"));
+  assert.ok(on.all.includes("Confirm your email to continue"));
+  assert.ok(!on.all.includes("realtor_confirm_info"));
   assert.ok(!on.all.includes("Download watermarked PDF"));
   assert.ok(!on.all.includes("val_pdf"), "PDF code is gone when only VAL is on");
   const pdf = build({ VITE_VAL_ENABLED: "true", VITE_VAL_PDF_ENABLED: "true" });

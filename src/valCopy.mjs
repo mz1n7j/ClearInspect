@@ -31,8 +31,13 @@ export const VAL_COPY = {
   back: "← Back",
   // Generic error: never says whether a record exists.
   unavailable: "This isn't available.",
+  emailUnconfirmed: "Confirm your email to continue",
+  emailUnconfirmedBody: "Check the inbox for your account, confirm the address, then come back here.",
+  // LEGAL-REVIEW: friendly messages for named error codes. No record details.
+  capReachedError: "You've reached the limit of verified properties. Close one, or contact us to request a higher limit.",
   rateLimited: "Please try again later.",
-  emailUnconfirmed: "Confirm your email address first, then try again.",
+  uploadExpired: "The upload window expired. Choose the file and try again.",
+  evidenceRejected: "That file couldn't be accepted. Use a PDF, JPG, PNG or WebP under 10 MB.",
   genericError: "Something went wrong. Please try again.",
   signInRequired: "Sign in to use verified properties.",
   signIn: "Sign In →",
@@ -68,23 +73,24 @@ export const VAL_COPY = {
     entityName: "Entity name (only if the property is held by an entity)",
     trecLicense: "TREC license number",
     linkPath: "How are you connected to this property?",
-    listingRef: "Listing source and listing ID",
-    clientEmail: "Your client's Inspector Trust account email",
+    closingDate: "Closing date (optional)",
   },
+  // LEGAL-REVIEW: labels for the four realtor authorization paths in the backend contract.
   linkPaths: {
-    listing: "I am the listing agent on an active listing",
+    listing_agreement: "I have a listing agreement for this property",
+    buyer_representation: "I have a buyer-representation agreement for this property",
     contract: "I am named on the executed purchase contract",
-    client: "My client (the verified owner or buyer) will confirm",
+    client_authorization: "I have written authorization from my client for this property",
   },
-  clientEmailNote: "We email your client a one-click confirmation. We never tell you whether the email matched an account.",
   evidenceHeading: "Evidence",
   evidenceKinds: {
-    proof: { label: "Proof of ownership", hint: "For example a tax bill, deed, closing statement or utility bill." },
-    authority: { label: "Entity authority document", hint: "Shows you may act for the entity." },
-    contract: { label: "Executed purchase contract", hint: "The complete, signed contract." },
-    listing_evidence: { label: "Listing evidence (optional)", hint: "A screenshot or printout of the active listing." },
+    ownership_proof: { label: "Proof of ownership", hint: "For example a tax bill, deed, closing statement or utility bill." },
+    authority_doc: { label: "Entity authority document", hint: "Shows you may act for the entity." },
+    executed_contract: { label: "Executed purchase contract", hint: "The complete, signed contract." },
+    realtor_authorization: { label: "Written authorization for this property", hint: "A listing agreement, buyer-representation agreement, executed contract naming you, or written client authorization." },
+    other: { label: "Additional document (optional)", hint: "Anything else that supports this request." },
   },
-  evidenceRules: "PDF, JPG, PNG or WebP, up to 10 MB each.",
+  evidenceRules: "PDF, JPG, PNG or WebP, up to 10 MB each. Up to 10 files per request.",
   addFile: "Choose file",
   removeFile: "Remove",
   attestHeading: "Attestation",
@@ -106,17 +112,16 @@ export const VAL_COPY = {
     state: "Enter the two-letter state.",
     zip5: "Enter a 5-digit ZIP code.",
     legalName: "Enter your full legal name.",
-    trecLicense: "Enter your TREC license number.",
+    trecLicense: "Enter your TREC license number (4 to 10 digits).",
     linkPath: "Choose how you are connected to this property.",
-    listingRef: "Enter the listing source and ID.",
-    clientEmail: "Enter your client's account email.",
+    closingDate: "Use a date in YYYY-MM-DD form, or leave this blank.",
     evidence: "Add the required evidence.",
     attest: "Check the attestation to continue.",
   },
   fileErrors: {
     type: "Use a PDF, JPG, PNG or WebP file.",
     size: "That file is larger than 10 MB.",
-    count: "You can add up to 5 files per type.",
+    count: "You can add up to 10 files per request.",
     empty: "That file is empty.",
   },
 
@@ -143,6 +148,19 @@ export const VAL_COPY = {
   confirmDone: "Thank you. Your choice was recorded.",
   confirmYes: "Confirm access",
   confirmNo: "Decline",
+
+  // LEGAL-REVIEW: owner withhold. Free; takes effect only after staff verify
+  // ownership, then ends access for everyone at the address, including the owner.
+  withholdAction: "Withhold reports for this address",
+  withholdConfirm: "This asks us to stop sharing reports for this address. It takes effect after we verify you own it, and it ends access for everyone at this address, including you. Continue?",
+  withholdHeading: "Withhold requests",
+  withholdStatuses: {
+    pending_review: "Under review",
+    active: "Active — reports for this address are withheld",
+    rejected: "Not approved",
+    cleared: "No longer in effect",
+  },
+  withholdSubmitted: "Your withhold request was received and is under review.",
 };
 
 

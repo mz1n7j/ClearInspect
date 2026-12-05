@@ -15,10 +15,10 @@ import { useState, useEffect, useRef, useId } from "react";
 import { PRIVACY_PAGES_ENABLED, VAL_PDF_ENABLED } from "./config";
 import { VAL_COPY as T, VAL_PDF_COPY, VAL_CONTACT_EMAIL } from "./valCopy.mjs";
 import {
-  ROLES, LINK_PATHS, EVIDENCE_ACCEPT, EVIDENCE_MAX_PER_KIND,
+  ROLES, LINK_PATHS, EVIDENCE_ACCEPT, EVIDENCE_MAX_PER_REQUEST,
   emptyRequestForm, validateRequestForm, buildRequestBody, evidenceSlots, evidenceRejection,
   callVal, fetchValBlob, uploadEvidence,
-  normalizeGrants, normalizeRequests, normalizeValView, normalizeConfirmInfo,
+  normalizeGrants, normalizeRequests, normalizeValView, normalizeConfirmInfo, normalizeWithholds,
   isVrqId, isGrtId,
 } from "./valData.mjs";
 import { watermarkLines, watermarkText, WATERMARK_TILE } from "./valWatermark.mjs";
@@ -33,7 +33,15 @@ const bGold = { display: "inline-flex", alignItems: "center", justifyContent: "c
 const bOut = { ...bGold, background: "transparent", color: C.gold, border: `1px solid ${C.gold}`, fontWeight: 600 };
 const err = { color: C.red, fontSize: 12, marginTop: 4 };
 
-const ERROR_TEXT = { unavailable: T.unavailable, rate: T.rateLimited, email: T.emailUnconfirmed, error: T.genericError };
+const ERROR_TEXT = {
+  unavailable: T.unavailable,
+  rate: T.rateLimited,
+  email: T.emailUnconfirmed,
+  cap: T.capReachedError,
+  expired: T.uploadExpired,
+  rejected: T.evidenceRejected,
+  error: T.genericError,
+};
 const errorText = (kind) => ERROR_TEXT[kind] || T.genericError;
 
 const PRINT_CSS = `
@@ -122,7 +130,7 @@ function ValPhoto({ token, grantId, photo, lines }) {
   useEffect(() => {
     let dead = false;
     (async () => {
-      const got = await fetchValBlob(token, { action: "val_photo", grantId, photoId: photo.id }, "image/");
+      const got = await fetchValBlob(token, { action: "val_photo", grantId, photoId: photo.id }, "image/jpeg");
       if (dead) return;
       if (!got.ok) { setState("fail"); return; }
       const url = URL.createObjectURL(got.blob);
@@ -171,7 +179,7 @@ function ValPhoto({ token, grantId, photo, lines }) {
 const SEV_COLOR = { critical: C.red, major: C.red, moderate: "#f59e0b", minor: C.dim };
 
 // ── Per-address view ──────────────────────────────────────────────────
-export function ValPropertyView({ view, grantId, token, onBack, onCloseGrant, onTamper, now: nowProp }) {
+export function ValPropertyView({ view, grantId, role, token, onBack, onCloseGrant, onWithhold, onTamper, now: nowProp }) {
   const rootRef = useRef(null);
   const [now, setNow] = useState(nowProp);
   const [pdfBusy, setPdfBusy] = useState(null);
@@ -204,6 +212,7 @@ export function ValPropertyView({ view, grantId, token, onBack, onCloseGrant, on
       <div className="val-noprint" style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         <button style={bOut} onClick={onBack}>{T.back}</button>
         <button style={bOut} onClick={onCloseGrant}>{T.close}</button>
+        {role === "owner" && onWithhold && <button style={bOut} onClick={onWithhold}>{T.withholdAction}</button>}
         <button style={bOut} onClick={() => window.print()}>Print</button>
       </div>
       <h2 style={{ color: C.text, fontSize: 22, fontWeight: 800, margin: "0 0 4px" }}>{view.address.display}</h2>
@@ -249,14 +258,14 @@ export function ValPropertyView({ view, grantId, token, onBack, onCloseGrant, on
 const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 const fmtType = (t) => (t === "application/pdf" ? "PDF" : t === "image/png" ? "PNG" : t === "image/webp" ? "WebP" : "JPG");
 
-export function ValFilePicker({ kind, files, onChange }) {
+export function ValFilePicker({ kind, files, onChange, otherCount = 0 }) {
   const [problem, setProblem] = useState("");
   const meta = T.evidenceKinds[kind];
   const add = (list) => {
     const next = [...files];
     let bad = "";
     for (const f of Array.from(list || [])) {
-      const r = evidenceRejection(f, next.length);
+      const r = evidenceRejection(f, otherCount + next.length);
       if (r) { bad = T.fileErrors[r]; continue; }
       next.push(f);
     }
@@ -273,7 +282,7 @@ export function ValFilePicker({ kind, files, onChange }) {
           <button type="button" style={{ ...bOut, padding: "4px 10px", fontSize: 12 }} onClick={() => onChange(files.filter((_, j) => j !== i))}>{T.removeFile}</button>
         </div>
       ))}
-      {files.length < EVIDENCE_MAX_PER_KIND && (
+      {otherCount + files.length < EVIDENCE_MAX_PER_REQUEST && (
         <label style={{ ...bOut, display: "inline-flex", cursor: "pointer" }}>
           {T.addFile}
           <input type="file" accept={EVIDENCE_ACCEPT} multiple style={{ display: "none" }} onChange={(e) => { add(e.target.files); e.target.value = ""; }} />
@@ -306,7 +315,7 @@ export function ValRequestWizard({ token, onDone, onCancel, onGoMyReports, onErr
   const slots = evidenceSlots(form.role, { entity: !!form.entityName.trim(), linkPath: form.linkPath });
   const setKindFiles = (kind) => (list) => setFiles((m) => ({ ...m, [kind]: list }));
 
-  const KEYS = [["role"], ["line1", "city", "state", "zip5", "legalName"], ["trecLicense", "linkPath", "listingRef", "clientEmail", "evidence"], ["attest"]];
+  const KEYS = [["role"], ["line1", "city", "state", "zip5", "legalName"], ["trecLicense", "linkPath", "closingDate", "evidence"], ["attest"]];
   const check = (s) => {
     const all = validateRequestForm(form, files);
     const mine = {};
@@ -387,17 +396,13 @@ export function ValRequestWizard({ token, onDone, onCancel, onGoMyReports, onErr
                   {LINK_PATHS.map((p) => <option key={p} value={p}>{T.linkPaths[p]}</option>)}
                 </select>
               </Field>
-              {form.linkPath === "listing" && <Field label={T.fields.listingRef} error={errors.listingRef}><input style={inp} autoComplete="off" value={form.listingRef} onChange={set("listingRef")} maxLength={200} /></Field>}
-              {form.linkPath === "client" && (
-                <Field label={T.fields.clientEmail} error={errors.clientEmail}>
-                  <input style={inp} type="email" autoComplete="off" value={form.clientEmail} onChange={set("clientEmail")} maxLength={254} />
-                  <div style={{ color: C.faint, fontSize: 12, marginTop: 4 }}>{T.clientEmailNote}</div>
-                </Field>
-              )}
             </>
           )}
+          {(form.role === "buyer" || (form.role === "realtor" && form.linkPath === "contract")) && (
+            <Field label={T.fields.closingDate} error={errors.closingDate}><input style={inp} autoComplete="off" placeholder="YYYY-MM-DD" value={form.closingDate} onChange={set("closingDate")} maxLength={10} /></Field>
+          )}
           {slots.length > 0 && <h3 style={{ color: C.text, fontSize: 15, margin: "8px 0 10px" }}>{T.evidenceHeading}</h3>}
-          {slots.map((s) => <ValFilePicker key={s.kind} kind={s.kind} files={files[s.kind] || []} onChange={setKindFiles(s.kind)} />)}
+          {slots.map((s) => <ValFilePicker key={s.kind} kind={s.kind} files={files[s.kind] || []} otherCount={Object.entries(files).reduce((n, [k, arr]) => n + (k === s.kind ? 0 : (arr || []).length), 0)} onChange={setKindFiles(s.kind)} />)}
           {errors.evidence && <div style={err}>{errors.evidence}</div>}
         </div>
       )}
@@ -424,7 +429,7 @@ export function ValRequestWizard({ token, onDone, onCancel, onGoMyReports, onErr
 }
 
 // ── Add evidence to a request that needs more ─────────────────────────
-const KINDS_BY_ROLE = { owner: ["proof", "authority"], buyer: ["contract"], realtor: ["contract", "listing_evidence"] };
+const KINDS_BY_ROLE = { owner: ["ownership_proof", "authority_doc", "other"], buyer: ["executed_contract", "other"], realtor: ["realtor_authorization", "other"] };
 
 export function ValAddEvidence({ token, request, onDone, onBack, onError }) {
   const [files, setFiles] = useState({});
@@ -448,7 +453,7 @@ export function ValAddEvidence({ token, request, onDone, onBack, onError }) {
     <div style={card}>
       <h2 style={{ color: C.text, fontSize: 20, fontWeight: 800, margin: "0 0 14px" }}>{T.addEvidence}</h2>
       {request.message && <p style={{ color: C.dim, fontSize: 13, marginBottom: 14 }}>{request.message}</p>}
-      {kinds.map((k) => <ValFilePicker key={k} kind={k} files={files[k] || []} onChange={(l) => setFiles((m) => ({ ...m, [k]: l }))} />)}
+      {kinds.map((k) => <ValFilePicker key={k} kind={k} files={files[k] || []} otherCount={kinds.reduce((n, x) => n + (x === k ? 0 : (files[x] || []).length), 0)} onChange={(l) => setFiles((m) => ({ ...m, [k]: l }))} />)}
       <div style={{ display: "flex", gap: 12, marginTop: 14 }}>
         <button style={bOut} disabled={busy} onClick={onBack}>{T.back}</button>
         <button style={{ ...bGold, opacity: total && !busy ? 1 : 0.6 }} disabled={!total || busy} onClick={send}>{busy ? T.submitting : T.submit}</button>
@@ -458,7 +463,7 @@ export function ValAddEvidence({ token, request, onDone, onBack, onError }) {
 }
 
 // ── Home: list of this account's verified properties and requests ─────
-export function ValHome({ grants, requests, onOpen, onRequest, onAddEvidence, notice, error }) {
+export function ValHome({ grants, requests, withholds, onOpen, onRequest, onAddEvidence, onWithhold, notice, error }) {
   const capReached = grants.used >= grants.max;
   const shown = requests.filter((r) => r.status !== "approved").slice(0, 10);
   return (
@@ -482,7 +487,10 @@ export function ValHome({ grants, requests, onOpen, onRequest, onAddEvidence, no
             <div style={{ color: C.text, fontWeight: 700 }}>{g.addressDisplay}</div>
             <div style={{ color: C.dim, fontSize: 12 }}>{T.roles[g.role].label}</div>
           </div>
-          <button style={bGold} onClick={() => onOpen(g.grantId)}>{T.open}</button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button style={bGold} onClick={() => onOpen(g.grantId)}>{T.open}</button>
+            {g.role === "owner" && onWithhold && <button style={bOut} onClick={() => onWithhold(g.grantId)}>{T.withholdAction}</button>}
+          </div>
         </div>
       ))}
       {shown.length > 0 && <h3 style={{ color: C.dim, fontSize: 13, letterSpacing: "0.06em", textTransform: "uppercase", marginTop: 22 }}>{T.yourRequests}</h3>}
@@ -496,6 +504,16 @@ export function ValHome({ grants, requests, onOpen, onRequest, onAddEvidence, no
           {r.status === "denied" && <button style={{ ...bOut, marginTop: 10 }} onClick={onRequest}>{T.startNew}</button>}
         </div>
       ))}
+      {withholds && withholds.length > 0 && (
+        <>
+          <h3 style={{ color: C.dim, fontSize: 13, letterSpacing: "0.06em", textTransform: "uppercase", marginTop: 22 }}>{T.withholdHeading}</h3>
+          {withholds.map((w) => (
+            <div key={w.withholdId} style={{ ...card, marginBottom: 10 }}>
+              <div style={{ color: C.text, fontSize: 14 }}>{T.withholdStatuses[w.status]}</div>
+            </div>
+          ))}
+        </>
+      )}
       <div style={{ marginTop: 18 }}><ValLegalLinks /></div>
     </div>
   );
@@ -508,7 +526,7 @@ export function ValConfirm({ token, confirmToken, onDone, onError }) {
   useEffect(() => {
     let dead = false;
     (async () => {
-      const r = await callVal(token, { action: "realtor_confirm_info", token: confirmToken });
+      const r = await callVal(token, { action: "realtor_confirm_lookup", token: confirmToken });
       if (dead) return;
       if (!r.ok) { if (r.kind === "auth") onError("auth"); setState("fail"); return; }
       const i = normalizeConfirmInfo(r.data);
@@ -535,7 +553,7 @@ export function ValConfirm({ token, confirmToken, onDone, onError }) {
           <p style={{ color: C.text, fontWeight: 700, margin: "0 0 6px" }}>{info.addressDisplay}</p>
           <p style={{ color: C.dim, fontSize: 14, margin: "0 0 16px" }}>{T.confirmBody}</p>
           <div style={{ display: "flex", gap: 12 }}>
-            <button style={bGold} disabled={state === "busy"} onClick={() => decide("realtor_confirm")}>{T.confirmYes}</button>
+            <button style={bGold} disabled={state === "busy"} onClick={() => decide("realtor_confirm_accept")}>{T.confirmYes}</button>
             <button style={bOut} disabled={state === "busy"} onClick={() => decide("realtor_confirm_revoke")}>{T.confirmNo}</button>
           </div>
         </>
@@ -555,6 +573,7 @@ export default function ValViews({ token, confirmToken, onConfirmDone, onSession
   const [requests, setRequests] = useState([]);
   const [view, setView] = useState(null); // { grantId, data }
   const [addFor, setAddFor] = useState(null);
+  const [withholds, setWithholds] = useState([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -562,20 +581,30 @@ export default function ValViews({ token, confirmToken, onConfirmDone, onSession
 
   const fail = (kind) => {
     if (kind === "auth") { onSessionExpired(); return; }
+    if (kind === "email") { setScreen("email"); setError(""); setNotice(""); return; }
     setError(errorText(kind));
+    if (screen !== "home" && screen !== "confirm" && screen !== "email") setScreen("home");
   };
 
   const reload = async () => {
     setLoading(true);
-    const [g, r] = await Promise.all([callVal(token, { action: "grants_list" }), callVal(token, { action: "request_list" })]);
+    const [g, r, w] = await Promise.all([
+      callVal(token, { action: "grants_list" }),
+      callVal(token, { action: "request_list" }),
+      callVal(token, { action: "withhold_list" }),
+    ]);
     setLoading(false);
     if (!g.ok) { fail(g.kind); return; }
     setGrants(normalizeGrants(g.data));
     setRequests(r.ok ? normalizeRequests(r.data) : []);
+    if (!w.ok) {
+      if (w.kind === "auth" || w.kind === "email") { fail(w.kind); return; }
+      setWithholds([]);
+    } else setWithholds(normalizeWithholds(w.data));
   };
 
   const resetAll = (msg) => {
-    setView(null); setAddFor(null); setGrants({ max: 3, used: 0, grants: [] }); setRequests([]);
+    setView(null); setAddFor(null); setGrants({ max: 3, used: 0, grants: [] }); setRequests([]); setWithholds([]);
     setScreen("home"); setNotice(msg || ""); setError("");
   };
 
@@ -598,8 +627,20 @@ export default function ValViews({ token, confirmToken, onConfirmDone, onSession
     if (!r.ok) { fail(r.kind); return; }
     const data = normalizeValView(r.data);
     if (!data) { setError(T.unavailable); return; }
-    setView({ grantId, data });
+    const role = (grants.grants.find((g) => g.grantId === grantId) || {}).role || "";
+    setView({ grantId, role, data });
     setScreen("view");
+  };
+
+  const requestWithhold = async (grantId) => {
+    if (!isGrtId(grantId) || !window.confirm(T.withholdConfirm)) return;
+    setError("");
+    const r = await callVal(token, { action: "withhold_request", grantId });
+    if (!r.ok) { fail(r.kind); return; }
+    setNotice(T.withholdSubmitted);
+    setView(null);
+    setScreen("home");
+    await reload();
   };
 
   const closeGrant = async () => {
@@ -615,11 +656,19 @@ export default function ValViews({ token, confirmToken, onConfirmDone, onSession
         <ValConfirm token={token} confirmToken={confirmToken} onError={fail}
           onDone={() => { onConfirmDone(); setScreen("home"); }} />
       )}
-      {screen === "home" && (loading && !grants.grants.length && !requests.length
+      {screen === "email" && (
+        <div style={card}>
+          <h2 style={{ color: C.text, fontSize: 20, fontWeight: 800, margin: "0 0 8px" }}>{T.emailUnconfirmed}</h2>
+          <p style={{ color: C.dim, fontSize: 14, lineHeight: 1.6, margin: "0 0 16px" }}>{T.emailUnconfirmedBody}</p>
+          <button style={bOut} onClick={() => { setScreen("home"); }}>{T.back}</button>
+        </div>
+      )}
+      {screen === "home" && (loading && !grants.grants.length && !requests.length && !error
         ? <p style={{ color: C.dim }}>{T.loading}</p>
-        : <ValHome grants={grants} requests={requests} notice={notice} error={error}
-            onOpen={openGrant} onRequest={() => { setNotice(""); setScreen("wizard"); }}
-            onAddEvidence={(r) => { setAddFor(r); setScreen("evidence"); }} />)}
+        : <ValHome grants={grants} requests={requests} withholds={withholds} notice={notice} error={error}
+            onOpen={openGrant} onRequest={() => { setNotice(""); setError(""); setScreen("wizard"); }}
+            onAddEvidence={(r) => { setAddFor(r); setScreen("evidence"); }}
+            onWithhold={requestWithhold} />)}
       {screen === "wizard" && (
         <ValRequestWizard token={token} onError={(k) => { fail(k); }} onGoMyReports={onGoMyReports}
           onCancel={() => setScreen("home")} onDone={(msg) => { setNotice(msg); setScreen("home"); }} />
@@ -629,8 +678,9 @@ export default function ValViews({ token, confirmToken, onConfirmDone, onSession
           onDone={(msg) => { setNotice(msg); setAddFor(null); setScreen("home"); }} />
       )}
       {screen === "view" && view && (
-        <ValPropertyView view={view.data} grantId={view.grantId} token={token}
+        <ValPropertyView view={view.data} grantId={view.grantId} role={view.role} token={token}
           onBack={() => { setView(null); setScreen("home"); }} onCloseGrant={closeGrant}
+          onWithhold={() => requestWithhold(view.grantId)}
           onTamper={() => resetAll(T.tamperReset)} />
       )}
     </div>
