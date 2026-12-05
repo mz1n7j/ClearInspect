@@ -46,6 +46,16 @@ async function getRole(SB, SK, userId) {
 
 const isAdminRole = (role) => role === "admin";
 
+// Share / invite / template email-matching requires a confirmed auth email (H2).
+function isEmailConfirmed(user) {
+  return !!(user && user.email_confirmed_at);
+}
+function requireConfirmedEmail(user, res) {
+  if (isEmailConfirmed(user)) return true;
+  if (res && typeof res.status === "function") res.status(403).json({ error: "EMAIL_UNCONFIRMED", code: "EMAIL_UNCONFIRMED" });
+  return false;
+}
+
 // Roles a user may pick at public signup. admin / dispute_analyst are never self-assignable.
 const SELF_SIGNUP_ROLES = ["buyer", "seller", "realtor", "inspector"];
 const safeSignupRole = (role) => (SELF_SIGNUP_ROLES.includes(role) ? role : "buyer");
@@ -117,14 +127,14 @@ function toPublicProfile(row) {
 const FORBIDDEN_USER_REPORT_KEYS = [
   "inspector_name", "company_name", "license_no", "property_address", "buyer_email",
   "seller_email", "realtor_email", "report_text_excerpt", "report_photos",
-  "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc",
+  "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc", "analysis_data_enc", "report_text_excerpt_enc",
 ];
 
 const escHtml = (s) => String(s == null ? "" : s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 module.exports = {
-  getBearer, verifyUser, requireUser, getRole, isAdminRole,
+  getBearer, verifyUser, requireUser, getRole, isAdminRole, isEmailConfirmed, requireConfirmedEmail,
   SELF_SIGNUP_ROLES, safeSignupRole,
   toUserReport, toUserAnalysis, stripStaffOnly, stateFromAddress, escHtml,
   USER_REPORT_FIELDS, USER_ANALYSIS_FIELDS, STAFF_ONLY_ANALYSIS_KEYS, FORBIDDEN_USER_REPORT_KEYS,
