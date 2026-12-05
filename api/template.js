@@ -1,5 +1,6 @@
 const { safeLog } = require("../server/privacy/log");
-const { sendError } = require("../server/http");
+const { sendError, noStore } = require("../server/http");
+const { findReport } = require("../server/privacy/reportRef");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
 //   get          -> returns the caller's saved template (or null)
@@ -7,7 +8,10 @@ const { sendError } = require("../server/http");
 //   upload_photo -> stores a (downscaled) data-URL image in Supabase Storage,
 //                   returns a public URL. Uploaded with the service key, so no
 //                   storage RLS policies are required — just a public bucket.
+const ALLOWED_PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
 module.exports = async function handler(req, res) {
+  noStore(res);
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   const BUCKET = process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos";
@@ -72,10 +76,11 @@ module.exports = async function handler(req, res) {
       if (!dataUrl) return res.status(400).json({ error: "No image data." });
       const m = String(dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       if (!m) return res.status(400).json({ error: "Invalid image data." });
-      const contentType = m[1];
+      const contentType = m[1].toLowerCase() === "image/jpg" ? "image/jpeg" : m[1].toLowerCase();
+      if (!ALLOWED_PHOTO_TYPES.has(contentType)) return res.status(400).json({ error: "Only JPEG, PNG, or WebP images are allowed." });
       const bytes = Buffer.from(m[2], "base64");
-      if (bytes.length > 6 * 1024 * 1024) return res.status(413).json({ error: "Image too large (max ~6MB)." });
-      const ext = (contentType.split("/")[1] || "jpg").replace(/[^a-z0-9]/gi, "").slice(0, 5) || "jpg";
+      if (bytes.length > 10 * 1024 * 1024) return res.status(413).json({ error: "Image too large (max 10MB)." });
+      const ext = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
       const path = `${userId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
 
       const up = await fetch(`${SB}/storage/v1/object/${BUCKET}/${path}`, {
@@ -106,19 +111,30 @@ module.exports = async function handler(req, res) {
         if (pr.ok) { const pj = await pr.json(); role = pj[0]?.role || null; }
       } catch (_) {}
 
-      const rr = await fetch(`${SB}/rest/v1/inspection_reports?id=eq.${reportId}&select=submitted_by,buyer_email,seller_email,realtor_email,report_photos`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
-      if (!rr.ok) { console.error(`get_photos report fetch FAILED ${rr.status}`); return res.status(500).json({ error: "Could not load report." }); }
-      const rows = await rr.json();
-      const report = Array.isArray(rows) ? rows[0] : null;
+      const sbGet = async (pathAndQuery) => {
+        const r = await fetch(`${SB}/rest/v1/${pathAndQuery}`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+        if (!r.ok) { console.error(`get_photos report fetch FAILED ${r.status}`); return []; }
+        const rows = await r.json();
+        return Array.isArray(rows) ? rows : [];
+      };
+      const report = await findReport(sbGet, reportId, "id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc");
       if (!report) return res.status(404).json({ error: "Report not found." });
 
+      let pii = {};
+      try {
+        if (report.pii_enc) {
+          const { decryptField } = require("../server/privacy/crypto");
+          const enc = typeof report.pii_enc === "string" ? JSON.parse(report.pii_enc) : report.pii_enc;
+          pii = JSON.parse(decryptField(enc, `inspection_reports:${report.id}:pii`)) || {};
+        }
+      } catch (_) { pii = {}; }
       const matches = (v) => v && String(v).toLowerCase() === userEmail;
       const authorized =
         role === "admin" ||
         report.submitted_by === userId ||
-        matches(report.buyer_email) ||
-        matches(report.seller_email) ||
-        matches(report.realtor_email);
+        matches(report.buyer_email) || matches(pii.buyerEmail) ||
+        matches(report.seller_email) || matches(pii.sellerEmail) ||
+        matches(report.realtor_email) || matches(pii.realtorEmail);
       if (!authorized) return res.status(403).json({ error: "Photos are restricted to the agent and the buyer/seller on this report.", restricted: true });
 
       const stored = Array.isArray(report.report_photos) ? report.report_photos : [];

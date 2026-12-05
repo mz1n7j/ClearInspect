@@ -1,9 +1,11 @@
+const { noStore } = require("../server/http");
 // /api/outreach — ADMIN ONLY. Sends role-targeted invitation / feedback emails via Resend.
 // Each recipient gets their own private email (no shared To/CC), so addresses are never exposed.
 // Body: { emails: string[], subject, bodyText, audience, replyTo?, senderName? }
 const { getBearer, getRole, isAdminRole } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
+  noStore(res);
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   const RESEND_API_KEY = process.env.RESEND_API_KEY;

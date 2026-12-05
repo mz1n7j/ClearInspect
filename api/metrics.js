@@ -1,7 +1,9 @@
+const { noStore } = require("../server/http");
 // /api/metrics — engagement metrics.
 //   action "ping"  : any signed-in user; accrues active session time (visible-tab heartbeat).
 //   action "kpis"  : ADMIN only; returns per-user engagement data for the Insights page.
 module.exports = async function handler(req, res) {
+  noStore(res);
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
@@ -53,7 +55,7 @@ module.exports = async function handler(req, res) {
       // reports uploaded per user
       const repMap = {};
       try {
-        const rr = await fetch(`${SB}/rest/v1/reports?select=submitted_by&limit=10000`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+        const rr = await fetch(`${SB}/rest/v1/inspection_reports?select=submitted_by&limit=10000`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
         const reps = await rr.json();
         if (Array.isArray(reps)) for (const r of reps) { if (r.submitted_by) repMap[r.submitted_by] = (repMap[r.submitted_by] || 0) + 1; }
       } catch (e) { console.error("kpis reports error:", e.message); }

@@ -130,6 +130,7 @@ test("inspector register_checkout: requires sign-in and stamps user id on the se
   assert.strictEqual(p.get("metadata[userId]"), "u-insp");
   assert.strictEqual(p.get("metadata[kind]"), "inspector_listing");
   assert.strictEqual(p.get("customer_email"), "inspector.test@example.test");
+  assert.ok(/session_id=\{CHECKOUT_SESSION_ID\}/.test(p.get("success_url") || ""), p.get("success_url"));
 });
 
 // (4) disputes active

@@ -54,7 +54,11 @@ const PATTERNS = {
   city_state: /\b[A-Z][a-z]{2,24}(?:[ \t]+[A-Z][a-z]{2,24}){0,2},[ \t]*(?:[A-Z]{2}|Texas|Tx)\b/g,
   // labeled people / signature lines (incl. "CLIENT NAME: JANE Q PUBLIC")
   labeled: /\b(?:(?:client|buyer|seller|owner|agent|realtor|inspector|occupant|tenant|company|business)(?:'?s)?[ \t]+name|name|client|buyer|seller|owner|agent|realtor|inspector|inspected by|prepared (?:for|by)|signed|signature|certified by|occupant|company|firm)[ \t]*[:#-][ \t]*[^\n,;|]{2,60}/gi,
-  license: /\b(?:lic(?:ense)?\.?|trec|cpi|cert(?:ificate|ification)?\.?|registration)[ \t]*(?:no\.?|#|number)?[ \t]*[:#]?[ \t]*[A-Z]{0,4}-?\d{3,9}\b/gi,
+  // "License TREC #12345", "Lic No. 12345", "TREC #12345", "Lic. #AB-1234". Intervening tokens are
+  // only license keywords / no/# /number — never arbitrary text (so "licensed roofer ... 1987" is safe).
+  license: /\b(?:lic(?:ense)?\.?|trec|cpi|cert(?:ificate|ification)?\.?|registration)(?:[ \t]+(?:lic(?:ense)?\.?|trec|cpi|no\.?|number|#))*[ \t]*[:#]?[ \t]*[A-Z]{0,4}-?\d{3,9}\b/gi,
+  // After a known-value scrub left a placeholder: "License [REDACTED] #12345"
+  license_tail: /\b(?:lic(?:ense)?\.?|trec|cpi|cert(?:ificate|ification)?\.?|registration)\b(?:[ \t]+\[[A-Za-z ]{1,32}\])*[ \t]*[:#]?[ \t]*[A-Z]{0,4}-?\d{3,9}\b/gi,
   // lone ZIP5: any free-standing 5-digit number not part of money, measurements or longer numbers
   zip5: /(?<![\d$,.#-])\b\d{5}\b(?!\d|[.,]\d|[ \t]*(?:sq|square|ft|feet|btu|sf|dollars|lbs?|psi|gal|watts?|amps?|volts?|cfm)\b)/gi,
   // GPS coordinates: "30.2672, -97.7431"
@@ -140,8 +144,31 @@ function scrubKnown(text, known = []) {
 }
 
 // Deep redact every string in a JSON-able value (model output, findings, etc.).
+// Party-email drafts sometimes land in recommendation / summary. Bounded and conservative:
+// strip (1) greeting + "Subject:" blocks, and (2) line-starting salutations ("Dear buyer,",
+// "Dear <name>,") through a sign-off line. Ordinary report prose without a sign-off is left intact.
+const SIGN_OFF = "(?:Sincerely|Best regards|Kind regards|Warm regards|Best wishes|Yours truly|Yours sincerely|Cordially|Respectfully|Thank you|Thanks|Regards|Best)\\s*,?";
+function stripEmailDrafts(text) {
+  let s = String(text == null ? "" : text);
+  if (!s) return s;
+  if (/\b(?:Dear|Hello|Hi)\b/i.test(s) && /\bSubject\s*:/i.test(s)) {
+    s = s.replace(/\b(?:Dear|Hello|Hi)\b[\s\S]{0,4000}?\bSubject\s*:[\s\S]{0,8000}/gi, "[EMAIL REMOVED]");
+  }
+  // Salutation at start-of-string or start-of-line, short addressee, required comma; then body;
+  // then a sign-off that occupies its own line (optional short name line after). No sign-off => no strip.
+  const letter = new RegExp(
+    "(?:^|\\n)[ \\t]*(?:Dear|Hello|Hi)\\b[^\\n]{0,80},[ \\t]*\\n[\\s\\S]{0,8000}?\\n[ \\t]*" + SIGN_OFF + "[ \\t]*(?:\\n[ \\t]*[^\\n]{0,80})?(?=\\n|$)",
+    "gi"
+  );
+  s = s.replace(letter, "\n[EMAIL REMOVED]");
+  return s;
+}
+
+// Deep redact every string in a JSON-able value (model output, findings, etc.).
+// Structured patterns run first so a license keyword + number is removed as a unit (otherwise
+// scrubKnown("TREC") leaves "License [REDACTED] #12345" and the digits survive).
 function redactDeep(value, known = []) {
-  if (typeof value === "string") return redact(scrubKnown(value, known));
+  if (typeof value === "string") return redact(scrubKnown(redact(value), known));
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, known));
   if (value && typeof value === "object") {
     const out = {};
@@ -190,4 +217,4 @@ function assertPublishable(payload, known = []) {
 // Image metadata policy: files must be re-encoded (decode -> pixels -> new JPEG/PNG) so EXIF/XMP/IPTC/PDF info are gone.
 // Faces: run detection/blur before publish; no raw image is ever served. (Implement with sharp + a face detector; not stubbed here.)
 
-module.exports = { scan, redact, redactDeep, scrubKnown, containsKnown, scanDeep, assertPublishable, PATTERNS, MAX_TEXT };
+module.exports = { scan, redact, redactDeep, scrubKnown, stripEmailDrafts, containsKnown, scanDeep, assertPublishable, PATTERNS, MAX_TEXT };

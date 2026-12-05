@@ -4,6 +4,7 @@
 // (no inspector-level scores/grades/rankings until counsel conditions are met).
 // Founder rule: inspector names stay hidden from everyone.
 
+const { stripEmailDrafts } = require("./redact");
 const pick = (obj, keys) =>
   Object.fromEntries(keys.filter((k) => obj && obj[k] !== undefined).map((k) => [k, obj[k]]));
 
@@ -145,6 +146,17 @@ function toPublicAnalysis(a, opts = {}) {
     else if (SCORE_KEYS.includes(k)) { const n = Number(out[k]); if (Number.isFinite(n) && out[k] !== "" && out[k] !== null) out[k] = Math.max(0, Math.min(100, Math.round(n))); else delete out[k]; }
     else if (TEXT_KEYS.includes(k)) { const t = shortText(out[k], 2000); if (t === undefined) delete out[k]; else out[k] = t; }
   }
+  // Owner / share / subscriber views: never include party-email draft fields, and strip draft-shaped
+  // copy that the model sometimes writes into recommendation / summary / lists.
+  if (!opts.staff) {
+    for (const k of ["emailBuyer", "emailSeller", "emailRealtor"]) delete out[k];
+    for (const k of TEXT_KEYS) if (typeof out[k] === "string") out[k] = stripEmailDrafts(out[k]);
+    for (const k of STRING_LIST_KEYS) if (Array.isArray(out[k])) out[k] = out[k].map((x) => (typeof x === "string" ? stripEmailDrafts(x) : x));
+    for (const listK of ["dealBreakers", "notableIssues", "minorObservations"]) {
+      if (!Array.isArray(out[listK])) continue;
+      for (const f of out[listK]) if (f && typeof f.recommendation === "string") f.recommendation = stripEmailDrafts(f.recommendation);
+    }
+  }
   return out;
 }
 
@@ -187,12 +199,15 @@ function parseCoarseLocation(address) {
   return {};
 }
 
+// analysis_data is no longer forbidden as a key: toLegacyReportView emits it ONLY as the allowlisted
+// toPublicAnalysis output (same object as `analysis`). Tests assert it carries no staff-only, email-draft,
+// PII, or pii_enc keys. Exact year_built stays forbidden (only the decade is shown).
 const LEGACY_REPORT_FORBIDDEN_KEYS = [
   "id", "buyer_email", "seller_email", "realtor_email", "property_address",
   "inspector_name", "company_name", "license_no", "report_text_excerpt",
-  "report_photos", "submitted_by", "analysis_data", "emailBuyer", "emailSeller",
+  "report_photos", "submitted_by", "emailBuyer", "emailSeller",
   "emailRealtor", "street", "address", "zip5", "zip", "inspector_public_id",
-  "year_built",
+  "year_built", "pii_enc", "analysis_enc",
   ...STAFF_ONLY_KEYS,
 ];
 
@@ -240,7 +255,14 @@ function toLegacyReportView(row, opts = {}) {
   };
   // toLegacyReportView is a field mapper; k suppression of whole records is the caller's job (server/privacy/kgate.js).
   const out = toPublicReport(mapped, { ...opts, groupSize: undefined, ...(kMet(opts) ? { groupSize: opts.groupSize } : {}) }) || {};
-  if (analysis && Object.keys(analysis).length) out.analysis = analysis;
+  if (analysis && Object.keys(analysis).length) {
+    out.analysis = analysis;
+    // The live frontend reads r.analysis_data: emit the SAME allowlisted analysis (staff-only and email keys
+    // already stripped by toPublicAnalysis), never the raw row.analysis_data or pii_enc.
+    out.analysis_data = analysis;
+  }
+  // Real created_at only. Do not fall back to inspection_date (redacted) or published_at.
+  if (row.created_at) out.created_at = row.created_at;
   return out;
 }
 

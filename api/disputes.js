@@ -17,6 +17,10 @@
 //   { action:"list",    status? }                                                     -> dispute_analyst/admin
 //   { action:"resolve", disputeId, decision:"approved"|"rejected", note? }            -> dispute_analyst/admin
 
+const crypto = require("crypto");
+const { noStore } = require("../server/http");
+const { findReport } = require("../server/privacy/reportRef");
+
 const SUPABASE_URL =
   process.env.SUPABASE_URL ||
   process.env.VITE_SUPABASE_URL ||
@@ -35,6 +39,29 @@ function toPublicReportId(internalId) {
   if (!internalId || !process.env.PUBLIC_ID_HMAC_KEY_B64) return null;
   try { return require("../server/privacy/crypto").publicId("rpt", internalId); } catch (_) { return null; }
 }
+// Restore filed_by_email, inspector_name, and property_address from pii_enc for staff responses;
+// never return the ciphertext vault or leave decrypted values on a non-staff path.
+function hydrateDisputePii(row) {
+  if (!row || typeof row !== "object") return row;
+  let email = row.filed_by_email || null;
+  let inspectorName = row.inspector_name || null;
+  let propertyAddress = row.property_address || null;
+  if (row.pii_enc && process.env.PII_KEK_B64) {
+    try {
+      const { decryptField } = require("../server/privacy/crypto");
+      const enc = typeof row.pii_enc === "string" ? JSON.parse(row.pii_enc) : row.pii_enc;
+      const pii = JSON.parse(decryptField(enc, `disputes:${row.id}:pii`));
+      if (pii && typeof pii === "object") {
+        if (!email && pii.filedByEmail) email = pii.filedByEmail;
+        if (!inspectorName && pii.inspectorName) inspectorName = pii.inspectorName;
+        if (!propertyAddress && pii.propertyAddress) propertyAddress = pii.propertyAddress;
+      }
+    } catch (_) {}
+  }
+  const { pii_enc, ...rest } = row;
+  return { ...rest, filed_by_email: email, inspector_name: inspectorName, property_address: propertyAddress };
+}
+const hydrateFiledByEmail = hydrateDisputePii; // back-compat alias used by tests
 const svcHeaders = (extra) => ({
   apikey: SERVICE_KEY,
   Authorization: `Bearer ${SERVICE_KEY}`,
@@ -73,6 +100,7 @@ async function getProfile(userId) {
 }
 
 module.exports = async (req, res) => {
+  noStore(res);
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method not allowed" });
     return;
@@ -117,9 +145,19 @@ module.exports = async (req, res) => {
       if (!reason)  { res.status(400).json({ error: "A reason is required." }); return; }
       if (!requestedGrade) { res.status(400).json({ error: "Propose the grade you believe is fair." }); return; }
 
-      // Block a duplicate while one is already pending for this report.
+      const sbGet = async (pathAndQuery) => {
+        const r = await fetch(`${REST}/${pathAndQuery}`, { headers: svcHeaders() });
+        if (!r.ok) return [];
+        const rows = await r.json();
+        return Array.isArray(rows) ? rows : [];
+      };
+      const report = await findReport(sbGet, reportId, "id,public_id");
+      if (!report) { res.status(404).json({ error: "Report not found." }); return; }
+      const publicReportId = report.public_id || toPublicReportId(report.id);
+
+      // Block a duplicate while one is already pending for this report (lookup by internal id).
       const existing = await fetch(
-        `${REST}/disputes?report_id=eq.${reportId}&status=eq.pending&select=id`,
+        `${REST}/disputes?report_id=eq.${encodeURIComponent(report.id)}&status=eq.pending&select=id`,
         { headers: svcHeaders() }
       );
       const existingRows = existing.ok ? await existing.json() : [];
@@ -128,17 +166,36 @@ module.exports = async (req, res) => {
         return;
       }
 
+      const id = crypto.randomUUID();
+      const identity = {
+        filedByEmail: profile?.email || user.email || null,
+        inspectorName: body.inspectorName || null,
+        propertyAddress: body.propertyAddress || null,
+      };
+      let pii_enc = null;
+      if (identity.filedByEmail || identity.inspectorName || identity.propertyAddress) {
+        try {
+          const { encryptField } = require("../server/privacy/crypto");
+          pii_enc = encryptField(JSON.stringify(identity), `disputes:${id}:pii`);
+        } catch (_) {
+          res.status(503).json({ error: "PRIVACY_KEYS_MISSING" });
+          return;
+        }
+      }
+
       const row = {
-        report_id: reportId,
-        inspector_name: body.inspectorName || null,
-        property_address: body.propertyAddress || null,
+        id,
+        report_id: report.id,
+        inspector_name: null,
+        property_address: null,
         grade: body.grade || null,
         requested_grade: requestedGrade,
         reason,
         status: "pending",
         filed_by: profile?.id || user.id,
         filed_by_name: profile?.name || null,
-        filed_by_email: profile?.email || user.email || null,
+        filed_by_email: null,
+        pii_enc,
       };
       const ins = await fetch(`${REST}/disputes`, {
         method: "POST",
@@ -152,8 +209,14 @@ module.exports = async (req, res) => {
       }
       const created = await ins.json();
       // Non-staff filers get confirmation only (the row carries grades: staff-only per legal ruling).
+      // report_id in the response is the same public_id the frontend compares via String(r.id).
       const d = created[0] || null;
-      res.status(200).json({ success: true, dispute: isAdmin ? d : (d ? { id: d.id, report_id: d.report_id, status: d.status } : null) });
+      if (!d) { res.status(200).json({ success: true, dispute: null }); return; }
+      if (isAdmin) {
+        res.status(200).json({ success: true, dispute: { ...hydrateDisputePii(d), report_id: d.report_id, public_report_id: publicReportId } });
+        return;
+      }
+      res.status(200).json({ success: true, dispute: { id: d.id, report_id: publicReportId, status: d.status } });
       return;
     }
 
@@ -206,7 +269,7 @@ module.exports = async (req, res) => {
         res.status(500).json({ error: "Could not load disputes." });
         return;
       }
-      const disputes = await r.json();
+      const disputes = (await r.json()).map(hydrateFiledByEmail);
       res.status(200).json({ disputes });
       return;
     }
@@ -246,7 +309,7 @@ module.exports = async (req, res) => {
       // carries a requested_grade becomes that report's "Modified Grade" overlay
       // (surfaced via the "active" action's modifiedGrades map). Rejecting changes
       // nothing. Resolving either way clears the "Disputing" state.
-      res.status(200).json({ success: true, dispute: updated[0] || null });
+      res.status(200).json({ success: true, dispute: updated[0] ? hydrateFiledByEmail(updated[0]) : null });
       return;
     }
 

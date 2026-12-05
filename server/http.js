@@ -10,6 +10,12 @@ function allowedOrigins() {
 
 // Sets CORS headers only for allowlisted origins (never "*"). Returns true when the request was fully handled
 // (preflight or disallowed-origin preflight), so callers do `if (cors(req, res)) return;`.
+// Authenticated /api responses must not be cached by browsers or shared caches.
+function noStore(res) {
+  if (res && typeof res.setHeader === "function") res.setHeader("Cache-Control", "no-store");
+  return res;
+}
+
 function cors(req, res, { methods = "POST, OPTIONS" } = {}) {
   const origin = (req.headers && (req.headers.origin || req.headers.Origin)) || "";
   const ok = origin && allowedOrigins().has(origin);
@@ -26,7 +32,8 @@ function cors(req, res, { methods = "POST, OPTIONS" } = {}) {
 const newRequestId = () => crypto.randomUUID();
 // Generic error body: code + requestId only. Never details, upstream text, err.message or stacks.
 function sendError(res, status, code, requestId = newRequestId()) {
+  noStore(res);
   return res.status(status).json({ error: code, requestId });
 }
 
-module.exports = { cors, allowedOrigins, sendError, newRequestId, DEFAULT_ORIGINS };
+module.exports = { cors, allowedOrigins, sendError, newRequestId, noStore, DEFAULT_ORIGINS };

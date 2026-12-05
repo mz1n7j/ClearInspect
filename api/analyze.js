@@ -10,7 +10,8 @@
 const crypto = require("crypto");
 const { billingEnabled } = require("../server/billing");
 const { requireUser, requireRole } = require("../server/auth");
-const { cors, sendError, newRequestId } = require("../server/http");
+const { isStaffRole } = require("../server/authz");
+const { cors, sendError, newRequestId, noStore } = require("../server/http");
 const { aiAnalysisEnabled } = require("../server/flags");
 const { safeLog } = require("../server/privacy/log");
 const { prepareForLLM } = require("../server/privacy/llm");
@@ -18,6 +19,7 @@ const { redactDeep, scrubKnown, assertPublishable, scanDeep } = require("../serv
 const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELDS } = require("../server/privacy/allowlist");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
 const { toReportView, reportPublicId, knownIdentity, isApproved } = require("../server/privacy/views");
+const { findReport: resolveReport } = require("../server/privacy/reportRef");
 const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
 
@@ -40,6 +42,7 @@ const analysisAad = (id) => `inspection_reports:${id}:analysis`;
 
 module.exports = async function handler(req, res) {
   if (cors(req, res)) return;
+  noStore(res);
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   const SB = process.env.SUPABASE_URL;
@@ -127,17 +130,7 @@ module.exports = async function handler(req, res) {
     } catch (_) { log("error", "sbGet threw"); return []; }
   }
   // Clients address reports by public_id (rpt_...). Raw UUIDs are still accepted for back-compat but never emitted.
-  async function findReport(ref, cols) {
-    const v = String(ref || "").trim();
-    if (!v) return null;
-    let q;
-    if (/^rpt_[A-Za-z0-9_-]{22}$/.test(v)) q = `public_id=eq.${encodeURIComponent(v)}`;
-    else if (UUID_RX.test(v)) q = `id=eq.${encodeURIComponent(v)}`;
-    else if (v.length <= 64 && /^[A-Za-z0-9_-]+$/.test(v)) q = `id=eq.${encodeURIComponent(v)}`; // legacy/test ids
-    else return null;
-    const rows = await sbGet(`inspection_reports?${q}&select=${cols}`);
-    return rows[0] || null;
-  }
+  async function findReport(ref, cols) { return resolveReport(sbGet, ref, cols); }
   const decryptJSON = (enc, aad) => {
     if (!enc) return null;
     const { decryptField } = require("../server/privacy/crypto");
@@ -163,7 +156,7 @@ module.exports = async function handler(req, res) {
     const user = await requireUser(req, res, { SB, SK });
     if (!user) return null;
     const role = await requireRole(user, ["admin", "buyer", "seller", "realtor", "inspector", "dispute_analyst"], { SB, SK });
-    return { user, role, staff: role === "admin" };
+    return { user, role, staff: isStaffRole(role) };
   }
 
   try {
@@ -307,7 +300,7 @@ ${clean}`, 3000, true);
 
       // No analysis text, scores, party emails or echoes until a staff reviewer approves.
       return res.status(200).json({
-        reportPublicId: public_id, status: "needs_review", saved: true,
+        id: public_id, public_id, reportId: public_id, reportPublicId: public_id, status: "needs_review", saved: true,
         propertyData: { yearBuiltDecade: resolvedYear ? decadeLabel(resolvedYear) : null, propertyType: resolvedType || null, source: resolvedYear ? yearSource : "unknown" },
       });
     }
@@ -421,9 +414,9 @@ ${clean}`, 3000, true);
       const v = await viewer();
       if (!v) return;
       const { search, filterYear, filterRisk } = body;
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,submitted_by,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
       // P0 hotfix rule kept: non-staff queries never read fraud_risk / inspector_grade (staff-only).
-      const cols = v.staff ? REPORT_COLS : REPORT_COLS.split(",").filter((c) => c !== "fraud_risk" && c !== "inspector_grade").join(",");
+      const cols = v.staff ? REPORT_COLS : REPORT_COLS.split(",").filter((c) => c !== "fraud_risk" && c !== "inspector_grade" && c !== "license_hash").join(",");
       let query = `inspection_reports?select=${cols}&order=created_at.desc&limit=100`;
       if (/^\d{4}$/.test(String(filterYear || ""))) query += `&report_year=eq.${filterYear}`;
       if (v.staff && /^(Low|Moderate|High)$/.test(String(filterRisk || ""))) query += `&fraud_risk=eq.${filterRisk}`; // staff-only filter
@@ -438,7 +431,7 @@ ${clean}`, 3000, true);
         if (!v.staff && !isOwner) continue; // defense in depth: own reports only
         const out = toReportView(r, { staff: v.staff, isOwner, index });
         if (!out) continue;
-        out.can_flag = v.role === "admin" || (v.role === "realtor" && isOwner);
+        out.can_flag = isOwner; // impacted_sale is owner-writable only
         reports.push(out);
       }
       if (search) {
@@ -452,7 +445,7 @@ ${clean}`, 3000, true);
     if (mode === "delete_report") {
       const v = await viewer();
       if (!v) return;
-      if (!v.staff) return res.status(403).json({ error: "Only admins can delete reports." });
+      if (v.role !== "admin") return res.status(403).json({ error: "Only admins can delete reports." });
       const report = await findReport(body.reportId, "id,public_id,report_photos");
       if (!report) return res.status(404).json({ error: "Report not found." });
       for (const t of ["email_sends", "report_shares", "correction_requests"]) {
@@ -471,10 +464,9 @@ ${clean}`, 3000, true);
     if (mode === "flag_impact") {
       const v = await viewer();
       if (!v) return;
-      if (v.role !== "realtor" && v.role !== "admin") return res.status(403).json({ error: "Only realtors or admins can flag a sale impact." });
       const report = await findReport(body.reportId, "id,submitted_by");
       if (!report) return res.status(404).json({ error: "Report not found." });
-      if (v.role === "realtor" && report.submitted_by !== v.user.id) return res.status(403).json({ error: "Realtors can only flag inspections they loaded." });
+      if (report.submitted_by !== v.user.id) return res.status(403).json({ error: "Only the report owner can flag a sale impact." });
       const flag = !!body.impacted;
       const ok = await sbPatch(`inspection_reports?id=eq.${encodeURIComponent(report.id)}`, { impacted_sale: flag, impacted_sale_at: flag ? new Date().toISOString() : null, impacted_sale_by: flag ? v.user.id : null });
       if (!ok) return sendError(res, 500, "FLAG_UPDATE_FAILED", requestId);

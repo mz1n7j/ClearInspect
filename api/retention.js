@@ -4,7 +4,7 @@
 const crypto = require("crypto");
 const { runRetention } = require("../server/retention");
 const { safeLog } = require("../server/privacy/log");
-const { sendError, newRequestId } = require("../server/http");
+const { sendError, newRequestId, noStore } = require("../server/http");
 
 const safeEqual = (a, b) => {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
@@ -12,6 +12,7 @@ const safeEqual = (a, b) => {
 };
 
 module.exports = async function handler(req, res) {
+  noStore(res);
   const CRON_SECRET = process.env.CRON_SECRET;
   const auth = String((req.headers && (req.headers.authorization || req.headers.Authorization)) || "");
   if (!CRON_SECRET || CRON_SECRET.length < 16 || !safeEqual(auth, `Bearer ${CRON_SECRET}`)) return res.status(401).json({ error: "Unauthorized" });

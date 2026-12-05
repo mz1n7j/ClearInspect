@@ -1,8 +1,9 @@
 const { safeLog } = require("../server/privacy/log");
-const { cors, sendError } = require("../server/http");
+const { cors, sendError, noStore } = require("../server/http");
 const { requireUser } = require("../server/auth");
 
 module.exports = async function handler(req, res) {
+  noStore(res);
   if (cors(req, res, { methods: "POST, OPTIONS" })) return;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
