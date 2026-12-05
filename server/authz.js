@@ -1,3 +1,4 @@
+const { noStore } = require("./http");
 // Server-side authn/authz + response allowlists for the P0 hotfix.
 // Works against the EXISTING schema only: auth users (Supabase GoTrue) + profiles.role.
 // The client's role claim (localStorage) is never trusted; role always comes from profiles.
@@ -22,6 +23,7 @@ async function verifyUser(SB, SK, token) {
 
 // Sends 401 JSON and returns null when the caller has no valid session.
 async function requireUser(req, res, { SB, SK }) {
+  noStore(res);
   const token = getBearer(req);
   if (!token) { res.status(401).json({ error: "Login required.", code: "AUTH_REQUIRED" }); return null; }
   const user = await verifyUser(SB, SK, token);
@@ -103,7 +105,7 @@ function stripStaffOnly(analysis) {
 const FORBIDDEN_USER_REPORT_KEYS = [
   "inspector_name", "company_name", "license_no", "property_address", "buyer_email",
   "seller_email", "realtor_email", "report_text_excerpt", "report_photos",
-  "fraud_risk", "inspector_grade", "inspection_date",
+  "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc",
 ];
 
 const escHtml = (s) => String(s == null ? "" : s)
