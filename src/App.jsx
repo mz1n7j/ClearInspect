@@ -771,6 +771,8 @@ function Disclaimer() {
 }
 
 // ── TERMS & CONDITIONS PAGE ──────────────────────────────────
+const TERMS_VERSION = "1.1";
+const TERMS_UPDATED = "November 28, 2026";
 function TermsPage() {
   const sections=[
     ["1. Acceptance of Terms","By accessing or using InspectorTrust (the \"Service\"), creating an account, or submitting any content, you agree to these Terms & Conditions and the disclaimers below. If you do not agree, do not use the Service."],
@@ -795,7 +797,8 @@ function TermsPage() {
   return (
     <div style={{maxWidth:760,margin:"0 auto"}}>
       <h2 style={{fontSize:26,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>Terms &amp; Conditions</h2>
-      <p style={{color:C.dim,fontSize:13,marginBottom:24}}>Last updated November 28, 2026. By creating an account you agree to these Terms.</p>
+      <p style={{color:C.dim,fontSize:13,marginBottom:8}}>Version {TERMS_VERSION} · Last updated {TERMS_UPDATED}</p>
+      <p style={{color:C.dim,fontSize:13,marginBottom:24}}>By creating an account you agree to these Terms.</p>
       {sections.map(([h,body])=>(
         <div key={h} style={{marginBottom:20}}>
           <h3 style={{fontSize:15,fontWeight:700,color:"#fff",marginBottom:6}}>{h}</h3>
@@ -807,7 +810,6 @@ function TermsPage() {
 }
 
 // ── TERMS ACCEPTANCE GATE (existing users must accept on next login) ──
-const TERMS_VERSION = "1.1";
 function TermsGate({token, view, onAccepted, onSignOut, showToast}) {
   const [agreed,setAgreed]=useState(false);
   const [loading,setLoading]=useState(false);
@@ -827,6 +829,7 @@ function TermsGate({token, view, onAccepted, onSignOut, showToast}) {
     <div style={{...mOv,alignItems:"center",padding:16,zIndex:3000}}>
       <div style={{...mBox,borderRadius:16,maxWidth:440}}>
         <h2 style={{fontSize:20,fontWeight:800,color:"#fff",marginBottom:8}}>Please review our Terms</h2>
+        <p style={{color:C.dim,fontSize:13,marginBottom:8}}>Version {TERMS_VERSION} · Last updated {TERMS_UPDATED}</p>
         <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:14}}>We've added Terms &amp; Conditions for InspectorTrust. To keep using your account, please review and agree to continue.</p>
         <a href="?view=terms" target="_blank" rel="noopener noreferrer" style={{display:"inline-block",color:C.gold,fontSize:13,textDecoration:"underline",marginBottom:16}}>Read the full Terms &amp; Conditions →</a>
         <label style={{display:"flex",alignItems:"flex-start",gap:8,fontSize:12,color:C.dim,marginBottom:16,cursor:"pointer",lineHeight:1.5}}>
@@ -1379,30 +1382,8 @@ export default function App() {
   const trialDays=session?.profile?.trial_started_at?Math.max(0,14-Math.floor((Date.now()-new Date(session.profile.trial_started_at))/86400000)):null;
 
   const extractPdfText=async(file)=>{
-    return new Promise((resolve,reject)=>{
-      const load=()=>new Promise((res,rej)=>{
-        if(window.pdfjsLib){res();return;}
-        const s=document.createElement("script");
-        s.src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
-        s.onload=()=>{window.pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";res();};
-        s.onerror=rej;document.head.appendChild(s);
-      });
-      const reader=new FileReader();
-      reader.onload=async(ev)=>{
-        try{
-          await load();
-          const pdf=await window.pdfjsLib.getDocument({data:ev.target.result}).promise;
-          let text="";
-          for(let i=1;i<=Math.min(pdf.numPages,40);i++){
-            const page=await pdf.getPage(i);
-            const content=await page.getTextContent();
-            text+=content.items.map(it=>it.str).join(" ")+"\n";
-          }
-          resolve(text);
-        }catch(e){reject(e);}
-      };
-      reader.readAsArrayBuffer(file);
-    });
+    const {extractPdfText:extract}=await import("./extractPdfText.js");
+    return extract(file);
   };
 
   const parseReport=async(text,fileName)=>{
@@ -2529,8 +2510,7 @@ function ReportView({report,onSendEmails,emailSending,emailSent,onBack,token,all
       if(!a || typeof a !== "object") throw new Error("No analysis data available for PDF export.");
       if(!a.summary && !(a.dealBreakers||[]).length && !completenessFacts(a)) throw new Error("Analysis incomplete — please re-analyze the report first.");
 
-      await new Promise((res,rej)=>{if(window.jspdf){res();return;}const s=document.createElement("script");s.src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";s.onload=res;s.onerror=rej;document.head.appendChild(s);});
-      const{jsPDF}=window.jspdf;
+      const{jsPDF}=await import("jspdf");
       const doc=new jsPDF({orientation:"portrait",unit:"mm",format:"letter"});
       const W=215.9,m=18,cW=W-m*2;let y=0;
       const h2r=h=>{let x=h.replace("#","");if(x.length===3)x=x.split("").map(c=>c+c).join("");return[parseInt(x.slice(0,2),16),parseInt(x.slice(2,4),16),parseInt(x.slice(4,6),16)];};
