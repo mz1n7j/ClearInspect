@@ -3,7 +3,7 @@ const crypto = require("crypto");
 const { requireUser, requireRole } = require("../server/auth");
 const { cors, sendError, newRequestId, noStore } = require("../server/http");
 const { safeLog } = require("../server/privacy/log");
-const { toReportView } = require("../server/privacy/views");
+const { toReportView, isArchived } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
 
@@ -50,8 +50,8 @@ module.exports = async function handler(req, res) {
       const { reportId, recipientEmail, senderName } = body;
       if (!reportId || !recipientEmail) return res.status(400).json({ error: "Report ID and recipient email required." });
       if (!EMAIL_RX.test(String(recipientEmail))) return res.status(400).json({ error: "INVALID_EMAIL" });
-      const report = await findReport(reportId, "id,submitted_by");
-      if (!report) return res.status(404).json({ error: "Report not found." });
+      const report = await findReport(reportId, "id,submitted_by,status,archived_at");
+      if (!report || isArchived(report)) return res.status(404).json({ error: "Report not found." });
       const admin = await requireRole(user, ["admin"], { SB: SUPABASE_URL, SK: SUPABASE_KEY });
       if (admin !== "admin" && report.submitted_by !== user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (!RESEND_API_KEY) { log("error", "email not configured"); return sendError(res, 500, "EMAIL_NOT_CONFIGURED", requestId); }
@@ -103,9 +103,9 @@ module.exports = async function handler(req, res) {
       }
       await fetch(`${SUPABASE_URL}/rest/v1/report_shares?token=eq.${encodeURIComponent(token)}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...SB_HEADERS }, body: JSON.stringify({ accessed: true }) });
 
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,review_status,completed_at,published_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,analysis_data,review_status,completed_at,published_at,status,archived_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
       const report = (await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=${REPORT_COLS}`))[0] || null;
-      if (!report) return res.status(404).json({ error: "Report not found." });
+      if (!report || isArchived(report)) return res.status(404).json({ error: "Report not found." });
       // Invited subscriber view: never staff fields; model output only once approved; location + flags k-gated.
       const index = await fetchGroupIndex(sbGet);
       return res.status(200).json({ success: true, report: toReportView(report, { invited: true, index }) });

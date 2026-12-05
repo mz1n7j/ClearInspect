@@ -1,6 +1,8 @@
 const { safeLog } = require("../server/privacy/log");
 const { sendError, noStore } = require("../server/http");
 const { findReport } = require("../server/privacy/reportRef");
+const { isArchived } = require("../server/privacy/views");
+const { isStaffRole } = require("../server/authz");
 const photoStore = require("../server/privacy/photoStore");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
@@ -119,7 +121,7 @@ module.exports = async function handler(req, res) {
         const rows = await r.json();
         return Array.isArray(rows) ? rows : [];
       };
-      const report = await findReport(sbGet, reportId, "id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc");
+      const report = await findReport(sbGet, reportId, "id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
 
       let pii = {};
@@ -138,6 +140,7 @@ module.exports = async function handler(req, res) {
         matches(report.seller_email) || matches(pii.sellerEmail) ||
         matches(report.realtor_email) || matches(pii.realtorEmail);
       if (!authorized) return res.status(403).json({ error: "Photos are restricted to the agent and the buyer/seller on this report.", restricted: true });
+      if (isArchived(report) && !isStaffRole(role)) return res.status(404).json({ error: "Report not found." });
 
       const stored = Array.isArray(report.report_photos) ? report.report_photos : [];
       // Encrypted objects are decrypted here and returned as data URLs (bounded per response; the client pages with

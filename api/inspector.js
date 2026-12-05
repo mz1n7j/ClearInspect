@@ -181,7 +181,7 @@ module.exports = async function handler(req, res) {
       const { licenseNo } = req.body;
       if (!licenseNo) return res.status(400).json({ error: "License number required." });
 
-      const reports = await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&select=analysis_data`);
+      const reports = await sbGet(`inspection_reports?license_no=eq.${encodeURIComponent(licenseNo)}&archived_at=is.null&select=analysis_data`);
       if (reports.length === 0) return res.status(200).json({ updated: false });
 
       const validReports = reports.filter(r => r.analysis_data);
