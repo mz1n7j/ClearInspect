@@ -1,8 +1,9 @@
 const { safeLog } = require("../server/privacy/log");
-const { sendError } = require("../server/http");
+const { sendError, noStore } = require("../server/http");
 // api/yearly.js — Run via Vercel Cron on Jan 1st each year
 // Add to vercel.json: {"crons":[{"path":"/api/yearly","schedule":"0 0 1 1 *"}]}
 module.exports = async function handler(req, res) {
+  noStore(res);
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
   const CRON_SECRET = process.env.CRON_SECRET;

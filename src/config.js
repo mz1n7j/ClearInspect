@@ -10,8 +10,8 @@ export const PAYMENTS_ENABLED = String(
 // per-report/shared pages. Default is off for EVERY user, including
 // signed-in accounts (signup is free, so "logged in" is not private).
 // Staff tools load from a separate chunk only after a server-verified
-// role check. /api/auth has no me endpoint today, so the client treats
-// every user as non-staff. Rebuild with
+// role check (POST /api/auth {action:"me"} returning 200 + role); the
+// role is never read from localStorage. Rebuild with
 // VITE_PUBLIC_REGISTRY_ENABLED=true to show the catalog to everyone.
 // Location rules when this is later enabled: state or metro by default;
 // city or ZIP3 only when k>=10 and the area has 20k+ residents; never ZIP5.
@@ -37,3 +37,21 @@ export const GRADES_ENABLED = String(
   (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_GRADES_ENABLED) || "false"
 ).toLowerCase() === "true";
 
+// Report photo gallery (the "Photos" tab on a report). Default is off.
+// api/template.js get_photos looks the report up by its raw database id
+// and does not resolve a public "rpt_..." id, but the client only holds
+// public ids now. Turn on (VITE_REPORT_PHOTOS_ENABLED=true) only after
+// the backend resolves rpt_ ids in get_photos.
+export const REPORT_PHOTOS_ENABLED = String(
+  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_REPORT_PHOTOS_ENABLED) || "false"
+).toLowerCase() === "true";
+
+// Filing a grade dispute from a report. Default is off. api/disputes.js
+// "file" stores body.reportId as report_id without resolving "rpt_..."
+// to the internal id, while "active" maps stored ids to public ids, so a
+// dispute filed with a public id would be stored under the wrong key.
+// Turn on (VITE_DISPUTE_FILING_ENABLED=true) after the backend resolves
+// rpt_ ids in "file". Reviewing existing disputes is not affected.
+export const DISPUTE_FILING_ENABLED = String(
+  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_DISPUTE_FILING_ENABLED) || "false"
+).toLowerCase() === "true";

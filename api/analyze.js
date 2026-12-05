@@ -300,7 +300,7 @@ ${clean}`, 3000, true);
 
       // No analysis text, scores, party emails or echoes until a staff reviewer approves.
       return res.status(200).json({
-        reportId: public_id, reportPublicId: public_id, status: "needs_review", saved: true,
+        id: public_id, public_id, reportId: public_id, reportPublicId: public_id, status: "needs_review", saved: true,
         propertyData: { yearBuiltDecade: resolvedYear ? decadeLabel(resolvedYear) : null, propertyType: resolvedType || null, source: resolvedYear ? yearSource : "unknown" },
       });
     }
