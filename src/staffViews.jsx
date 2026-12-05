@@ -276,24 +276,85 @@ function StaffReportsDashboard({session,showToast}) {
 }
 
 // ── YEARLY RANKINGS ──────────────────────────────────────────
-function YearlyRankings({session, reports, onRefresh}) {
-  const all = Array.isArray(reports) ? reports : [];
-  // Only completed analyses with a real trust score can be ranked.
-  const completed = all.filter(r => r.status === "complete" && r.analysis && typeof r.analysis.trustScore === "number");
+function isInspectorPublicId(v) {
+  return typeof v === "string" && /^insp_[A-Za-z0-9_-]{22}$/.test(v);
+}
 
-  // Aggregate a list of reports into per-inspector summaries, sorted best-first.
+function staffAnalysis(r) {
+  return rowAnalysis(r);
+}
+
+function staffTrust(r) {
+  const a = staffAnalysis(r);
+  if (typeof a.trustScore === "number") return a.trustScore;
+  if (typeof r.trust_score === "number") return r.trust_score;
+  return null;
+}
+
+function staffBalance(r) {
+  const a = staffAnalysis(r);
+  if (typeof a.balanceScore === "number") return a.balanceScore;
+  if (typeof r.balance_score === "number") return r.balance_score;
+  return null;
+}
+
+function staffWhen(r) {
+  return r.created_at || r.published_at || r.createdAt || null;
+}
+
+function isRankable(r) {
+  const rs = String(r.review_status || r.reviewStatus || "").toLowerCase();
+  if (rs === "pending" || rs === "rejected") return false;
+  return isInspectorPublicId(r.inspector_public_id) && typeof staffTrust(r) === "number";
+}
+
+function inspectorLabel(id) {
+  const s = String(id || "");
+  return s ? `Inspector ${s.slice(0, 13)}` : "Inspector";
+}
+
+function YearlyRankings({session, onRefresh}) {
+  const [rows,setRows]=useState([]);
+  const [loading,setLoading]=useState(true);
+
+  const load=async()=>{
+    if(!session?.token)return;
+    setLoading(true);
+    try {
+      const res=await fetch("/api/analyze",{
+        method:"POST",
+        headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
+        body:JSON.stringify({mode:"get_reports"}),
+      });
+      const data=await res.json().catch(()=>({}));
+      if(!res.ok){setRows([]);return;}
+      // Use the raw staff row: scores and inspector_public_id never pass through
+      // the main-bundle normalizer, which strips them for non-staff views.
+      setRows(Array.isArray(data.reports)?data.reports:[]);
+    } catch{setRows([]);}
+    finally{setLoading(false);}
+  };
+
+  useEffect(()=>{load();},[]);
+
+  const refresh=()=>{load();onRefresh&&onRefresh();};
+
+  const all = rows;
+  const completed = all.filter(isRankable);
+
   const aggregate = (list) => {
     const map = {};
     for (const r of list) {
-      const name = reportLabel(r);
-      const t = r.analysis.trustScore;
-      const b = r.analysis.balanceScore;
-      if (!map[name]) map[name] = { name, company: "", license: "", count: 0, sumT: 0, sumB: 0, bCount: 0, major: 0, minor: 0 };
-      const m = map[name];
+      const key = r.inspector_public_id;
+      const t = staffTrust(r);
+      const b = staffBalance(r);
+      const a = staffAnalysis(r);
+      if (!map[key]) map[key] = { id: key, name: inspectorLabel(key), count: 0, sumT: 0, sumB: 0, bCount: 0, major: 0, minor: 0 };
+      const m = map[key];
       m.count++; m.sumT += t;
       if (typeof b === "number") { m.sumB += b; m.bCount++; }
-      m.major += ((r.analysis.dealBreakers?.length) || 0) + ((r.analysis.notableIssues?.length) || 0);
-      m.minor += (r.analysis.minorObservations?.length) || 0;
+      m.major += ((a.dealBreakers?.length) || 0) + ((a.notableIssues?.length) || 0);
+      m.minor += (a.minorObservations?.length) || 0;
     }
     return Object.values(map).map(m => ({
       ...m,
@@ -310,7 +371,7 @@ function YearlyRankings({session, reports, onRefresh}) {
   const n = ranked.length;
 
   const now = new Date();
-  const thisMonth = completed.filter(r => { const d = r.createdAt ? new Date(r.createdAt) : null; return d && !isNaN(d) && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
+  const thisMonth = completed.filter(r => { const d = staffWhen(r) ? new Date(staffWhen(r)) : null; return d && !isNaN(d) && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
   const motm = aggregate(thisMonth)[0] || null;
   const monthName = now.toLocaleDateString("en-US", { month: "long", year: "numeric" });
 
@@ -319,12 +380,14 @@ function YearlyRankings({session, reports, onRefresh}) {
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20,flexWrap:"wrap",gap:12}}>
         <div>
           <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Rankings</h2>
-          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — updates with every inspection analyzed. Inspectors compete to stay on top.</p>
+          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — grouped by inspector identifier, never by name. Updates as reviews are approved.</p>
         </div>
-        {onRefresh&&<button onClick={onRefresh} style={bGhost}>↻ Refresh</button>}
+        <button onClick={refresh} style={bGhost}>↻ Refresh</button>
       </div>
 
-      {/* Inspector of the Month */}
+      {loading?(
+        <div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/><p style={{color:C.dim,marginTop:16,fontSize:14}}>Loading rankings...</p></div>
+      ):(<>
       <div style={{...card,marginBottom:20,borderColor:`${C.gold}55`,background:"linear-gradient(135deg,rgba(200,168,75,0.10),rgba(200,168,75,0.02))"}}>
         <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
           <span style={{fontSize:18}}>🏆</span>
@@ -342,15 +405,15 @@ function YearlyRankings({session, reports, onRefresh}) {
             </div>
           </div>
         ):(
-          <p style={{color:C.dim,fontSize:13}}>No inspections analyzed yet this month — be the first to claim the spot.</p>
+          <p style={{color:C.dim,fontSize:13}}>No reviewed inspections with an inspector identifier this month.</p>
         )}
       </div>
 
       {n===0?(
         <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
           <div style={{fontSize:48,marginBottom:14}}>📊</div>
-          <p style={{color:C.dim,marginBottom:6}}>No completed inspections to rank yet.</p>
-          <p style={{color:"#444",fontSize:13}}>Rankings build automatically as inspections are analyzed.</p>
+          <p style={{color:C.dim,marginBottom:6}}>No inspectors to rank yet.</p>
+          <p style={{color:"#444",fontSize:13}}>Rankings appear once approved reports include an inspector identifier.</p>
         </div>
       ):(
         <>
@@ -358,7 +421,7 @@ function YearlyRankings({session, reports, onRefresh}) {
             {[
               {n:n,l:"Inspectors Ranked"},
               {n:completed.length,l:"Total Inspections"},
-              {n:ranked[0]?.name?.split(" ")[0]||"—",l:"Top Inspector",c:C.gold},
+              {n:ranked[0]?.name||"—",l:"Top Inspector",c:C.gold},
               {n:ranked[0]?.avgTrust||"—",l:"Top Score",c:C.green},
             ].map(s=>(
               <div key={s.l} style={{...cardSm,textAlign:"center"}}>
@@ -373,13 +436,13 @@ function YearlyRankings({session, reports, onRefresh}) {
               const percentile=n>1?Math.round(((n-rank)/(n-1))*100):100;
               const grade=gradeFromTrust(d.avgTrust);
               return (
-              <div key={d.name} style={{...card,borderColor:rank<=3?`${C.gold}40`:C.border}}>
+              <div key={d.id} style={{...card,borderColor:rank<=3?`${C.gold}40`:C.border}}>
                 <div style={{display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
                   <div style={{fontSize:28,fontFamily:"monospace",fontWeight:800,color:rank<=3?C.gold:C.dim,minWidth:40}}>
                     {medal(rank)||`#${rank}`}
                   </div>
                   <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontWeight:700,fontSize:16,color:"#fff",marginBottom:2}}>{d.name}</div>
+                    <div style={{fontWeight:700,fontSize:16,color:"#fff",marginBottom:2,fontFamily:"monospace"}}>{d.name}</div>
                     <div style={{color:C.dim,fontSize:12}}>{d.count} inspection{d.count!==1?"s":""}</div>
                   </div>
                   <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
@@ -417,6 +480,7 @@ function YearlyRankings({session, reports, onRefresh}) {
           </div>
         </>
       )}
+      </>)}
     </div>
   );
 }
@@ -424,7 +488,7 @@ function YearlyRankings({session, reports, onRefresh}) {
 
 export default function StaffViews({view,session,showToast,reports,onRefresh,onChanged}){
   if(view==="reports")return <StaffReportsDashboard session={session} showToast={showToast}/>;
-  if(view==="rankings")return <YearlyRankings session={session} reports={reports} onRefresh={onRefresh}/>;
+  if(view==="rankings")return <YearlyRankings session={session} onRefresh={onRefresh}/>;
   if(view==="review")return <StaffReviewQueue session={session} showToast={showToast} onChanged={onChanged}/>;
   if(view==="disputes")return <DisputesQueue session={session} showToast={showToast} onChanged={onChanged}/>;
   return null;

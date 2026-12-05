@@ -55,3 +55,13 @@ export const REPORT_PHOTOS_ENABLED = String(
 export const DISPUTE_FILING_ENABLED = String(
   (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_DISPUTE_FILING_ENABLED) || "false"
 ).toLowerCase() === "true";
+
+// Show the Review queue link to dispute_analyst accounts as well as admins.
+// Default is off: on current main, review_queue / review_approve / review_reject
+// are admin-only and a dispute_analyst would get 403. Turn on
+// (VITE_REVIEW_QUEUE_ANALYST_ENABLED=true) after hotfix/metrics-and-indexes
+// is deployed, which grants those modes (and the staff get_reports view) to
+// dispute_analyst. delete_report stays admin-only regardless of this flag.
+export const REVIEW_QUEUE_ANALYST_ENABLED = String(
+  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_REVIEW_QUEUE_ANALYST_ENABLED) || "false"
+).toLowerCase() === "true";

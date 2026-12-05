@@ -9,7 +9,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { reportLabel, present } from "./privacyDisplay";
-import { normalizeQueueItem, canApprove, reviewErrorMessage } from "./reportData.mjs";
+import { normalizeQueueItem, canApprove, reviewErrorMessage } from "./staffReviewData.mjs";
 
 const C = {
   gold:"#C8A84B",base:"#0e0e0e",surface:"#111111",border:"#1e1e1e",border2:"#2a2a2a",
