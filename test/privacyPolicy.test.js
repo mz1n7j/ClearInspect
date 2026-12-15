@@ -9,12 +9,15 @@ const path = require("path");
 const ROOT = path.join(__dirname, "..");
 const SRC = path.join(ROOT, "src");
 const LEGAL_PUBLISH = "/workspace/inspector-trust-legal/privacy/privacy-policy-publish.md";
+const LEGAL_ANALYTICS_AMENDMENT = "/workspace/inspector-trust-legal/privacy/privacy-policy-analytics-amendment.md";
 
 const readSrc = (f) => fs.readFileSync(path.join(SRC, f), "utf8");
 
 function extractPolicyMarkdown(src) {
   const date = src.match(/export const PRIVACY_EFFECTIVE_DATE = "([^"]+)";/);
   assert.ok(date, "PRIVACY_EFFECTIVE_DATE constant is missing");
+  const updated = src.match(/export const PRIVACY_LAST_UPDATED_DATE = "([^"]+)";/);
+  assert.ok(updated, "PRIVACY_LAST_UPDATED_DATE constant is missing");
   const fn = src.indexOf("export function getPrivacyPolicyMarkdown()");
   assert.ok(fn >= 0, "getPrivacyPolicyMarkdown is missing");
   const startTok = "return `";
@@ -24,19 +27,32 @@ function extractPolicyMarkdown(src) {
   const end = src.indexOf("`;\n}", bodyStart);
   assert.ok(end >= 0, "markdown template end is missing");
   const raw = src.slice(bodyStart, end);
-  assert.equal((raw.match(/\$\{PRIVACY_EFFECTIVE_DATE\}/g) || []).length, 2);
-  assert.doesNotMatch(raw, /December 4, 2026/);
+  assert.equal((raw.match(/\$\{PRIVACY_EFFECTIVE_DATE\}/g) || []).length, 1);
+  assert.equal((raw.match(/\$\{PRIVACY_LAST_UPDATED_DATE\}/g) || []).length, 1);
+  assert.doesNotMatch(raw, /December 4, 2026|December 14, 2026/);
   return {
     date: date[1],
-    markdown: raw.replace(/\$\{PRIVACY_EFFECTIVE_DATE\}/g, date[1]),
+    updated: updated[1],
+    markdown: raw
+      .replace(/\$\{PRIVACY_EFFECTIVE_DATE\}/g, date[1])
+      .replace(/\$\{PRIVACY_LAST_UPDATED_DATE\}/g, updated[1]),
   };
 }
 
 test("PrivacyPolicy.jsx markdown matches the approved publish file exactly", () => {
-  const { date, markdown } = extractPolicyMarkdown(readSrc("PrivacyPolicy.jsx"));
+  const { date, updated, markdown } = extractPolicyMarkdown(readSrc("PrivacyPolicy.jsx"));
   assert.equal(date, "December 4, 2026");
+  assert.equal(updated, "December 14, 2026");
   assert.ok(fs.existsSync(LEGAL_PUBLISH), `approved source is missing: ${LEGAL_PUBLISH}`);
-  const approved = fs.readFileSync(LEGAL_PUBLISH, "utf8");
+  assert.ok(fs.existsSync(LEGAL_ANALYTICS_AMENDMENT), `approved amendment is missing: ${LEGAL_ANALYTICS_AMENDMENT}`);
+  // Approved base text plus Legal's Dec 14, 2026 Web Analytics amendment (Section 9 sentence and the
+  // "Last updated" date). If Legal later folds the amendment into the publish file, the replaces no-op.
+  const [oldSentence, newSentence] = fs.readFileSync(LEGAL_ANALYTICS_AMENDMENT, "utf8")
+    .split("\n").filter((l) => l.startsWith("> ")).map((l) => l.slice(2));
+  assert.ok(oldSentence && newSentence, "amendment blockquotes not found");
+  let approved = fs.readFileSync(LEGAL_PUBLISH, "utf8");
+  approved = approved.replace(oldSentence, newSentence);
+  approved = approved.replace("**Last updated:** December 4, 2026", "**Last updated:** " + updated);
   if (markdown !== approved) {
     const a = markdown.split("\n");
     const b = approved.split("\n");
@@ -49,10 +65,10 @@ test("PrivacyPolicy.jsx markdown matches the approved publish file exactly", () 
   }
 });
 
-test("header dates are wired to PRIVACY_EFFECTIVE_DATE; mailing address is verbatim", () => {
+test("header dates are wired to their constants; mailing address is verbatim", () => {
   const src = readSrc("PrivacyPolicy.jsx");
   assert.match(src, /SET AT GO-LIVE \/ PUSH TIME/);
-  assert.match(src, /\*\*Effective date:\*\* \$\{PRIVACY_EFFECTIVE_DATE\}  \n\*\*Last updated:\*\* \$\{PRIVACY_EFFECTIVE_DATE\}/);
+  assert.match(src, /\*\*Effective date:\*\* \$\{PRIVACY_EFFECTIVE_DATE\}  \n\*\*Last updated:\*\* \$\{PRIVACY_LAST_UPDATED_DATE\}/);
   const { markdown } = extractPolicyMarkdown(src);
   assert.match(markdown, /^\*\*Mailing address:\*\* 2309 Lyla Ln\., Leander, TX 78641  $/m);
   assert.match(markdown, /^2309 Lyla Ln\.  $/m);

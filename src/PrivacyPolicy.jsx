@@ -5,6 +5,9 @@ import { useEffect, createElement as h, Fragment } from "react";
 // The approved source draft used "December 4, 2026". Change this one constant
 // before pushing the live page; both header date fields read from it.
 export const PRIVACY_EFFECTIVE_DATE = "December 4, 2026";
+// Analytics amendment (Legal, approved by Ryan): effective date stays December 4, 2026;
+// "Last updated" is the date the amendment was published.
+export const PRIVACY_LAST_UPDATED_DATE = "December 14, 2026";
 
 export const PRIVACY_DOCUMENT_TITLE = "Privacy Policy — InspectorTrust";
 export const DEFAULT_DOCUMENT_TITLE = "InspectorTrust — Home Inspection Transparency";
@@ -19,7 +22,7 @@ export function getPrivacyPolicyMarkdown() {
 **Product:** Inspector Trust (https://inspectortrust.com)  
 **Operator:** Inspector Trust LLC ("Inspector Trust," "we," "us")  
 **Effective date:** ${PRIVACY_EFFECTIVE_DATE}  
-**Last updated:** ${PRIVACY_EFFECTIVE_DATE}
+**Last updated:** ${PRIVACY_LAST_UPDATED_DATE}
 
 ## 1. Who we are
 
@@ -205,7 +208,7 @@ If our practices change in a way that would be a sale or a share of personal dat
 
 We use local storage in your browser to keep you signed in and to remember certain settings, such as a saved email on the sign-in page if you choose that option. We also load fonts from Google Fonts, which may receive your IP address and browser information when a page is displayed.
 
-We do not currently use third-party advertising cookies or pixels for targeted advertising, and we do not currently use a third-party analytics tag. If that changes, we will update this policy, name the provider, and, where required, offer a way to opt out.
+We use Vercel Web Analytics, provided by our hosting provider Vercel, to understand how the Service is used, such as which pages are visited and how visitors arrive. It does not use cookies, does not track you across other websites, and does not build advertising profiles. It records information such as the page visited, the referring site, browser, operating system, device type, and approximate country. Vercel uses a short-lived identifier derived from request data, which is reset daily, to count visits without identifying you. We do not use third-party advertising cookies or pixels for targeted advertising. If we add any other analytics or advertising tool, we will update this policy first and name the provider.
 
 You can often control or delete cookies and local storage through your browser settings. Storage that is essential to operate the Service, such as keeping you signed in, may be required for some features to work.
 
