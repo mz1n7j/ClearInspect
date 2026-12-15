@@ -146,10 +146,49 @@ function emailForms(email) {
   ].filter((f) => f.length >= 5);
 }
 
+// ── Folding ────────────────────────────────────────────────────────────────────────────────────────────────
+// Lets known-value matching see through cosmetic obfuscation: fullwidth / compatibility characters (NFKC: ＠ ． ｊ …),
+// zero-width and soft-hyphen characters, whitespace runs, and encoded "@" / "." (%40, =40, &#64;, &commat; …). Returns the
+// folded (lower-case) text plus, for every folded char, the [start, end) span it came from in the original, so a
+// match on the folded text is redacted in the original. Linear time; callers cap input at MAX_TEXT.
+const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]/;
+const AT_ENC = /^(?:%40|=40|&#0*64;|&#x0*40;|&commat;)/i;
+const DOT_ENC = /^(?:%2e|=2e|&#0*46;|&#x0*2e;|&period;)/i;
+const SOFT_BREAK = /^=\r?\n/;
+function foldText(src) {
+  const s = String(src == null ? "" : src);
+  const chars = [], starts = [], ends = [];
+  const push = (ch, a, b) => { for (let k = 0; k < ch.length; k++) { chars.push(ch[k]); starts.push(a); ends.push(b); } };
+  let i = 0;
+  while (i < s.length) {
+    const c0 = s.charCodeAt(i);
+    if (c0 === 0x25 || c0 === 0x3d || c0 === 0x26) { // only "%", "=", "&" can start an encoded form
+      const tail = s.slice(i, i + 14);
+      let m;
+      if ((m = AT_ENC.exec(tail))) { push("@", i, i + m[0].length); i += m[0].length; continue; }
+      if ((m = DOT_ENC.exec(tail))) { push(".", i, i + m[0].length); i += m[0].length; continue; }
+      if ((m = SOFT_BREAK.exec(tail))) { i += m[0].length; continue; }
+    }
+    const cp = s.codePointAt(i), ch = String.fromCodePoint(cp), len = ch.length;
+    if (INVISIBLE.test(ch)) { i += len; continue; }
+    if (/\s/.test(ch)) {
+      if (chars.length && chars[chars.length - 1] === " ") ends[ends.length - 1] = i + len; else push(" ", i, i + len);
+      i += len; continue;
+    }
+    const f = (ch === "\u3002" || ch === "\uff61" ? "." : ch.normalize("NFKC")).toLowerCase().replace(INVISIBLE, "");
+    if (f) push(f, i, i + len);
+    i += len;
+  }
+  return { text: chars.join(""), starts, ends };
+}
+
+// Regex for an email whose characters may be separated (spaces / dots / dashes / underscores / asterisks, up to 4 each
+// time) and whose "@" and "." may be written "at" / "dot" (optionally bracketed). Run against FOLDED text.
 function emailCharPattern(email) {
-  const e = String(email || "").trim();
+  const e = foldText(String(email || "").trim()).text.trim();
   if (e.length < 5 || !e.includes("@") || e.length > 128) return null;
-  return e.split("").map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s.]*");
+  const AT = "(?:@| ?[\\[(]? ?at ?[\\])]? ?)", DOT = "(?:\\.| ?[\\[(]? ?dot ?[\\])]? ?)", SEP = "[ .\\-_*]{0,4}";
+  return e.split("").map((c) => (c === "@" ? AT : c === "." ? DOT : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join(SEP);
 }
 
 function expandKnown(known = []) {
@@ -177,17 +216,45 @@ function scrubKnown(text, known = []) {
     }
   }
   needles.sort((a, b) => b.length - a.length);
+  // Folded pass FIRST so an obfuscated email is removed as one unit (before its parts are redacted piecemeal).
+  s = redactFolded(s, needles, emails);
   for (const n of needles) {
     const rx = new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
     s = s.replace(rx, "[REDACTED]");
   }
-  // Catch irregular spacing / dotting of the requester's email that the exact needles missed.
-  for (const e of emails) {
-    const pat = emailCharPattern(e);
-    if (pat) s = s.replace(new RegExp(pat, "gi"), "[REDACTED]");
-  }
   return s;
 }
+
+function redactFolded(s, needles, emails) {
+  const folded = foldText(s);
+  const spans = [];
+  for (const n of needles) {
+    const f = foldText(n).text.trim();
+    if (f.length < 3) continue;
+    for (let at = folded.text.indexOf(f); at !== -1; at = folded.text.indexOf(f, at + f.length)) spans.push([folded.starts[at], folded.ends[at + f.length - 1]]);
+  }
+  for (const e of emails) {
+    const pat = emailCharPattern(e);
+    if (!pat) continue;
+    const rx = new RegExp(pat, "g");
+    let m;
+    while ((m = rx.exec(folded.text))) {
+      if (!m[0].length) { rx.lastIndex++; continue; }
+      spans.push([folded.starts[m.index], folded.ends[m.index + m[0].length - 1]]);
+    }
+  }
+  if (!spans.length) return s;
+  spans.sort((x, y) => x[0] - y[0] || y[1] - x[1]);
+  const merged = [];
+  for (const [a, b] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b); else merged.push([a, b]);
+  }
+  let out = "", pos = 0;
+  for (const [a, b] of merged) { out += s.slice(pos, a) + "[REDACTED]"; pos = b; }
+  return out + s.slice(pos);
+}
+
 
 // Deep redact every string in a JSON-able value (model output, findings, etc.).
 // Party-email drafts sometimes land in recommendation / summary. Bounded and conservative:
@@ -214,7 +281,13 @@ function stripEmailDrafts(text) {
 // Structured patterns run first so a license keyword + number is removed as a unit (otherwise
 // scrubKnown("TREC") leaves "License [REDACTED] #12345" and the digits survive).
 function redactDeep(value, known = []) {
-  if (typeof value === "string") return redact(scrubKnown(redact(value), known));
+  if (typeof value === "string") {
+    // Requester emails first, so an obfuscated form ("b u y e r @ …", "… at … dot …", fullwidth, %40) is removed whole
+    // before the generic patterns or the per-word needles can chew on part of it.
+    const emailsOnly = known.filter((v) => String(v || "").includes("@"));
+    const pre = emailsOnly.length ? scrubKnown(value, emailsOnly) : value;
+    return redact(scrubKnown(redact(pre), known));
+  }
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, known));
   if (value && typeof value === "object") {
     const out = {};
@@ -263,4 +336,4 @@ function assertPublishable(payload, known = []) {
 // Image metadata policy: files must be re-encoded (decode -> pixels -> new JPEG/PNG) so EXIF/XMP/IPTC/PDF info are gone.
 // Faces: run detection/blur before publish; no raw image is ever served. (Implement with sharp + a face detector; not stubbed here.)
 
-module.exports = { scan, redact, redactDeep, scrubKnown, stripEmailDrafts, containsKnown, scanDeep, assertPublishable, emailForms, expandKnown, PATTERNS, MAX_TEXT };
+module.exports = { scan, redact, redactDeep, scrubKnown, stripEmailDrafts, containsKnown, scanDeep, assertPublishable, emailForms, emailCharPattern, expandKnown, foldText, PATTERNS, MAX_TEXT };

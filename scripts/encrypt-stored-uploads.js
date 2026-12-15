@@ -9,6 +9,11 @@
 //   node scripts/encrypt-stored-uploads.js --execute             # encrypt in place
 //   node scripts/encrypt-stored-uploads.js --execute --buckets inspection-photos,quarantine-raw --env-file <path>
 //
+// Legacy stripping (P2): every IMAGE is stripped of EXIF/GPS/XMP/ICC/comments (and trailing data) before it is encrypted,
+// and images that are already encrypted are decrypted, stripped and re-encrypted if they still carry metadata. An image
+// that cannot be parsed is left untouched and counted as failed (never encrypted unstripped). PDFs are not images and
+// are encrypted as-is. `has_metadata` counts images whose bytes change when stripped (dry-run and execute).
+//
 // Safety: objects already starting with the "ITE1" magic are skipped (idempotent, resumable). For each object the
 // ciphertext is round-trip-checked in memory BEFORE overwriting, and after the overwrite it is downloaded, decrypted
 // and compared by SHA-256 with the original; on any mismatch the original bytes are restored and the object is
@@ -19,6 +24,7 @@
 const fs = require("fs");
 const crypto = require("crypto");
 const { encryptBytes, decryptBytes, isEncryptedBlob, photoAad } = require("../server/privacy/crypto");
+const { stripImageMetadata } = require("../server/privacy/stripImageMeta");
 
 const PAGE = 500;
 const MAX_OBJECT_BYTES = 12 * 1024 * 1024;
@@ -74,34 +80,44 @@ async function run(opts, log = (s) => process.stdout.write(s + "\n")) {
   const H = { apikey: SK, Authorization: `Bearer ${SK}` };
   const S = { mode: opts.execute ? "execute" : "dry-run", buckets: {}, failed: 0 };
   for (const bucket of opts.buckets) {
-    const B = { scanned: 0, already_encrypted: 0, to_encrypt: 0, encrypted: 0, skipped_too_large: 0, failed: 0 };
+    const B = { scanned: 0, already_encrypted: 0, to_encrypt: 0, encrypted: 0, has_metadata: 0, restripped: 0, skipped_too_large: 0, failed: 0 };
     let objs;
     try { objs = await listAll(SB, H, bucket); } catch (e) { if (e.code === "NO_BUCKET") { S.buckets[bucket] = { missing: true }; continue; } throw e; }
     const ns = bucket === (process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos") ? undefined : bucket;
+    const put = (path, body, type) => fetch(keyUrl(SB, "", bucket, path), { method: "PUT", headers: { ...H, "Content-Type": type, "x-upsert": "true" }, body });
     for (const o of objs) {
       B.scanned++;
       const r = await fetch(keyUrl(SB, "authenticated", bucket, o.path), { headers: H });
       if (!r.ok) { B.failed++; continue; }
       const orig = Buffer.from(await r.arrayBuffer());
-      if (isEncryptedBlob(orig)) { B.already_encrypted++; continue; }
-      if (orig.length > MAX_OBJECT_BYTES) { B.skipped_too_large++; continue; }
-      B.to_encrypt++;
-      if (!opts.execute) continue;
       const aad = photoAad(o.path, ns);
       const origType = o.mimetype || TYPE_BY_EXT[o.path.split(".").pop().toLowerCase()] || "application/octet-stream";
+      const isImage = /^image\//.test(origType) || /\.(?:jpe?g|png|webp)$/i.test(o.path);
+      const encrypted = isEncryptedBlob(orig);
+      if (orig.length > MAX_OBJECT_BYTES) { B.skipped_too_large++; continue; }
+      let plain = orig;
+      if (encrypted) {
+        B.already_encrypted++;
+        if (!isImage) continue;
+        try { plain = decryptBytes(orig, aad); } catch (_) { B.failed++; continue; }
+      } else B.to_encrypt++;
+      let clean = plain;
+      if (isImage) {
+        try { clean = stripImageMetadata(plain, origType); } catch (_) { B.failed++; continue; } // unparseable: leave as is
+        if (!clean.equals(plain)) B.has_metadata++;
+      }
+      const changed = !encrypted || !clean.equals(plain);
+      if (!opts.execute || !changed) continue;
       try {
-        const blob = encryptBytes(orig, aad);
-        if (sha(decryptBytes(blob, aad)) !== sha(orig)) throw new Error("preflight");
-        const put = await fetch(keyUrl(SB, "", bucket, o.path), { method: "PUT", headers: { ...H, "Content-Type": "application/octet-stream", "x-upsert": "true" }, body: blob });
-        if (!put.ok) throw new Error("put");
+        const blob = encryptBytes(clean, aad);
+        if (sha(decryptBytes(blob, aad)) !== sha(clean)) throw new Error("preflight");
+        const wrote = await put(o.path, blob, "application/octet-stream");
+        if (!wrote.ok) throw new Error("put");
         const back = await fetch(keyUrl(SB, "authenticated", bucket, o.path), { headers: H });
         let ok = false;
-        if (back.ok) { try { ok = sha(decryptBytes(Buffer.from(await back.arrayBuffer()), aad)) === sha(orig); } catch (_) { ok = false; } }
-        if (!ok) { // restore the original bytes
-          await fetch(keyUrl(SB, "", bucket, o.path), { method: "PUT", headers: { ...H, "Content-Type": origType, "x-upsert": "true" }, body: orig });
-          throw new Error("verify");
-        }
-        B.encrypted++;
+        if (back.ok) { try { ok = sha(decryptBytes(Buffer.from(await back.arrayBuffer()), aad)) === sha(clean); } catch (_) { ok = false; } }
+        if (!ok) { await put(o.path, orig, encrypted ? "application/octet-stream" : origType); throw new Error("verify"); } // restore the original bytes
+        if (encrypted) B.restripped++; else B.encrypted++;
       } catch (_) { B.failed++; }
     }
     S.buckets[bucket] = B; S.failed += B.failed;

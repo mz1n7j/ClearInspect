@@ -32,13 +32,15 @@ async function getObject(SB, SK, bucket, path) {
   } catch (_) { return null; }
 }
 
-// Returns { encrypted:true, bytes, contentType } | { encrypted:false } (legacy plaintext, or not downloadable: the
-// caller falls back to a signed URL, which itself fails for a missing object) | null (encrypted but fails to decrypt:
-// never exposed).
+// Returns { encrypted, bytes, contentType } for a decryptable encrypted object OR a legacy plaintext one (bytes served
+// by the caller only after metadata stripping); null when the object is missing/not downloadable, or is encrypted but
+// fails to decrypt (never exposed).
 async function readPhoto(SB, SK, bucket, path) {
   const blob = await getObject(SB, SK, bucket, path);
-  if (!blob || !isEncryptedBlob(blob)) return { encrypted: false };
-  try { return { encrypted: true, bytes: decryptBytes(blob, photoAad(path)), contentType: typeFromPath(path) || "image/jpeg" }; }
+  if (!blob) return null;
+  const contentType = typeFromPath(path) || "image/jpeg";
+  if (!isEncryptedBlob(blob)) return { encrypted: false, bytes: blob, contentType };
+  try { return { encrypted: true, bytes: decryptBytes(blob, photoAad(path)), contentType }; }
   catch (_) { return null; }
 }
 
