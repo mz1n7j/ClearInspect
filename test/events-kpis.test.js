@@ -199,7 +199,8 @@ test("kpis requires admin and returns aggregate counts only (no PII)", async () 
   assert.ok(Array.isArray(agg.signups_by_role_daily));
   assert.ok(Array.isArray(agg.signups_by_role_weekly));
   const dailyBuyer27 = agg.signups_by_role_daily.find((r) => r.date === "2026-11-27" && r.role === "buyer");
-  assert.ok(dailyBuyer27 && dailyBuyer27.count === 1);
+  // k >= 10: a cell with 1 signup is suppressed.
+  assert.ok(dailyBuyer27 && dailyBuyer27.count === "<10");
   const daily28 = agg.signups_by_role_daily.filter((r) => r.date === "2026-11-28");
   assert.strictEqual(daily28.length, 2);
 
@@ -208,8 +209,9 @@ test("kpis requires admin and returns aggregate counts only (no PII)", async () 
   for (const k of PII_KEYS) assert.ok(!new RegExp(`"${k}"`).test(blob), `aggregates returned pii key: ${k}`);
   assert.ok(!blob.includes("example.test"));
   assert.deepStrictEqual(Object.keys(agg).sort(), [
-    "reports_analyzed", "signups_by_role_daily", "signups_by_role_weekly", "total_users",
+    "k", "reports_analyzed", "signups_by_role_daily", "signups_by_role_weekly", "total_users", "truncated",
   ]);
+  assert.strictEqual(agg.truncated, false);
 
   assert.ok(calls.some((c) => c.url.includes("inspection_reports")), "must query inspection_reports");
   assert.ok(!calls.some((c) => /\/rest\/v1\/reports(\?|$)/.test(c.url)), "must not query mistyped reports table");
@@ -227,7 +229,9 @@ test("merged kpis response keeps every field main's Insights reads and adds aggr
   // Load main's original api/metrics.js (origin/main if fetched, else the copy committed on this branch's base).
   const repo = path.join(__dirname, "..");
   let mainSrc = null;
-  for (const ref of ["origin/main", "447e77b"]) {
+  // Always the PRE-KPI main (447e77b). Never origin/main: since PR #2 merged, origin/main's metrics.js
+  // already contains the KPI wrapper, so comparing against it compares the handler with itself.
+  for (const ref of ["447e77b"]) {
     try { mainSrc = execFileSync("git", ["show", `${ref}:api/metrics.js`], { cwd: repo, stdio: ["ignore", "pipe", "ignore"] }).toString(); break; } catch (_) {}
   }
   if (!mainSrc) {
@@ -491,4 +495,163 @@ test("kpis aggregate path keeps no-store and main's ping path unchanged", async 
   const ping = await callMetrics({ action: "ping" }, { authorization: "Bearer buyer" });
   assert.strictEqual(ping.res.code, 200);
   assert.strictEqual(ping.res.headers["Cache-Control"], "no-store");
+});
+
+test("0002_events migration is rerunnable (IF NOT EXISTS on table and both indexes)", () => {
+  const fs = require("node:fs");
+  const sql = fs.readFileSync(require("node:path").join(__dirname, "../db/migrations/0002_events.sql"), "utf8");
+  assert.match(sql, /create table if not exists public\.events/);
+  const idx = sql.match(/create index[^;]*;/g) || [];
+  assert.strictEqual(idx.length, 2);
+  for (const s of idx) assert.match(s, /create index if not exists/);
+});
+
+test("kpis aggregates suppress cells below k=10 with complementary suppression across day and week", async () => {
+  const metricsPath = require.resolve("../api/metrics");
+  // Build signup rows: use the suppression through the endpoint with a stub.
+  const rows = [];
+  const add = (role, day, n) => { for (let i = 0; i < n; i++) rows.push({ role, created_at: `${day}T10:00:00.000Z` }); };
+  // Week of Mon 2026-11-23 .. Sun 2026-11-29
+  add("buyer", "2026-11-24", 12);
+  add("realtor", "2026-11-24", 3);   // small -> suppressed, complementary hides buyer's 12 that day
+  add("buyer", "2026-11-25", 15);
+  add("inspector", "2026-11-25", 11);
+  // Next week: single role with 20 -> shown
+  add("seller", "2026-12-01", 20);
+
+  const orig = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const ok = (j, s = 200, hdrs = {}) => ({ ok: s < 400, status: s, headers: { get: (k) => hdrs[String(k).toLowerCase()] || null }, json: async () => j, text: async () => JSON.stringify(j) });
+    const auth = (opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "";
+    if (u.includes("/auth/v1/user")) return auth.includes("admin") ? ok({ id: ADMIN_ID }) : ok({}, 401);
+    if (u.includes("/rest/v1/profiles") && u.includes("select=role")) return ok([{ role: "admin" }]);
+    if (u.includes("/rest/v1/profiles?select=id,")) return ok([]);
+    if (u.includes("/rest/v1/events")) {
+      const off = Number((u.match(/offset=(\d+)/) || [])[1] || 0);
+      const lim = Number((u.match(/limit=(\d+)/) || [])[1] || 1000);
+      return ok(rows.slice(off, off + lim), 200, { "content-range": `${off}-${off}/${rows.length}` });
+    }
+    if (u.includes("/rest/v1/profiles?select=id")) return ok([], 200, { "content-range": "*/40" });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([], 200, { "content-range": "*/7" });
+    return ok([]);
+  };
+  try {
+    delete require.cache[metricsPath];
+    const res = mkRes();
+    await require("../api/metrics")({ method: "POST", body: { action: "kpis" }, headers: { authorization: "Bearer admin" } }, res);
+    assert.strictEqual(res.code, 200);
+    const agg = res.body.aggregates;
+    const day = (d, r) => agg.signups_by_role_daily.find((c) => c.date === d && c.role === r);
+    const wk = (w, r) => agg.signups_by_role_weekly.find((c) => c.week === w && c.role === r);
+    assert.strictEqual(day("2026-11-24", "realtor").count, "<10");
+    assert.strictEqual(day("2026-11-24", "buyer").count, "<10", "complementary suppression within the day");
+    assert.strictEqual(day("2026-12-01", "seller").count, 20, "a lone large cell in its own week stays visible");
+    const buyerWeek = agg.signups_by_role_weekly.find((c) => c.role === "buyer");
+    assert.strictEqual(buyerWeek.count, "<10", "weekly cell hidden when one of its days is hidden");
+    const realtorWeek = agg.signups_by_role_weekly.find((c) => c.role === "realtor");
+    assert.strictEqual(realtorWeek.count, "<10");
+    // Invariant: a hidden weekly role cell hides all of that role's daily cells in that week, so the
+    // hidden weekly value cannot be rebuilt by summing shown days.
+    const weekOfDate = (d) => { const x = new Date(`${d}T00:00:00Z`); const day = x.getUTCDay() || 7; x.setUTCDate(x.getUTCDate() + 4 - day); const ys = new Date(Date.UTC(x.getUTCFullYear(), 0, 1)); return `${x.getUTCFullYear()}-W${String(Math.ceil((((x - ys) / 86400000) + 1) / 7)).padStart(2, "0")}`; };
+    for (const w of agg.signups_by_role_weekly.filter((c) => c.count === "<10")) {
+      for (const d of agg.signups_by_role_daily.filter((c) => c.role === w.role && weekOfDate(c.date) === w.week)) assert.strictEqual(d.count, "<10");
+    }
+    // Invariant: no day or week has exactly one suppressed cell (complementary suppression).
+    for (const key of ["date", "week"]) {
+      const list = key === "date" ? agg.signups_by_role_daily : agg.signups_by_role_weekly;
+      const groups = new Map();
+      for (const c of list) groups.set(c[key], [...(groups.get(c[key]) || []), c]);
+      for (const g of groups.values()) assert.notStrictEqual(g.filter((c) => c.count === "<10").length, 1);
+    }
+    for (const c of [...agg.signups_by_role_daily, ...agg.signups_by_role_weekly]) assert.ok(c.count === "<10" || c.count === 0 || c.count >= 10);
+    assert.strictEqual(agg.total_users, 40);
+    assert.strictEqual(agg.reports_analyzed, 7);
+    assert.ok(Array.isArray(res.body.users));
+  } finally { global.fetch = orig; }
+});
+
+test("kpis pages past the 1000-row page size and reports aggregate query failures explicitly", async () => {
+  const rows = Array.from({ length: 2300 }, (_, i) => ({ role: "buyer", created_at: `2026-10-${String((i % 27) + 1).padStart(2, "0")}T10:00:00.000Z` }));
+  let failEvents = false;
+  let eventPages = 0;
+  const orig = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const ok = (j, s = 200, hdrs = {}) => ({ ok: s < 400, status: s, headers: { get: (k) => hdrs[String(k).toLowerCase()] || null }, json: async () => j, text: async () => JSON.stringify(j) });
+    const auth = (opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "";
+    if (u.includes("/auth/v1/user")) return auth.includes("admin") ? ok({ id: ADMIN_ID }) : ok({}, 401);
+    if (u.includes("/rest/v1/profiles") && u.includes("select=role")) return ok([{ role: "admin" }]);
+    if (u.includes("/rest/v1/profiles?select=id,")) return ok([{ id: BUYER_ID, email: "buyer.synthetic@example.test", name: "Synthetic Buyer", role: "buyer" }]);
+    if (u.includes("/rest/v1/events")) {
+      eventPages++;
+      if (failEvents) return ok({ message: "boom" }, 500);
+      const off = Number((u.match(/offset=(\d+)/) || [])[1] || 0);
+      const lim = Number((u.match(/limit=(\d+)/) || [])[1] || 1000);
+      return ok(rows.slice(off, off + lim));
+    }
+    if (u.includes("/rest/v1/profiles?select=id")) return ok([], 200, { "content-range": "*/40" });
+    if (u.includes("/rest/v1/inspection_reports?status")) return ok([], 200, { "content-range": "*/7" });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([]);
+    return ok([]);
+  };
+  try {
+    delete require.cache[require.resolve("../api/metrics")];
+    let res = mkRes();
+    await require("../api/metrics")({ method: "POST", body: { action: "kpis" }, headers: { authorization: "Bearer admin" } }, res);
+    assert.strictEqual(res.code, 200);
+    assert.ok(eventPages >= 3, `expected paging, got ${eventPages} requests`);
+    const total = res.body.aggregates.signups_by_role_weekly.reduce((s, c) => s + (typeof c.count === "number" ? c.count : 0), 0);
+    assert.strictEqual(total, 2300, "all pages counted");
+    assert.strictEqual(res.body.aggregates.truncated, false);
+
+    failEvents = true;
+    res = mkRes();
+    await require("../api/metrics")({ method: "POST", body: { action: "kpis" }, headers: { authorization: "Bearer admin" } }, res);
+    assert.strictEqual(res.code, 200);
+    assert.strictEqual(res.body.aggregates, null);
+    assert.strictEqual(res.body.aggregatesError, "EVENTS_QUERY_FAILED");
+    assert.strictEqual(res.body.users.length, 1, "main's users list unchanged on aggregate failure");
+  } finally { global.fetch = orig; }
+});
+
+test("track waits for the write (bounded) and never rejects; deletion helper only accepts usr_ refs", async () => {
+  const orig = global.fetch;
+  let resolveWrite;
+  global.fetch = async () => new Promise((r) => { resolveWrite = () => r({ ok: true, status: 201, json: async () => [], text: async () => "" }); });
+  const prev = process.env.EVENTS_TRACK_TIMEOUT_MS;
+  process.env.EVENTS_TRACK_TIMEOUT_MS = "50";
+  try {
+    const t0 = Date.now();
+    await assert.doesNotReject(() => track("signup_completed", { userId: BUYER_ID, role: "buyer" }));
+    assert.ok(Date.now() - t0 < 1000, "timeout bounds the wait");
+    if (resolveWrite) resolveWrite();
+    await flushEvents();
+  } finally {
+    global.fetch = orig;
+    if (prev === undefined) delete process.env.EVENTS_TRACK_TIMEOUT_MS; else process.env.EVENTS_TRACK_TIMEOUT_MS = prev;
+  }
+
+  const { deleteEventsForUserRef, countEventsForUserRef, purgeEventsOlderThanMaxAge, userRef } = require("../server/events");
+  const calls = [];
+  global.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), method: opts.method || "GET" });
+    return { ok: true, status: 200, headers: { get: () => "0-0/2" }, json: async () => [{ id: 1 }, { id: 2 }], text: async () => "" };
+  };
+  try {
+    const bad = await deleteEventsForUserRef(BUYER_ID);
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual(calls.length, 0, "raw uuid must be rejected before any request");
+    const ref = userRef(BUYER_ID);
+    const del = await deleteEventsForUserRef(ref);
+    assert.deepStrictEqual(del, { ok: true, deleted: 2 });
+    assert.ok(calls[0].method === "DELETE" && calls[0].url.includes(`user_ref=eq.${ref}`));
+    const cnt = await countEventsForUserRef(ref);
+    assert.strictEqual(cnt.count, 2);
+    delete process.env.EVENTS_RETENTION_PURGE_ENABLED;
+    delete process.env.EVENTS_MAX_AGE_DAYS;
+    const off = await purgeEventsOlderThanMaxAge({ dryRun: false });
+    assert.strictEqual(off.enabled, false);
+    assert.ok(!calls.some((c, i) => i > 1 && c.method === "DELETE"), "purge disabled by default");
+  } finally { global.fetch = orig; }
 });

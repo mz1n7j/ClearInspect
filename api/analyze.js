@@ -664,19 +664,28 @@ module.exports = async function handler(req, res) {
   const origStatus = typeof res.status === "function" ? res.status : null;
   if (origStatus) res.status = function (c) { code = c; return origStatus.call(this, c); };
   res.json = function (body) {
+    let p = null;
     try {
       const pub = body && typeof body === "object" ? (body.reportPublicId || body.public_id) : null;
       if (code === 200 && body && body.status === "needs_review" && body.saved === true && KPI_PUBLIC_ID_RX.test(String(pub || ""))) {
-        const p = kpiUserFor(req).then((u) => {
-          track("report_analyzed", { userId: u && u.id, role: u && u.role, props: { source: "analyze", saved: true, report_public_id: pub } });
-        }).catch(() => {});
+        // Not fire-and-forget: send the response, then keep the handler pending until the event write settles
+        // (bounded by track's timeout), so the platform does not freeze the function before the write.
+        p = Promise.resolve()
+          .then(() => origJson.call(this, body))
+          .then(() => kpiUserFor(req))
+          .then((u) => track("report_analyzed", { userId: u && u.id, role: u && u.role, props: { source: "analyze", saved: true, report_public_id: pub } }))
+          .catch(() => {});
         kpiPendingLookups.add(p);
         p.finally(() => kpiPendingLookups.delete(p));
       }
-    } catch (_) {}
+    } catch (_) { p = null; }
+    if (p) return p;
     return origJson.call(this, body);
   };
-  return kpiInnerHandler(req, res);
+  const result = await kpiInnerHandler(req, res);
+  // Wait for any report_analyzed write started while sending the response (never throws).
+  if (kpiPendingLookups.size) await Promise.allSettled([...kpiPendingLookups]);
+  return result;
 };
 // Keep main's extra exports on the wrapped handler.
 for (const k of ["sendPartyEmail", "localCoarseExtract", "esc"]) if (kpiInnerHandler[k]) module.exports[k] = kpiInnerHandler[k];
