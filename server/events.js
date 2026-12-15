@@ -1,7 +1,7 @@
 // Privacy-safe KPI event tracker.
 // Not fire-and-forget: track() returns a promise that callers await before responding. The write is handed to
-// waitUntil from @vercel/functions when that package is available (keeps the invocation alive after the
-// response); otherwise the caller waits for the write, bounded by a short timeout (EVENTS_TRACK_TIMEOUT_MS,
+// waitUntil from @vercel/functions when running inside a Vercel request context (keeps the invocation alive
+// after the response); otherwise the caller waits for the write, bounded by a short timeout (EVENTS_TRACK_TIMEOUT_MS,
 // default 1500 ms). track() never rejects and never throws, so it can never break the response.
 // Never persist emails, names, IPs, addresses, or any other PII.
 
@@ -137,8 +137,15 @@ async function writeEvent(eventType, { userId, role, props } = {}) {
   }
 }
 
+const VERCEL_CTX = Symbol.for("@vercel/request-context");
+
+// Returns Vercel's waitUntil ONLY when a real Vercel request context is active and exposes waitUntil.
+// @vercel/functions' waitUntil silently does nothing outside that context (local, tests, other hosts), so
+// checking merely that the package loads would turn track() into fire-and-forget there.
 function loadWaitUntil() {
   try {
+    const ctx = globalThis[VERCEL_CTX] && typeof globalThis[VERCEL_CTX].get === "function" ? globalThis[VERCEL_CTX].get() : null;
+    if (!ctx || typeof ctx.waitUntil !== "function") return null;
     const mod = require("@vercel/functions");
     return mod && typeof mod.waitUntil === "function" ? mod.waitUntil : null;
   } catch (_) { return null; }
@@ -149,8 +156,29 @@ function trackTimeoutMs() {
   return Number.isFinite(n) && n > 0 ? Math.min(n, 10000) : 1500;
 }
 
-// Returns a promise that always resolves. Await it before sending the response.
-async function track(eventType, payload = {}) {
+// Hand background work to waitUntil when on Vercel (returns true), else false so the caller does a bounded wait.
+function deferToWaitUntil(p) {
+  const waitUntil = loadWaitUntil();
+  if (!waitUntil) return false;
+  try { waitUntil(p); return true; } catch (_) { return false; }
+}
+
+// Wait for p at most ms. Never rejects.
+async function boundedWait(p, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms); if (timer.unref) timer.unref(); });
+  try { await Promise.race([p, timeout]); } catch (_) {} finally { clearTimeout(timer); }
+}
+
+// Resolve with p's value, or with fallback after ms. Never rejects.
+async function withTimeout(p, ms, fallback = null) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); if (timer.unref) timer.unref(); });
+  try { return await Promise.race([Promise.resolve(p).catch(() => fallback), timeout]); } finally { clearTimeout(timer); }
+}
+
+// Start an event write without waiting. The returned promise always resolves.
+function startEvent(eventType, payload = {}) {
   let p;
   try {
     p = Promise.resolve()
@@ -158,17 +186,40 @@ async function track(eventType, payload = {}) {
       .catch(() => {
         safeLog("error", "event track failed", { eventType: EVENT_TYPES.has(eventType) ? eventType : "unknown" });
       });
-  } catch (_) { return; }
+  } catch (_) { return Promise.resolve(); }
   pending.add(p);
   p.finally(() => pending.delete(p));
+  return p;
+}
 
-  const waitUntil = loadWaitUntil();
-  if (waitUntil) {
-    try { waitUntil(p); return; } catch (_) { /* fall through to bounded await */ }
-  }
-  let timer;
-  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, trackTimeoutMs()); if (timer.unref) timer.unref(); });
-  try { await Promise.race([p, timeout]); } catch (_) {} finally { clearTimeout(timer); }
+// Keep background work alive after the response on Vercel (waitUntil); elsewhere wait for it, bounded by ms.
+// Never throws.
+async function settleBackground(p, ms = trackTimeoutMs()) {
+  try {
+    const work = Promise.resolve(p).catch(() => {});
+    pending.add(work);
+    work.finally(() => pending.delete(work));
+    if (deferToWaitUntil(work)) return;
+    await boundedWait(work, ms);
+  } catch (_) {}
+}
+
+// Returns a promise that always resolves. Await it before sending the response.
+async function track(eventType, payload = {}) {
+  const p = startEvent(eventType, payload);
+  if (deferToWaitUntil(p)) return;
+  await boundedWait(p, trackTimeoutMs());
+}
+
+// Record several events at once: the writes run in parallel under ONE bounded wait (or one waitUntil).
+// Never rejects.
+async function trackMany(events) {
+  let all;
+  try {
+    all = Promise.allSettled((Array.isArray(events) ? events : []).map(([eventType, payload]) => startEvent(eventType, payload || {})));
+  } catch (_) { return; }
+  if (deferToWaitUntil(all)) return;
+  await boundedWait(all, trackTimeoutMs());
 }
 
 const USER_REF_ONLY_RE = /^usr_[A-Za-z0-9_-]{22}$/;
@@ -259,6 +310,12 @@ async function flushEvents() {
 
 module.exports = {
   track,
+  trackMany,
+  startEvent,
+  settleBackground,
+  withTimeout,
+  trackTimeoutMs,
+  loadWaitUntil,
   flushEvents,
   deleteEventsForUserRef,
   countEventsForUserRef,
