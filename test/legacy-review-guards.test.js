@@ -135,3 +135,16 @@ test("identity gate: send_party_emails sends nothing (422) for an approved row w
   res = await call("../api/analyze", { mode: "send_party_emails", reportId: PUBLIC }, "t");
   assert.strictEqual(res.code, 200, JSON.stringify(res.body));
 });
+
+test("sbPatch refuses analysis_archive_enc, analysis_archived_at and analysis_archive_handled_at: review_approve/reject never send them", async () => {
+  const src = require("fs").readFileSync(require("path").join(__dirname, "../api/analyze.js"), "utf8");
+  const guard = src.slice(src.indexOf("async function sbPatch"), src.indexOf("async function sbPatch") + 1200);
+  for (const k of ["analysis_archive_enc", "analysis_archived_at", "analysis_archive_handled_at"]) assert.ok(guard.includes('"' + k + '"'), "sbPatch guard lists " + k);
+  const row = mkRow({ analysis_data: null, analysis_enc: encryptField(JSON.stringify(ANALYSIS), aadA(INTERNAL)), analysis_archived_at: "2026-12-01T00:00:00Z", analysis_archive_handled_at: null });
+  const { calls } = install({ reports: [row] });
+  await call("../api/analyze", { mode: "review_approve", reportId: PUBLIC }, "t");
+  Object.assign(row, { review_status: "pending", analysis_enc: encryptField(JSON.stringify(ANALYSIS), aadA(INTERNAL)) });
+  await call("../api/analyze", { mode: "review_reject", reportId: PUBLIC }, "t");
+  for (const p of patchesTo(calls)) for (const k of ["analysis_archive_enc", "analysis_archived_at", "analysis_archive_handled_at"]) assert.ok(!(k in JSON.parse(p.body)), k);
+  assert.strictEqual(row.analysis_archived_at, "2026-12-01T00:00:00Z");
+});

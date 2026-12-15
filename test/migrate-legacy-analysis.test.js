@@ -75,6 +75,7 @@ function makeDb(rows, opt = {}) {
       if (enc === "not.is.null" && r.analysis_archive_enc === null) return 0;
       if (q.get("legal_hold") === "eq.false" && r.legal_hold !== false) return 0;
       if (q.get("review_status") && r.review_status !== q.get("review_status").replace(/^eq\./, "")) return 0;
+      if (isArchive && opt.dropArchivedAt) { const { analysis_archived_at, ...rest } = patch; Object.assign(r, clone(rest)); return 1; } // DB silently ignored the timestamp
       if (isArchive && opt.corruptArchive) { Object.assign(r, { ...patch, analysis_archive_enc: encryptField(JSON.stringify({ kind: ARCHIVE_KIND, analysis_data: {}, report_text_excerpt: null }), aadA(id)) }); return 1; }
       Object.assign(r, clone(patch));
       return 1;
@@ -678,4 +679,17 @@ test("lows: operator labels reject email shapes; '--operator --confirm' is a mis
   assert.strictEqual(parseArgs(["--operator", OP, "--reason", "r", "--confirm"]).confirm, true);
   const { LABEL_RX } = require("../server/privacy/archiveAccess");
   assert.ok(!LABEL_RX.test("ops@example.test"));
+});
+
+test("C: verify fails (and analysis_data is left untouched) if the archive write did not store analysis_archived_at", async () => {
+  const rows = [mkRow(1)]; const before = JSON.stringify(rows[0].analysis_data); const excerpt = rows[0].report_text_excerpt;
+  const db = makeDb(rows, { dropArchivedAt: true }); const logs = [];
+  const S = await run({ confirm: true, operator: OP, reason: "test_reason" }, { db, log: (x) => logs.push(x) });
+  assert.ok(rows[0].analysis_archive_enc, "archive itself was written");
+  assert.ok(!rows[0].analysis_archived_at);
+  assert.strictEqual(JSON.stringify(rows[0].analysis_data), before, "verify stopped before publishing");
+  assert.strictEqual(rows[0].report_text_excerpt, excerpt);
+  assert.strictEqual(S.migrated || 0, 0);
+  assert.ok(logs.join("\n").includes("failed_archive_verify"), logs.join("\n").slice(0, 300));
+  assert.ok(!db.calls.some((c) => c.keys && c.keys.includes("analysis_data")), "no publish write");
 });

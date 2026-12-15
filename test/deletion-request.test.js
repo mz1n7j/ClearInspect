@@ -98,19 +98,19 @@ const vaultOf = (r) => JSON.parse(decryptField(r.pii_enc, aadR(r.id)));
 
 test("args: requester required, execute needs a ticket code, scope/ids validated", () => {
   assert.throws(() => parseArgs([]), (e) => e instanceof CliError && e.code === "REQUESTER_REQUIRED");
-  assert.throws(() => parseArgs(["--email", REQ, "--execute"]), (e) => e.code === "REQUEST_REF_REQUIRED_FOR_EXECUTE");
-  assert.throws(() => parseArgs(["--email", "not-an-email"]), (e) => e.code === "INVALID_EMAIL");
-  assert.throws(() => parseArgs(["--user-id", "nope"]), (e) => e.code === "INVALID_USER_ID");
-  assert.throws(() => parseArgs(["--email", REQ, "--scope", "everything"]), (e) => e.code === "INVALID_SCOPE");
-  assert.throws(() => parseArgs(["--email", REQ, "--request-ref", "has spaces!"]), (e) => e.code === "INVALID_REQUEST_REF");
-  const o = parseArgs(["--email", REQ.toUpperCase()]);
+  assert.throws(() => parseArgs(["--email", REQ, "--execute", "--operator", "ops.bot"]), (e) => e.code === "REQUEST_REF_REQUIRED_FOR_EXECUTE");
+  assert.throws(() => parseArgs(["--email", "not-an-email", "--operator", "ops.bot"]), (e) => e.code === "INVALID_EMAIL");
+  assert.throws(() => parseArgs(["--user-id", "nope", "--operator", "ops.bot"]), (e) => e.code === "INVALID_USER_ID");
+  assert.throws(() => parseArgs(["--email", REQ, "--scope", "everything", "--operator", "ops.bot"]), (e) => e.code === "INVALID_SCOPE");
+  assert.throws(() => parseArgs(["--email", REQ, "--request-ref", "has spaces!", "--operator", "ops.bot"]), (e) => e.code === "INVALID_REQUEST_REF");
+  const o = parseArgs(["--email", REQ.toUpperCase(), "--operator", "ops.bot"]);
   assert.strictEqual(o.execute, false, "dry-run is the default");
   assert.strictEqual(o.email, REQ);
 });
 
 test("dry run (default): reports counts only, changes nothing, writes no audit rows", async () => {
   const db = makeDb(); const before = clone(db);
-  const { S, out } = await go(db, ["--email", REQ]);
+  const { S, out } = await go(db, ["--email", REQ, "--operator", "ops.bot"]);
   assert.strictEqual(S.mode, "dry-run");
   assert.strictEqual(S.reports_matched, 3);              // 1, 2 (held), 4
   assert.strictEqual(S.reports_skipped_legal_hold, 1);
@@ -123,7 +123,7 @@ test("dry run (default): reports counts only, changes nothing, writes no audit r
 
 test("execute: de-identifies the requester in reports, keeps findings, skips legal holds, audits without PII", async () => {
   const db = makeDb(); const held = clone(db.inspection_reports[1]); const unrelated = clone(db.inspection_reports[2]);
-  const { S, out } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0007", "--execute"]);
+  const { S, out } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0007", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.failures, 0); assert.strictEqual(S.audit_failures, 0);
   const [r1, r2, r3, r4] = db.inspection_reports;
   // r1: requester-side data gone from the vault; inspector identity + other party kept
@@ -173,7 +173,7 @@ test("execute: de-identifies the requester in reports, keeps findings, skips leg
 
 test("a requester id with no profile email still matches records they submitted; user-id works", async () => {
   const db = makeDb();
-  const { S } = await go(db, ["--user-id", U1, "--request-ref", "DSR-1", "--execute"]);
+  const { S } = await go(db, ["--user-id", U1, "--request-ref", "DSR-1", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.requester_profile_found, true);
   assert.ok(S.reports_deidentified >= 2 && S.failures === 0);
   assert.ok(!("buyerEmail" in vaultOf(db.inspection_reports[0])));
@@ -181,7 +181,7 @@ test("a requester id with no profile email still matches records they submitted;
 
 test("all-identity scope clears the whole vault and the license blind index", async () => {
   const db = makeDb();
-  await go(db, ["--email", REQ, "--scope", "all-identity", "--request-ref", "DSR-2", "--execute"]);
+  await go(db, ["--email", REQ, "--scope", "all-identity", "--request-ref", "DSR-2", "--execute", "--operator", "ops.bot"]);
   const r1 = db.inspection_reports[0];
   assert.strictEqual(r1.pii_enc, null); assert.strictEqual(r1.license_hash, null);
   assert.ok(!JSON.stringify(r1.analysis_data).includes("Sample Inspector A"), "inspector name also scrubbed from findings");
@@ -191,7 +191,7 @@ test("all-identity scope clears the whole vault and the license blind index", as
 
 test("refuses to run (and changes nothing) when the legal_hold column does not exist", async () => {
   const db = makeDb(); db.noLegalHold = true; installFetch(db);
-  await assert.rejects(() => run(parseArgs(["--email", REQ, "--request-ref", "DSR-3", "--execute"]), { log() {} }), (e) => e instanceof CliError && /LEGAL_HOLD_COLUMN_MISSING/.test(e.code) && e.exit === 2);
+  await assert.rejects(() => run(parseArgs(["--email", REQ, "--request-ref", "DSR-3", "--execute", "--operator", "ops.bot"]), { log() {} }), (e) => e instanceof CliError && /LEGAL_HOLD_COLUMN_MISSING/.test(e.code) && e.exit === 2);
   assert.ok(!db.calls.some((c) => c.method !== "GET"));
   assert.strictEqual(db.audit_log.length, 0);
 });
@@ -200,17 +200,17 @@ test("an unreadable (tampered) vault is skipped, not overwritten", async () => {
   const db = makeDb();
   const bad = clone(db.inspection_reports[0].pii_enc); bad.ct = Buffer.from("garbage").toString("base64");
   db.inspection_reports[0].pii_enc = bad; const before = clone(db.inspection_reports[0]);
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-4", "--execute"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-4", "--execute", "--operator", "ops.bot"]);
   assert.deepStrictEqual(db.inspection_reports[0], before);
   assert.ok(S.reports_skipped_undecryptable >= 1 && S.vaults_unreadable >= 1);
 });
 
 test("--delete-photos removes the storage objects of de-identified reports only; default keeps them", async () => {
   let db = makeDb();
-  await go(db, ["--email", REQ, "--request-ref", "DSR-5", "--execute"]);
+  await go(db, ["--email", REQ, "--request-ref", "DSR-5", "--execute", "--operator", "ops.bot"]);
   assert.deepStrictEqual(db.deleted, []); assert.strictEqual(db.inspection_reports[0].report_photos.length, 1);
   db = makeDb();
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-6", "--execute", "--delete-photos"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-6", "--execute", "--delete-photos", "--operator", "ops.bot"]);
   assert.deepStrictEqual(db.deleted.sort(), [`${U2}/p1.jpg`, `${U2}/p4.jpg`]);
   assert.strictEqual(S.photo_objects_deleted, 2);
   assert.deepStrictEqual(db.inspection_reports[0].report_photos, []);
@@ -219,7 +219,7 @@ test("--delete-photos removes the storage objects of de-identified reports only;
 
 test("a failed photo delete leaves that report untouched and is reported as a failure", async () => {
   const db = makeDb(); db.failDeleteObjects = true; const before = clone(db.inspection_reports[0]);
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-7", "--execute", "--delete-photos"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-7", "--execute", "--delete-photos", "--operator", "ops.bot"]);
   assert.deepStrictEqual(db.inspection_reports[0], before);
   assert.ok(S.failures >= 1);
 });
@@ -241,7 +241,7 @@ test("S4b: re-redaction removes character-spaced and obfuscated forms of the req
     trustScore: 77,
   };
   db.inspection_reports[0].analysis_enc = encryptField(JSON.stringify(db.inspection_reports[0].analysis_data), aadA(rid(1)));
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-S4B", "--execute"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-S4B", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.failures, 0);
   const flat = JSON.stringify(db.inspection_reports[0].analysis_data);
   assert.ok(!/buyer\.test|example\.test|b u y e r|at example dot/i.test(flat), flat);
@@ -252,7 +252,7 @@ test("S4b: --email and --user-id must name the same account; a mismatch refuses 
   const db = makeDb(); const before = clone(db.inspection_reports[0]);
   installFetch(db);
   await assert.rejects(
-    () => run(parseArgs(["--email", REQ, "--user-id", U2, "--request-ref", "DSR-MM", "--execute"]), { log() {} }),
+    () => run(parseArgs(["--email", REQ, "--user-id", U2, "--request-ref", "DSR-MM", "--execute", "--operator", "ops.bot"]), { log() {} }),
     (e) => e instanceof CliError && e.code === "REQUESTER_MISMATCH" && e.exit === 2
   );
   assert.deepStrictEqual(db.inspection_reports[0], before);
@@ -260,7 +260,7 @@ test("S4b: --email and --user-id must name the same account; a mismatch refuses 
   assert.strictEqual(db.audit_log.length, 0);
 
   // Matching pair still works.
-  const { S } = await go(db, ["--email", REQ, "--user-id", U1, "--request-ref", "DSR-OK", "--execute"]);
+  const { S } = await go(db, ["--email", REQ, "--user-id", U1, "--request-ref", "DSR-OK", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.requester_profile_found, true);
   assert.ok(S.reports_deidentified >= 1);
 });
@@ -291,7 +291,7 @@ test("S4b lows: fullwidth, zero-width, %40 / =40 / entity-encoded and soft-wrapp
   const db = makeDb();
   db.inspection_reports[0].analysis_data = { summary: Object.values(cases).join(" | "), trustScore: 77 };
   db.inspection_reports[0].analysis_enc = encryptField(JSON.stringify(db.inspection_reports[0].analysis_data), aadA(rid(1)));
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-S4B2", "--execute"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-S4B2", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.failures, 0);
   const flat = JSON.stringify(db.inspection_reports[0].analysis_data);
   assert.ok(!/buyer|example|\u200b|%40|=40|&#64;/i.test(flat), flat);
@@ -375,8 +375,13 @@ test("B: deletion writes one archive-decrypt audit row per report, with operator
 test("B: deletion without --operator does not decrypt the archive (report skipped, nothing written); email-shaped operator rejected", async () => {
   assert.throws(() => parseArgs(["--email", REQ, "--operator", "ops@example.test"]), (e) => e.code === "OPERATOR_INVALID");
   assert.throws(() => parseArgs(["--email", REQ, "--operator", "--execute"]), (e) => e.code === "MISSING_VALUE_FOR_OPERATOR");
+  // --operator is required by parseArgs (clear error), dry run and execute alike
+  assert.throws(() => parseArgs(["--email", REQ]), (e) => e instanceof CliError && e.code === "OPERATOR_REQUIRED");
+  assert.throws(() => parseArgs(["--email", REQ, "--request-ref", "DSR-B2", "--execute"]), (e) => e.code === "OPERATOR_REQUIRED");
+  // and even if run() is called directly without an operator, the archive is not decrypted and nothing is written
   const db = makeDb(); const r1 = withArchive(db, 0); const before = clone(r1);
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-B2", "--execute"]);
+  installFetch(db);
+  const S = await run({ ...parseArgs(["--email", REQ, "--request-ref", "DSR-B2", "--execute", "--operator", "ops.bot"]), operator: null }, { log() {} });
   assert.ok(S.archive_audit_failures >= 1); assert.ok(S.failures >= 1);
   assert.deepStrictEqual(r1, before);
   assert.strictEqual(decA(db).length, 0);
@@ -416,4 +421,31 @@ test("low: exit 5 (unreadable archive) takes precedence over exit 4 (failures); 
   assert.strictEqual(ex.code, 5, "exit 5 not hidden by exit 4");
   assert.deepStrictEqual(S.skipped_unreadable_archive_report_ids, [r1.public_id]);
   process.exitCode = saved;
+});
+
+test("A: an archive that was deferred earlier but handled later is not counted overdue (handled_at / handled in this run)", async () => {
+  const db = makeDb(); const held = withArchive(db, 1);
+  await go(db, ["--email", REQ, "--request-ref", "DSR-L1", "--execute", "--operator", "ops.bot"]);
+  assert.ok(deferredA(db).some((a) => a.target_id === held.public_id), "deferred under legal hold");
+  for (const a of deferredA(db)) a.at = new Date(Date.now() - 46 * 864e5).toISOString();
+  assert.strictEqual((await go(db, ["--email", REQ, "--operator", "ops.bot"])).S.archives_overdue, 1, "still held: overdue");
+  // hold lifted; the next execute handles the archive
+  held.legal_hold = false;
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-L2", "--execute", "--operator", "ops.bot"]);
+  assert.strictEqual(S.failures, 0);
+  assert.ok(held.analysis_archive_handled_at, "handled now");
+  assert.strictEqual((await go(db, ["--email", REQ, "--operator", "ops.bot"])).S.archives_overdue, 0, "handled archive is not overdue");
+  // handled in the current run also excludes it
+  const db2 = makeDb(); const h2 = withArchive(db2, 1);
+  await go(db2, ["--email", REQ, "--request-ref", "DSR-L3", "--execute", "--operator", "ops.bot"]);
+  for (const a of deferredA(db2)) a.at = new Date(Date.now() - 46 * 864e5).toISOString();
+  h2.legal_hold = false;
+  assert.strictEqual((await go(db2, ["--email", REQ, "--request-ref", "DSR-L4", "--execute", "--operator", "ops.bot"])).S.archives_overdue, 0);
+});
+
+test("A: the deferral audit row is written once per report, not on every run", async () => {
+  const db = makeDb(); const held = withArchive(db, 1);
+  for (const ref of ["DSR-O1", "DSR-O2", "DSR-O3"]) await go(db, ["--email", REQ, "--request-ref", ref, "--execute", "--operator", "ops.bot"]);
+  assert.strictEqual(deferredA(db).filter((a) => a.target_id === held.public_id || a.target_id === held.id).length, 1);
+  assert.strictEqual(held.analysis_archive_handled_at ?? null, null);
 });
