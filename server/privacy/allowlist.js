@@ -79,10 +79,20 @@ const STAFF_ONLY_SCORE_FIELDS = [
 ];
 // Any key that names a score (e.g. avg_trust_score, reportScore) is staff-only, so unknown score fields fail closed.
 const SCORE_KEY_RX = /score/i;
-const isScoreKey = (k) => STAFF_ONLY_SCORE_FIELDS.includes(k) || SCORE_KEY_RX.test(String(k));
+// Unicode-aware key match: NFKC-normalize (fullwidth / compatibility forms) and case-fold before comparing.
+const foldKey = (k) => String(k).normalize("NFKC").toLowerCase();
+const FOLDED_SCORE_FIELDS = new Set(STAFF_ONLY_SCORE_FIELDS.map(foldKey));
+const isScoreKey = (k) => { const f = foldKey(k); return FOLDED_SCORE_FIELDS.has(f) || SCORE_KEY_RX.test(f); };
+const MAX_STRIP_DEPTH = 20;
 // Deep, in-place removal of every score key at any depth (objects and arrays). Returns the same value.
+// Past MAX_STRIP_DEPTH the remaining subtree is dropped (emptied), never passed through unexamined.
 function stripScoreFields(value, depth = 0) {
-  if (!value || typeof value !== "object" || depth > 20) return value;
+  if (!value || typeof value !== "object") return value;
+  if (depth > MAX_STRIP_DEPTH) {
+    if (Array.isArray(value)) value.length = 0;
+    else for (const k of Object.keys(value)) delete value[k];
+    return value;
+  }
   if (Array.isArray(value)) { for (const v of value) stripScoreFields(v, depth + 1); return value; }
   for (const k of Object.keys(value)) {
     if (isScoreKey(k)) delete value[k];
@@ -90,6 +100,40 @@ function stripScoreFields(value, depth = 0) {
   }
   return value;
 }
+// M1 (QA): 0-100 sub-scores and letter grades are staff-only, including when the model writes them into free
+// text. Non-staff text drops clauses that state a numeric score ("trust score 82", "scored 71/100", "85 out of
+// 100") or a letter grade ("grade B", "graded C", "B grade"). Patterns are matched on an NFKC-normalized,
+// case-folded copy with zero-width characters removed, so fullwidth or split spellings are caught too.
+const SCORE_WORDS = "(?:trust|balance|completeness|technical|objectivity|overall|inspection|report|inspector)?\\s*[\\s_-]*scores?d?";
+const SCORE_TEXT_PATTERNS = [
+  // "trust score: 82", "scored 71", "score of 64/100"
+  new RegExp("\\b(?:" + SCORE_WORDS + "|scored|scoring|scores)\\b[\\s:=#-]*(?:of|is|was|at)?[\\s:=#-]*\\d{1,3}(?:[.,]\\d+)?(?:\\s*(?:/|out of)\\s*100)?\\b", "i"),
+  // "82/100", "82 out of 100"
+  /\b\d{1,3}(?:[.,]\d+)?\s*(?:\/|out of)\s*100\b/i,
+  // "grade B", "graded: C", "letter grade of A-"
+  /\b(?:inspector\s+)?(?:letter\s+)?grad(?:e|ed)\b[\s:=#-]*(?:of|is|was|an?|the)?[\s:=#-]*[abcdf][+-]?(?![\w])/i,
+  // "B grade", "C-rated" is not a grade; require the word grade/letter grade
+  /(?<![\w])[abcdf][+-]?[\s-]+(?:letter\s+)?grade\b/i,
+];
+const foldText = (t) => String(t).normalize("NFKC").replace(/[\u200B-\u200D\u2060\uFEFF]/g, "");
+const hasScoreText = (t) => { const f = foldText(t); return SCORE_TEXT_PATTERNS.some((rx) => rx.test(f)); };
+// Drop every sentence/clause that states a score or grade. Returns the cleaned text (may be empty).
+function scrubScoreText(text) {
+  if (typeof text !== "string" || !text) return text;
+  const s = foldText(text);
+  if (!hasScoreText(s)) return text;
+  // Split into clauses, keeping separators so untouched prose reads naturally.
+  const parts = s.split(/((?<=[.!?;])\s+|\n+|,\s+)/);
+  let out = "";
+  for (let i = 0; i < parts.length; i += 2) {
+    const clause = parts[i];
+    const sep = parts[i + 1] || "";
+    if (hasScoreText(clause)) continue;
+    out += clause + sep;
+  }
+  return out.replace(/^[\s,;]+|[\s,;]+$/g, "").replace(/\s{2,}/g, " ").trim();
+}
+
 const STAFF_ONLY_KEYS = [
   "fraud_risk", "inspector_grade", "fraudRisk", "inspectorGrade", "redFlags",
   "avg_grade", "ranking", "percentile",
@@ -173,10 +217,14 @@ function toPublicAnalysis(a, opts = {}) {
   if (!opts.staff) {
     for (const k of ["emailBuyer", "emailSeller", "emailRealtor"]) delete out[k];
     for (const k of TEXT_KEYS) if (typeof out[k] === "string") out[k] = stripEmailDrafts(out[k]);
+    // M1: score / grade statements in free text are staff-only too.
+    for (const k of TEXT_KEYS) if (typeof out[k] === "string") out[k] = scrubScoreText(out[k]);
+    for (const k of STRING_LIST_KEYS) if (Array.isArray(out[k])) out[k] = out[k].map((x) => (typeof x === "string" ? scrubScoreText(x) : x)).filter((x) => x !== "");
     for (const k of STRING_LIST_KEYS) if (Array.isArray(out[k])) out[k] = out[k].map((x) => (typeof x === "string" ? stripEmailDrafts(x) : x));
     for (const listK of ["dealBreakers", "notableIssues", "minorObservations"]) {
       if (!Array.isArray(out[listK])) continue;
       for (const f of out[listK]) if (f && typeof f.recommendation === "string") f.recommendation = stripEmailDrafts(f.recommendation);
+      for (const f of out[listK]) if (f && typeof f === "object") for (const fk of ["item", "recommendation"]) if (typeof f[fk] === "string") f[fk] = scrubScoreText(f[fk]);
     }
   }
   // Defense in depth: no score key survives at any depth for non-staff (fail closed).
@@ -303,7 +351,7 @@ module.exports = {
   LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS,
   TEASER_FIELDS, PUBLIC_REPORT_FIELDS, SUBSCRIBER_REPORT_FIELDS,
   PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS, FINDING_FIELDS, sanitizeFinding,
-  STAFF_ONLY_SCORE_FIELDS, isScoreKey, stripScoreFields,
+  STAFF_ONLY_SCORE_FIELDS, isScoreKey, stripScoreFields, scrubScoreText,
 };
 // Back-compat alias used by older tests / comments
 module.exports.coarseLocation = parseCoarseLocation;

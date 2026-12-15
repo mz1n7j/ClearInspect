@@ -15,8 +15,8 @@ const { cors, sendError, newRequestId, noStore } = require("../server/http");
 const { aiAnalysisEnabled } = require("../server/flags");
 const { safeLog } = require("../server/privacy/log");
 const { prepareForLLM } = require("../server/privacy/llm");
-const { redactDeep, scrubKnown, assertPublishable, scanDeep } = require("../server/privacy/redact");
-const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELDS } = require("../server/privacy/allowlist");
+const { redactDeep, scrubKnown, assertPublishable, scanDeep, stripEmailDrafts } = require("../server/privacy/redact");
+const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELDS, scrubScoreText } = require("../server/privacy/allowlist");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
 const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
@@ -562,7 +562,13 @@ async function sendPartyEmail({ to, role, body, analysis, reportUrl }) {
   const EMAIL_FROM = process.env.EMAIL_FROM;
   const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
   if (!RESEND_API_KEY || !EMAIL_FROM) { safeLog("error", "sendPartyEmail skipped: email not configured", { route: ROUTE }); return false; }
-  const a = analysis || {};
+  // M1: party emails are non-staff; scrub score / grade statements from every free-text part (body, lists,
+  // recommendation) and pass the analysis through the non-staff serializer as defense in depth.
+  const raw = analysis || {};
+  const pub = toPublicAnalysis(raw, {});
+  const clean = (t) => (typeof t === "string" ? scrubScoreText(t) : t);
+  const a = { ...pub, recommendation: clean(pub.recommendation) };
+  body = clean(stripEmailDrafts(String(body || "")));
   const ctaUrl = safeUrl(reportUrl, SITE_URL);
   const nl2br = (s) => esc(s).replace(/\n/g, "<br>");
   const roleLabel = { buyer: "Buyer", seller: "Seller", realtor: "Realtor" }[role] || "Recipient";
