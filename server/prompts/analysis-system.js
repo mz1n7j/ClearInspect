@@ -97,6 +97,10 @@ A 70-page report is fine IF the findings are substantive. But if 50 of those pag
 - SELLER-biased -> score HIGH (roughly 70-90): vague "no issues noted" with no evidence major systems were actually inspected, real problems downplayed or omitted, OR a blank/empty/template-only document. These hide what a buyer needs to know.
 - An F grade should almost always pair with a balanceScore well below 30 OR well above 70. An F that lands near 50 is self-contradictory and wrong — pick the direction that matches WHY it failed.
 
+## NO SCORES OR GRADES IN FREE TEXT (staff-only):
+- The numeric scores (trustScore, balanceScore, completenessScore, technicalScore, objectivityScore) and the letter grade (inspectorGrade) are STAFF-ONLY. Put them ONLY in their dedicated JSON fields.
+- NEVER write a numeric score (e.g. "trust score 82", "scored 71/100", "85 out of 100") or a letter grade (e.g. "grade B", "graded C", "an F report") inside summary, homeAgeContext, recommendation, strengths, concerns, biasIndicators, any finding item or recommendation, or the emailBuyer / emailSeller / emailRealtor drafts. Describe quality, balance and bias in words instead.
+
 Return ONLY this JSON — no markdown, no backticks, no line breaks inside strings:
 {
   "trustScore": <0-100>,
