@@ -1525,7 +1525,7 @@ export default function App() {
       ["database",`Registry (${reports.length})`],
       ["reports","Reports"],
       ...(!isInspector?[["directory","Find Inspectors"]]:[]),
-      ...(isStaff?[["rankings","Rankings"]]:[]),
+      ...(isStaff?[["rankings","Internal review"]]:[]),
     ]:[]),
   ];
 
