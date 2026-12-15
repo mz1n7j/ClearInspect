@@ -2,10 +2,27 @@
 // Only the email's BLIND INDEX is ever stored or put in a URL; the plaintext address never is.
 // Key: derived from the existing BLIND_INDEX_KEY_B64 with a distinct label, so no new env var is needed.
 // Fails closed (throws) when that key is missing or malformed.
+//
+// KEY ROTATION WARNING: do NOT rotate BLIND_INDEX_KEY_B64 without (1) re-indexing every row in email_suppressions
+// (each email_bidx is an HMAC under this key, so old opt-outs would silently stop matching and those people would be
+// emailed again) and (2) accepting that every previously issued unsubscribe link stops verifying (tokens are signed
+// with a key derived from it). See docs/outreach-unsubscribe.md.
 const crypto = require("crypto");
 const { blindIndex } = require("./privacy/crypto");
 
-const UNSUBSCRIBE_BASE = "https://www.inspectortrust.com/api/unsubscribe";
+const DEFAULT_PUBLIC_BASE_URL = "https://www.inspectortrust.com";
+
+// Public base URL for unsubscribe links. Order: PUBLIC_BASE_URL, then (preview/development deploys only) the deploy's own
+// VERCEL_URL, then the production site. Read per call so env changes/tests take effect. Always https, no trailing slash.
+function publicBaseUrl(env = process.env) {
+  const clean = (v) => String(v || "").trim().replace(/\/+$/, "");
+  const explicit = clean(env.PUBLIC_BASE_URL);
+  if (explicit) return /^https?:\/\//i.test(explicit) ? explicit : `https://${explicit}`;
+  const vercel = clean(env.VERCEL_URL);
+  if (vercel && env.VERCEL_ENV && env.VERCEL_ENV !== "production") return /^https?:\/\//i.test(vercel) ? vercel : `https://${vercel}`;
+  return DEFAULT_PUBLIC_BASE_URL;
+}
+const unsubscribeBase = () => `${publicBaseUrl()}/api/unsubscribe`;
 const UNSUB_TAG = "{{UNSUBSCRIBE_URL}}";
 const TOKEN_VERSION = 1;
 const SOURCES = ["one_click", "link", "admin", "bounce", "complaint"];
@@ -42,12 +59,25 @@ function verifyToken(token) {
   return { bidx: payload.subarray(1, 33).toString("hex"), issuedAt: payload.readUInt32BE(33) };
 }
 
-const unsubscribeUrl = (token) => `${UNSUBSCRIBE_BASE}?t=${token}`;
-const emailBidx = (email) => blindIndex(email);
+const unsubscribeUrl = (token) => `${unsubscribeBase()}?t=${token}`;
+
+// Suppression matching key for an address: trim + lowercase (done by blindIndex too), and drop a "+tag" from the local
+// part, so person+promo@ matches the suppression stored for person@. Applied to EVERY store and lookup via emailBidx.
+// Delivery still goes to the address as entered. A local part that is only "+tag" is left as-is.
+function normalizeEmail(email) {
+  const e = String(email == null ? "" : email).trim().toLowerCase();
+  const at = e.lastIndexOf("@");
+  if (at <= 0) return e;
+  const local = e.slice(0, at), plus = local.indexOf("+");
+  return (plus > 0 ? local.slice(0, plus) : local) + e.slice(at);
+}
+const emailBidx = (email) => blindIndex(normalizeEmail(email));
 
 const sbHeaders = (SK, extra = {}) => ({ apikey: SK, Authorization: `Bearer ${SK}`, ...extra });
 
-// Idempotent insert: an existing row is left untouched. Throws on any failure.
+// Idempotent insert. An existing row is never weakened: if the new source is a recipient opt-out (one_click/link) or a
+// bounce/complaint and the stored row is an admin entry, the row is upgraded to the new source, so it cannot later be
+// removed without confirmResubscribe. Throws on any failure.
 async function addSuppression(SB, SK, bidx, source) {
   if (!SOURCES.includes(source)) throw new Error("bad source");
   const r = await fetch(`${SB}/rest/v1/email_suppressions?on_conflict=email_bidx`, {
@@ -56,6 +86,14 @@ async function addSuppression(SB, SK, bidx, source) {
     body: JSON.stringify({ email_bidx: bidx, reason: REASON_FOR_SOURCE[source], source }),
   });
   if (!r.ok) throw new Error(`suppression insert ${r.status}`);
+  if (source !== "admin") {
+    const u = await fetch(`${SB}/rest/v1/email_suppressions?email_bidx=eq.${bidx}&source=eq.admin`, {
+      method: "PATCH",
+      headers: sbHeaders(SK, { "Content-Type": "application/json", Prefer: "return=minimal" }),
+      body: JSON.stringify({ source, reason: REASON_FOR_SOURCE[source] }),
+    });
+    if (!u.ok) throw new Error(`suppression upgrade ${u.status}`);
+  }
 }
 
 // Returns Set of suppressed blind indexes among `bidxs`. Throws on any failure (callers must fail closed).
@@ -85,4 +123,4 @@ async function removeSuppression(SB, SK, bidx) {
   if (!r.ok) throw new Error(`suppression delete ${r.status}`);
 }
 
-module.exports = { UNSUBSCRIBE_BASE, UNSUB_TAG, SOURCES, makeToken, verifyToken, unsubscribeUrl, emailBidx, addSuppression, findSuppressed, getSuppressionSource, removeSuppression };
+module.exports = { publicBaseUrl, unsubscribeBase, normalizeEmail, DEFAULT_PUBLIC_BASE_URL, UNSUB_TAG, SOURCES, makeToken, verifyToken, unsubscribeUrl, emailBidx, addSuppression, findSuppressed, getSuppressionSource, removeSuppression };

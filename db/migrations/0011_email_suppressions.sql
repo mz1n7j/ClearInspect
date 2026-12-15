@@ -1,6 +1,7 @@
 -- 0011: outreach email suppression list (CAN-SPAM opt-outs). Additive; idempotent; contains no data. NOT applied anywhere yet.
 -- Stores ONLY a blind index (HMAC-SHA256 keyed with BLIND_INDEX_KEY_B64, see server/privacy/crypto.js blindIndex) of the
--- lower-cased, trimmed email address. No plaintext email is ever stored. Service-role only: RLS on, no policies, no anon/authenticated grants.
+-- lower-cased, trimmed email address, with any "+tag" removed from the local part (see normalizeEmail in server/unsubscribe.js).
+-- Do NOT rotate BLIND_INDEX_KEY_B64 without re-indexing this table (and invalidating outstanding unsubscribe tokens). No plaintext email is ever stored. Service-role only: RLS on, no policies, no anon/authenticated grants.
 create table if not exists public.email_suppressions (
   email_bidx text primary key,
   reason     text not null default 'unsubscribe',

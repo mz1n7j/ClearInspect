@@ -5,6 +5,8 @@ const { noStore } = require("../server/http");
 // CAN-SPAM: every email carries a per-recipient unsubscribe link + List-Unsubscribe (RFC 8058 one-click) headers; recipients on the
 // email_suppressions list are skipped (only their blind index is stored). Merge tag {{UNSUBSCRIBE_URL}} works in subject, body (html + text).
 // Admin suppression management: { action: "suppress_add" | "suppress_remove", email, reason?: "bounce"|"complaint", confirmResubscribe?: true }.
+// Sends are refused with 503 POSTAL_ADDRESS_MISSING unless OUTREACH_POSTAL_ADDRESS is set (non-blank). Suppression matching uses the
+// normalized address (lowercase, trimmed, +tag stripped); see server/unsubscribe.js. Removal of anything but an admin entry needs confirmResubscribe.
 const { getBearer, getRole, isAdminRole } = require("../server/authz");
 const { UNSUB_TAG, makeToken, unsubscribeUrl, emailBidx, addSuppression, findSuppressed, getSuppressionSource, removeSuppression } = require("../server/unsubscribe");
 
@@ -50,10 +52,18 @@ module.exports = async function handler(req, res) {
         await addSuppression(SB, SK, bidx, source);
         return res.status(200).json({ ok: true, action: act });
       }
-      // Recipient-initiated opt-outs are only lifted with an explicit confirmation (e.g. they asked to re-subscribe).
+      // Only a plain admin-added entry can be removed freely. Recipient opt-outs (one_click/link), bounces, complaints and
+      // any unknown source need an explicit confirmation (e.g. the recipient asked to be re-subscribed).
       const src = await getSuppressionSource(SB, SK, bidx);
-      if ((src === "one_click" || src === "link") && req.body.confirmResubscribe !== true)
-        return res.status(409).json({ error: "This address opted out itself. Pass confirmResubscribe: true only if the recipient asked to be re-added.", code: "RECIPIENT_OPT_OUT" });
+      if (src && src !== "admin" && req.body.confirmResubscribe !== true) {
+        const recipient = src === "one_click" || src === "link";
+        return res.status(409).json({
+          error: recipient
+            ? "This address opted out itself. Pass confirmResubscribe: true only if the recipient asked to be re-added."
+            : "This address is suppressed for a bounce, complaint or other protected reason. Pass confirmResubscribe: true only if re-adding it is intended.",
+          code: recipient ? "RECIPIENT_OPT_OUT" : "PROTECTED_SUPPRESSION",
+        });
+      }
       if (src) await removeSuppression(SB, SK, bidx);
       return res.status(200).json({ ok: true, action: act });
     } catch (e) { console.error("outreach suppression error"); return res.status(500).json({ error: "Could not update the suppression list." }); }
@@ -66,6 +76,11 @@ module.exports = async function handler(req, res) {
   const clean = [...new Set(list.map(e => String(e || "").trim().toLowerCase()).filter(e => EMAIL_RE.test(e)))];
   if (!clean.length) return res.status(400).json({ error: "No valid email addresses to send to." });
   if (clean.length > 10) return res.status(400).json({ error: "Please send to 10 or fewer addresses per batch." });
+
+  // CAN-SPAM requires a physical postal address in every commercial email. Without one, send NOTHING (checked before the
+  // suppression lookup and before any send). Whitespace-only counts as missing.
+  const POSTAL = String(process.env.OUTREACH_POSTAL_ADDRESS || "").trim();
+  if (!POSTAL) return res.status(503).json({ error: "Outreach is not configured with a postal address, so nothing was sent.", code: "POSTAL_ADDRESS_MISSING" });
 
   // CAN-SPAM suppression check (fail closed): any error here means NOTHING is sent.
   let recipients, skipped;
@@ -84,7 +99,6 @@ module.exports = async function handler(req, res) {
   const replyAddr = (replyTo && EMAIL_RE.test(String(replyTo).trim())) ? String(replyTo).trim() : userEmail;
 
   const hasTag = String(bodyText).includes(UNSUB_TAG);
-  const POSTAL = process.env.OUTREACH_POSTAL_ADDRESS || "[POSTAL ADDRESS REQUIRED BY CAN-SPAM: add the company's physical mailing address here before sending]";
   const footerHtml = (hasTag ? "" : `<p style="margin:12px 0 0;color:#999;font-size:12px;line-height:1.5;">Don't want these emails? <a href="${UNSUB_TAG}" style="color:#999;">Unsubscribe</a>.</p>`)
     + `<p style="margin:6px 0 0;color:#999;font-size:12px;line-height:1.5;">${safe(POSTAL)}</p>`;
   const footerText = (hasTag ? "" : `\n\nTo unsubscribe: ${UNSUB_TAG}`) + `\n${POSTAL}`;
