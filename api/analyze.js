@@ -111,6 +111,9 @@ module.exports = async function handler(req, res) {
   }
   async function sbPatch(path, rowBody) {
     if (!SB || !SK) { log("error", "sbPatch skipped: db not configured"); return false; }
+    // analysis_archive_enc (legacy raw-data archive, written only by scripts/migrate-legacy-analysis.js) is never
+    // overwritten or nulled by any API path.
+    if (rowBody && Object.prototype.hasOwnProperty.call(rowBody, "analysis_archive_enc")) { log("error", "sbPatch refused: protected column"); return false; }
     try {
       const r = await fetch(`${SB}/rest/v1/${path}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...sbHeaders, "Prefer": "return=representation" }, body: JSON.stringify(rowBody) });
       const text = await r.text();
@@ -355,6 +358,11 @@ ${clean}`, 3000, true);
       }
 
       // review_approve: reviewer may submit an edited analysis; either way the PII gate must be clean.
+      // A pending row with no encrypted analysis (e.g. a migrated legacy row) is never published from here, not even
+      // from a reviewer-supplied body: approve those with scripts/migrate-legacy-analysis.js --approve.
+      const encEmpty = row.analysis_enc == null || row.analysis_enc === "" || row.analysis_enc === "null" ||
+        (typeof row.analysis_enc === "object" && !Array.isArray(row.analysis_enc) && Object.keys(row.analysis_enc).length === 0);
+      if (encEmpty) return res.status(409).json({ error: "NO_ANALYSIS", code: "NO_ANALYSIS" });
       let stored = null;
       try { stored = decryptJSON(row.analysis_enc, analysisAad(row.id)); } catch (_) { stored = null; }
       const candidate = body.analysis && typeof body.analysis === "object" ? body.analysis : stored;
@@ -406,7 +414,7 @@ ${clean}`, 3000, true);
     if (mode === "send_party_emails") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at,status,archived_at");
+      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,reviewed_at,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
       if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
@@ -440,7 +448,7 @@ ${clean}`, 3000, true);
       const v = await viewer();
       if (!v) return;
       const { search, filterYear, filterRisk } = body;
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,archived_at,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,reviewed_at,created_at,completed_at,published_at,status,archived_at,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
       // P0 hotfix rule kept: non-staff queries never read fraud_risk / inspector_grade (staff-only).
       // Legal ruling: the 0-100 sub-score columns are staff-only too, so non-staff queries never read them.
       const NON_STAFF_HIDDEN_COLS = new Set(["fraud_risk", "inspector_grade", "license_hash",

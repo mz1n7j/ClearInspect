@@ -119,7 +119,7 @@ function toPublicProfile(row) {
 const FORBIDDEN_USER_REPORT_KEYS = [
   "inspector_name", "company_name", "license_no", "property_address", "buyer_email",
   "seller_email", "realtor_email", "report_text_excerpt", "report_photos",
-  "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc",
+  "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc", "analysis_archive_enc",
   ...STAFF_ONLY_SCORE_FIELDS,
 ];
 
