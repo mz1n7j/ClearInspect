@@ -44,16 +44,16 @@ function BalanceBar({score=50}) {
   const pct = Math.max(0,Math.min(100,score));
   const balanced = pct>=35&&pct<=65;
   const color = balanced?C.green:C.red;
-  const lbl2 = balanced?"BALANCED":pct<35?"BUYER-BIASED":"SELLER-BIASED";
+  const lbl2 = balanced?"BALANCED":pct<35?"NEEDS REVIEW (BUYER SIDE)":"NEEDS REVIEW (SELLER SIDE)";
   return (
     <div style={{width:"100%"}}>
       <div style={{position:"relative",height:10,borderRadius:99,background:`linear-gradient(to right,${C.red} 0%,${C.gold} 30%,${C.green} 45%,${C.green} 55%,${C.gold} 70%,${C.red} 100%)`}}>
         <div style={{position:"absolute",top:"50%",left:`${pct}%`,transform:"translate(-50%,-50%)",width:18,height:18,borderRadius:"50%",background:color,border:`2.5px solid ${C.base}`,boxShadow:"0 1px 5px rgba(0,0,0,0.6)",transition:"left 0.7s ease"}}/>
       </div>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:9}}>
-        <span style={{fontSize:10.5,color:"#8a8a8a",fontFamily:"monospace"}}>{"\u25c4"} Buyer-biased</span>
+        <span style={{fontSize:10.5,color:"#8a8a8a",fontFamily:"monospace"}}>{"\u25c4"} Buyer side</span>
         <span style={{...tag(color),fontSize:10}}>{lbl2}</span>
-        <span style={{fontSize:10.5,color:"#8a8a8a",fontFamily:"monospace"}}>Seller-biased {"\u25ba"}</span>
+        <span style={{fontSize:10.5,color:"#8a8a8a",fontFamily:"monospace"}}>Seller side {"\u25ba"}</span>
       </div>
     </div>
   );
@@ -129,7 +129,7 @@ function StaffReportsDashboard({session,showToast}) {
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
               {typeof (a.trustScore??selected.trust_score)==="number"&&<ScoreBadge score={a.trustScore??selected.trust_score}/>}
               {present(a.inspectorGrade||selected.inspector_grade)&&<span style={{fontSize:22,fontFamily:"monospace",fontWeight:800,color:gradeColor(present(a.inspectorGrade||selected.inspector_grade))}}>{present(a.inspectorGrade||selected.inspector_grade)}</span>}
-              {present(selected.fraud_risk||a.fraudRisk)&&<span style={{...tag(riskColor(present(selected.fraud_risk||a.fraudRisk))),fontSize:11}}>{present(selected.fraud_risk||a.fraudRisk)} flag</span>}
+              {present(selected.fraud_risk||a.fraudRisk)&&<span style={{...tag(riskColor(present(selected.fraud_risk||a.fraudRisk))),fontSize:11}}>Review: {present(selected.fraud_risk||a.fraudRisk)}</span>}
             </div>
           </div>
           {a.balanceScore!==undefined&&<div style={{marginTop:14,paddingTop:14,borderTop:`1px solid ${C.border}`}}><BalanceBar score={a.balanceScore}/></div>}
@@ -202,9 +202,9 @@ function StaffReportsDashboard({session,showToast}) {
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:10,marginBottom:20}}>
         {[
           {n:reports.length,l:"Total Reports",k:null},
-          ...(reports.some(r=>present(r.fraud_risk))?[{n:reports.filter(r=>present(r.fraud_risk)==="High").length,l:"High flags",c:C.red,k:"high"}]:[]),
-          {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Buyer-Biased",c:C.gold,k:"buyer"},
-          {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Seller-Biased",c:C.purple,k:"seller"},
+          ...(reports.some(r=>present(r.fraud_risk))?[{n:reports.filter(r=>present(r.fraud_risk)==="High").length,l:"Needs review",c:C.red,k:"high"}]:[]),
+          {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Needs review (buyer side)",c:C.gold,k:"buyer"},
+          {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Needs review (seller side)",c:C.purple,k:"seller"},
           {n:reports.filter(inReview).length,l:"In review",c:C.blue,k:"analyzing"},
         ].map(s=>{
           const active=tileFilter===s.k;
@@ -225,7 +225,7 @@ function StaffReportsDashboard({session,showToast}) {
       </div>
 
       {tileFilter&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,fontSize:12,color:C.dim}}>
-        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="high"?"High Risk":tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"In review"}</b></span>
+        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="high"?"High Risk":tileFilter==="buyer"?"Needs review (buyer side)":tileFilter==="seller"?"Needs review (seller side)":"In review"}</b></span>
         <button onClick={()=>setTileFilter(null)} style={{background:"none",border:`1px solid ${C.border2}`,color:C.muted,fontSize:11,cursor:"pointer",padding:"2px 10px",borderRadius:5,fontFamily:"inherit"}}>Clear ✕</button>
       </div>}
 
@@ -259,7 +259,7 @@ function StaffReportsDashboard({session,showToast}) {
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                     {typeof r.trust_score==="number"&&<ScoreBadge score={r.trust_score}/>}
-                    {present(r.fraud_risk)&&<span style={tag(riskColor(present(r.fraud_risk)))}>{present(r.fraud_risk)} flag</span>}
+                    {present(r.fraud_risk)&&<span style={tag(riskColor(present(r.fraud_risk)))}>Review: {present(r.fraud_risk)}</span>}
                     {present(r.inspector_grade)&&<span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(present(r.inspector_grade))}}>{present(r.inspector_grade)}</span>}
                     <span style={{color:r.review_status==="pending"?C.gold:r.review_status==="rejected"?C.red:C.green,fontSize:11,fontFamily:"monospace"}}>{r.review_status==="pending"?"⋯ In review":r.review_status==="rejected"?"✕ Rejected":"✓ Reviewed"}</span>
                   </div>
@@ -379,19 +379,19 @@ function YearlyRankings({session, onRefresh}) {
     <div style={{maxWidth:960,margin:"0 auto"}}>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20,flexWrap:"wrap",gap:12}}>
         <div>
-          <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Rankings</h2>
-          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — grouped by inspector identifier, never by name. Updates as reviews are approved.</p>
+          <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Internal review</h2>
+          <p style={{color:C.dim,fontSize:14}}>Grouped by inspector identifier, never by name. Updates as reviews are approved.</p>
         </div>
         <button onClick={refresh} style={bGhost}>↻ Refresh</button>
       </div>
 
       {loading?(
-        <div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/><p style={{color:C.dim,marginTop:16,fontSize:14}}>Loading rankings...</p></div>
+        <div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/><p style={{color:C.dim,marginTop:16,fontSize:14}}>Loading internal review...</p></div>
       ):(<>
       <div style={{...card,marginBottom:20,borderColor:`${C.gold}55`,background:"linear-gradient(135deg,rgba(200,168,75,0.10),rgba(200,168,75,0.02))"}}>
         <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
           <span style={{fontSize:18}}>🏆</span>
-          <span style={{fontSize:12,fontWeight:700,letterSpacing:"0.5px",textTransform:"uppercase",color:C.gold}}>Inspector of the Month · {monthName}</span>
+          <span style={{fontSize:12,fontWeight:700,letterSpacing:"0.5px",textTransform:"uppercase",color:C.gold}}>Internal review · {monthName}</span>
         </div>
         {motm?(
           <div style={{display:"flex",alignItems:"center",gap:16,flexWrap:"wrap"}}>
@@ -401,7 +401,7 @@ function YearlyRankings({session, onRefresh}) {
             </div>
             <div style={{display:"flex",gap:18,alignItems:"center"}}>
               <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:C.gold,fontFamily:"monospace"}}>{motm.avgTrust}</div><div style={{fontSize:10,color:C.dim}}>Avg Trust</div></div>
-              <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:gradeColor(gradeFromTrust(motm.avgTrust)),fontFamily:"monospace"}}>{gradeFromTrust(motm.avgTrust)}</div><div style={{fontSize:10,color:C.dim}}>Grade</div></div>
+              <div style={{textAlign:"center"}}><div style={{fontSize:26,fontWeight:800,color:gradeColor(gradeFromTrust(motm.avgTrust)),fontFamily:"monospace"}}>{gradeFromTrust(motm.avgTrust)}</div><div style={{fontSize:10,color:C.dim}}>Review level</div></div>
             </div>
           </div>
         ):(
@@ -412,14 +412,14 @@ function YearlyRankings({session, onRefresh}) {
       {n===0?(
         <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
           <div style={{fontSize:48,marginBottom:14}}>📊</div>
-          <p style={{color:C.dim,marginBottom:6}}>No inspectors to rank yet.</p>
-          <p style={{color:"#444",fontSize:13}}>Rankings appear once approved reports include an inspector identifier.</p>
+          <p style={{color:C.dim,marginBottom:6}}>No inspectors to show yet.</p>
+          <p style={{color:"#444",fontSize:13}}>Results appear once approved reports include an inspector identifier.</p>
         </div>
       ):(
         <>
           <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:20}}>
             {[
-              {n:n,l:"Inspectors Ranked"},
+              {n:n,l:"Inspectors Reviewed"},
               {n:completed.length,l:"Total Inspections"},
               {n:ranked[0]?.name||"—",l:"Top Inspector",c:C.gold},
               {n:ranked[0]?.avgTrust||"—",l:"Top Score",c:C.green},
@@ -452,7 +452,7 @@ function YearlyRankings({session, onRefresh}) {
                     </div>
                     <div style={{textAlign:"center"}}>
                       <div style={{fontSize:20,fontWeight:800,color:gradeColor(grade),fontFamily:"monospace"}}>{grade}</div>
-                      <div style={{fontSize:10,color:C.dim}}>Grade</div>
+                      <div style={{fontSize:10,color:C.dim}}>Review level</div>
                     </div>
                     <div style={{textAlign:"center"}}>
                       <div style={{fontSize:16,fontWeight:700,color:C.green,fontFamily:"monospace"}}>{percentile}th</div>
