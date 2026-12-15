@@ -43,7 +43,7 @@ function makeDb() {
       report(4, { pii_enc: null, buyer_email: REQ, property_address: ADDR, inspector_name: "Sample Inspector B" }), // legacy plaintext
     ],
     disputes: [
-      { id: did(1), report_id: rid(1), filed_by: U1, filed_by_email: null, filed_by_name: "Test Buyer", inspector_name: null, property_address: null, reason: `Please review ${ADDR}`, resolution_note: `Contacted ${REQ}`, pii_enc: encryptField(JSON.stringify({ filedByEmail: REQ, inspectorName: "Sample Inspector A", propertyAddress: ADDR }), aadD(did(1))), legal_hold: false },
+      { id: did(1), report_id: rid(1), filed_by: U1, filed_by_email: null, filed_by_name: null, inspector_name: null, property_address: null, reason: `Please review ${ADDR}`, resolution_note: `Contacted ${REQ}`, pii_enc: encryptField(JSON.stringify({ filedByEmail: REQ, filedByName: "Test Buyer", inspectorName: "Sample Inspector A", propertyAddress: ADDR }), aadD(did(1))), legal_hold: false },
       { id: did(2), report_id: rid(2), filed_by: U1, filed_by_email: REQ, filed_by_name: "Test Buyer", inspector_name: null, property_address: ADDR, reason: "x", resolution_note: null, pii_enc: null, legal_hold: false }, // report on hold
       { id: did(3), report_id: rid(3), filed_by: U1, filed_by_email: REQ, filed_by_name: "Test Buyer", inspector_name: null, property_address: null, reason: "held dispute", resolution_note: null, pii_enc: null, legal_hold: true },
       { id: did(4), report_id: rid(3), filed_by: U2, filed_by_email: OTHER, filed_by_name: "Test Other", inspector_name: null, property_address: null, reason: "unrelated", resolution_note: null, pii_enc: null, legal_hold: false },
