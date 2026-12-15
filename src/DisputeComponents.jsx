@@ -53,8 +53,8 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
   if(!DISPUTE_FILING_ENABLED||!canDispute||!isSaved||!grade||disputing)return null;
 
   const submit=async()=>{
-    if(!reason.trim()){showToast&&showToast("Please explain why you're disputing this grade.","error");return;}
-    if(!requestedGrade){showToast&&showToast("Choose the grade you believe is fair.","error");return;}
+    if(!reason.trim()){showToast&&showToast("Please explain why you're disputing this review result.","error");return;}
+    if(!requestedGrade){showToast&&showToast("Choose the review result you believe is fair.","error");return;}
     if(!session?.token){showToast&&showToast("Sign in to dispute.","error");return;}
     setSending(true);
     try{
@@ -73,7 +73,7 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
       });
       const data=await res.json();
       if(!res.ok)throw new Error(data.error||"Could not file dispute.");
-      showToast&&showToast("Dispute submitted — the grade now shows as Disputing while it's reviewed.");
+      showToast&&showToast("Dispute submitted — the review result now shows as Disputing while it's reviewed.");
       setReason("");setRequestedGrade("");setOpen(false);
       onFiled&&onFiled();
     }catch(e){showToast&&showToast(e.message,"error");}
@@ -82,20 +82,20 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
 
   return (
     <>
-      <button onClick={e=>{e.stopPropagation();setOpen(true);}} title="Dispute this grade" style={{...bGhost,fontSize:12,padding:"5px 10px",borderColor:`${C.blue}66`,color:C.blue,whiteSpace:"nowrap"}}>⚖ Dispute</button>
+      <button onClick={e=>{e.stopPropagation();setOpen(true);}} title="Dispute this review result" style={{...bGhost,fontSize:12,padding:"5px 10px",borderColor:`${C.blue}66`,color:C.blue,whiteSpace:"nowrap"}}>⚖ Dispute</button>
       {open&&(
         <div style={mOv} onClick={e=>{e.stopPropagation();setOpen(false);}}>
           <div style={{...mBox,maxWidth:440}} onClick={e=>e.stopPropagation()}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
-              <h3 style={{fontSize:17,fontWeight:800,color:"#fff"}}>Dispute this grade</h3>
+              <h3 style={{fontSize:17,fontWeight:800,color:"#fff"}}>Dispute this review result</h3>
               <button onClick={()=>setOpen(false)} style={{background:"none",border:"none",color:C.dim,fontSize:20,cursor:"pointer"}}>✕</button>
             </div>
             <p style={{color:C.dim,fontSize:13,lineHeight:1.6,marginBottom:14}}>
-              You're disputing the <strong style={{color:C.text}}>{grade}</strong> grade on this report. While it's under review the grade will display as <span style={{color:C.blue,fontWeight:700}}>Disputing</span>. A dispute analyst will approve or reject it.
+              You're disputing the <strong style={{color:C.text}}>{grade}</strong> review result on this report. While it's under review the review result will display as <span style={{color:C.blue,fontWeight:700}}>Disputing</span>. A dispute analyst will approve or reject it.
             </p>
-            <label style={lbl}>Why is this grade inaccurate?</label>
+            <label style={lbl}>Why is this review result inaccurate?</label>
             <textarea style={{...inp,minHeight:120,resize:"vertical",lineHeight:1.6}} placeholder="Explain what the analysis got wrong, with any context an analyst should weigh…" value={reason} onChange={e=>setReason(e.target.value)}/>
-            <label style={{...lbl,marginTop:14}}>What grade do you believe is fair?</label>
+            <label style={{...lbl,marginTop:14}}>What review result do you believe is fair?</label>
             <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
               {["A","B","C","D","F"].map(g=>{
                 const on=requestedGrade===g;
@@ -103,7 +103,7 @@ export function DisputeButton({report,session,role,disputing,onFiled,showToast})
                 return <button key={g} type="button" onClick={()=>setRequestedGrade(g)} style={{flex:1,minWidth:48,padding:"10px 0",borderRadius:8,border:`1.5px solid ${on?gc:"#222"}`,background:on?`${gc}1f`:"#0a0a0a",color:on?gc:C.dim,cursor:"pointer",fontSize:16,fontWeight:800,fontFamily:"monospace"}}>{g}</button>;
               })}
             </div>
-            <p style={{color:C.faint,fontSize:11,marginTop:8,lineHeight:1.5}}>If approved, this becomes a separate <strong style={{color:C.muted}}>Modified Grade</strong> — your original grade is never changed.</p>
+            <p style={{color:C.faint,fontSize:11,marginTop:8,lineHeight:1.5}}>If approved, this becomes a separate <strong style={{color:C.muted}}>Modified review result</strong> — your original review result is never changed.</p>
             <button onClick={submit} disabled={sending} style={{...bGold,width:"100%",justifyContent:"center",marginTop:14,opacity:sending?0.7:1}}>{sending?<><Spinner/> Submitting…</>:"Submit dispute →"}</button>
           </div>
         </div>
@@ -149,7 +149,7 @@ export function DisputesQueue({session, showToast, onChanged}){
       });
       const data=await res.json();
       if(!res.ok)throw new Error(data.error||"Could not update dispute.");
-      showToast&&showToast(decision==="approved"?`Approved — Modified Grade ${d.requested_grade||""} now applies.`:"Dispute rejected — original grade stands.");
+      showToast&&showToast(decision==="approved"?`Approved — Modified review result ${d.requested_grade||""} now applies.`:"Dispute rejected — original review result stands.");
       setNoteFor(null);setNote("");
       await load();
       onChanged&&onChanged();
@@ -165,7 +165,7 @@ export function DisputesQueue({session, showToast, onChanged}){
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:18,flexWrap:"wrap",gap:12}}>
         <div>
           <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>Dispute Review</h2>
-          <p style={{color:C.dim,fontSize:14}}>Inspectors' grade disputes. Approving records the inspector's proposed grade as a Modified Grade; the original AI grade is never changed.</p>
+          <p style={{color:C.dim,fontSize:14}}>Inspectors' disputes of review results. Approving records the inspector's proposed review result as a Modified review result; the original AI review result is never changed.</p>
         </div>
         <button onClick={load} style={bGhost}>↻ Refresh</button>
       </div>
