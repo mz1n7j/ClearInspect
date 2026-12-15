@@ -24,7 +24,7 @@
 //
 // What it changes (only rows that are NOT legal_hold):
 //   inspection_reports: pii_enc (re-encrypted without the removed fields, or null), legacy plaintext columns,
-//     report_text_excerpt, city/county/metro, analysis_data + analysis_enc (re-redacted with the removed values),
+//     report_text_excerpt, city/county/metro, analysis_data + analysis_enc + analysis_archive_enc (re-redacted with the removed values),
 //     report_photos objects (optional).
 //   disputes: filed_by_email/filed_by_name/property_address (+ pii_enc), reason + resolution_note re-redacted.
 //   report_shares: shares addressed to the requester are closed (recipient replaced, expired).
@@ -49,6 +49,7 @@ const EMAIL_RX = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$/
 const REF_RX = /^[A-Za-z0-9_-]{3,40}$/;
 const PARTY_KEYS = ["buyerEmail", "sellerEmail", "realtorEmail"];
 const reportAad = (id) => `inspection_reports:${id}:pii`;
+const analysisArchiveAad = (id) => 'inspection_reports:' + id + ':analysis_archive';
 const analysisAad = (id) => `inspection_reports:${id}:analysis`;
 const disputeAad = (id) => `disputes:${id}:pii`;
 
@@ -95,6 +96,7 @@ function makeDb(SB, SK) {
       const body = await jsonOf(r);
       if (!r.ok) {
         const msg = JSON.stringify(body || "");
+        if (/analysis_archive_enc/.test(msg) && !/legal_hold/.test(msg)) throw new CliError("ARCHIVE_COLUMN_MISSING", 2); // migration 0013 not applied
         if (/legal_hold/.test(msg) || (body && body.code === "42703" && /legal_hold/.test(pathAndQuery))) throw new CliError("LEGAL_HOLD_COLUMN_MISSING_APPLY_MIGRATION_0008", 2);
         throw new CliError("DB_READ_FAILED_" + r.status, 2);
       }
@@ -178,7 +180,10 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
 
   // ── Reports ──
   const REPORT_COLS = "id,public_id,submitted_by,pii_enc,buyer_email,seller_email,realtor_email,inspector_name,company_name,license_no,property_address,inspection_date,report_text_excerpt,analysis_data,analysis_enc,report_photos,city,county,metro,license_hash,legal_hold";
-  const reports = await db.all("inspection_reports", REPORT_COLS);
+  // analysis_archive_enc exists only after migration 0013; without the column no archive can exist, so fall back.
+  let reports;
+  try { reports = await db.all("inspection_reports", REPORT_COLS + ",analysis_archive_enc"); }
+  catch (e) { if (e instanceof CliError && e.code === "ARCHIVE_COLUMN_MISSING") reports = await db.all("inspection_reports", REPORT_COLS); else throw e; }
   S.reports_scanned = reports.length;
   const heldIds = new Set();            // report ids (uuid + public_id) that must not be touched
   const processedIds = new Set();       // report ids de-identified (or that would be)
@@ -224,6 +229,12 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
       const a = parseVault(row.analysis_enc, analysisAad(row.id));
       if (!a.ok) { S.reports_skipped_undecryptable++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
       patch.analysis_enc = encryptField(JSON.stringify(redactDeep(a.vault, known)), analysisAad(row.id));
+    }
+    // Legacy raw-data archive (migrate-legacy-analysis.js): same treatment as analysis_enc. Unreadable => skip the report.
+    if (row.analysis_archive_enc) {
+      const arc = parseVault(row.analysis_archive_enc, analysisArchiveAad(row.id));
+      if (!arc.ok) { S.reports_skipped_undecryptable++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
+      patch.analysis_archive_enc = encryptField(JSON.stringify(redactDeep(arc.vault, known)), analysisArchiveAad(row.id));
     }
     if (opts.unlinkUser && isSubmitter) patch.submitted_by = null;
     const photos = opts.deletePhotos ? photoPaths(row.report_photos, BUCKET) : [];

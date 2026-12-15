@@ -47,15 +47,21 @@ async function sb(method, pathAndQuery, body) {
   return text ? JSON.parse(text) : [];
 }
 
+// An existing pii_enc that cannot be decrypted (wrong key, tampered, bad AAD) is NOT treated as empty: rewriting the vault
+// from plaintext alone would destroy whatever it holds. Callers skip such rows.
+function readVault(row) {
+  if (row.pii_enc == null || row.pii_enc === "") return { ok: true, vault: {} };
+  try {
+    const enc = typeof row.pii_enc === "string" ? JSON.parse(row.pii_enc) : row.pii_enc;
+    const v = JSON.parse(decryptField(enc, piiAad(row.id)));
+    return v && typeof v === "object" && !Array.isArray(v) ? { ok: true, vault: v } : { ok: false, vault: {} };
+  } catch (_) { return { ok: false, vault: {} }; }
+}
+
 function mergeIdentity(row) {
-  let vault = {};
-  if (row.pii_enc) {
-    try {
-      const enc = typeof row.pii_enc === "string" ? JSON.parse(row.pii_enc) : row.pii_enc;
-      vault = JSON.parse(decryptField(enc, piiAad(row.id))) || {};
-    } catch (_) { vault = {}; }
-  }
+  const vault = readVault(row).vault;
   return {
+    ...vault, // keep any other vault keys; only the four identity fields are (re)derived below
     filedByEmail: vault.filedByEmail || row.filed_by_email || null,
     filedByName: vault.filedByName || row.filed_by_name || null,
     inspectorName: vault.inspectorName || row.inspector_name || null,
@@ -70,13 +76,15 @@ function needsBackfill(row) {
 async function run({ confirm = false, backup = DEFAULT_BACKUP } = {}) {
   loadKeys();
   const rows = await sb("GET", "disputes?select=" + COLS);
-  const pending = (Array.isArray(rows) ? rows : []).filter(needsBackfill);
-  const summary = { mode: confirm ? "write" : "dry-run", scanned: Array.isArray(rows) ? rows.length : 0, pending: pending.length, updated: 0, failed: 0 };
+  const candidates = (Array.isArray(rows) ? rows : []).filter(needsBackfill);
+  const pending = candidates.filter((r) => readVault(r).ok);
+  const summary = { mode: confirm ? "write" : "dry-run", scanned: Array.isArray(rows) ? rows.length : 0, pending: pending.length, skipped_unreadable_vault: candidates.length - pending.length, updated: 0, failed: 0 };
   if (!confirm) { console.log(JSON.stringify(summary)); return summary; }
 
   // Encrypted backup of the original plaintext+existing vault, appended as a JSON array envelope.
   const snapshot = pending.map((row) => ({
     id: row.id,
+    old_pii_enc: row.pii_enc == null ? null : row.pii_enc, // previous ciphertext, kept so the old vault can be restored
     identity: mergeIdentity(row),
     had_plaintext: { inspector_name: !!row.inspector_name, property_address: !!row.property_address, filed_by_email: !!row.filed_by_email, filed_by_name: !!row.filed_by_name },
   }));
@@ -108,7 +116,7 @@ async function run({ confirm = false, backup = DEFAULT_BACKUP } = {}) {
   return summary;
 }
 
-module.exports = { run, mergeIdentity, needsBackfill };
+module.exports = { run, mergeIdentity, needsBackfill, readVault };
 if (require.main === module) {
   run({ confirm: process.argv.includes("--confirm") })
     .then((s) => { if (s.failed) process.exitCode = 4; })

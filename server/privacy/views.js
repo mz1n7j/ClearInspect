@@ -69,7 +69,7 @@ function clientNameTokens(row, pii = {}) {
 // Publish gate for APPROVED model output that leaves the system toward non-staff (party emails, approved
 // non-staff report views): toPublicAnalysis(non-staff) -> redactDeep(vault identity values) -> assertPublishable.
 // Party drafts are gated alongside when opts.partyDrafts is set. Returns
-//   { ok: true, analysis, drafts }  or  { ok: false, reason: "vault" | "gate" }.
+//   { ok: true, analysis, drafts }  or  { ok: false, reason: "vault" | "identity" | "gate" }.
 // Never throws and never returns the offending text.
 function gateApprovedAnalysis(row, opts = {}) {
   try {
@@ -80,6 +80,10 @@ function gateApprovedAnalysis(row, opts = {}) {
     if (src == null) src = {};
     if (typeof src !== "object" || Array.isArray(src)) return { ok: false, reason: "gate" };
     const known = knownIdentity(row, vault.pii).concat(clientNameTokens(row, vault.pii));
+    // No identity to redact against (vault is {} or nothing is known) and no staff review on record: bare model
+    // text cannot be gated, so withhold it (non-staff views, party emails). Rows with reviewed_at were read by staff.
+    const vaultEmpty = !!vault.present && Object.keys(vault.pii).length === 0;
+    if (!(row && row.reviewed_at) && (vaultEmpty || known.length === 0)) return { ok: false, reason: "identity" };
     const drafts = {};
     if (opts.partyDrafts) for (const k of PARTY_DRAFT_KEYS) if (typeof src[k] === "string") drafts[k] = src[k].slice(0, 2000);
     const { assertPublishable } = require("./redact");
@@ -91,7 +95,7 @@ function gateApprovedAnalysis(row, opts = {}) {
 
 function assignViewId(out, row, public_id, staff) {
   if (!out) return out;
-  delete out.pii_enc; delete out.analysis_enc; delete out.report_text_excerpt;
+  delete out.pii_enc; delete out.analysis_enc; delete out.analysis_archive_enc; delete out.report_text_excerpt;
   delete out.license_hash;
   // Every client (including staff) uses rpt_ public ids. Endpoints resolve them server-side.
   if (public_id) { out.id = public_id; out.public_id = public_id; out.reportPublicId = public_id; }
