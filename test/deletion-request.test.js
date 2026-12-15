@@ -76,6 +76,7 @@ function installFetch(db) {
     const table = m[1];
     if (table === "audit_log" && method === "POST") { db.audit_log.push(body); return reply(undefined, 201); }
     const rows = db[table]; if (!rows) return reply({ message: "no table" }, 404);
+    if (db.noArchiveCol && (u.searchParams.get("select") || "").includes("analysis_archive_enc")) return reply({ code: "42703", message: "column inspection_reports.analysis_archive_enc does not exist" }, 400);
     if ((u.searchParams.get("select") || "").includes("legal_hold") && db.noLegalHold) return reply({ code: "42703", message: "column inspection_reports.legal_hold does not exist" }, 400);
     const filters = [...u.searchParams.entries()].filter(([k]) => !["select", "order", "limit", "offset"].includes(k)).map(([k, v]) => matcher(k, v));
     const hit = rows.filter((r) => filters.every((f) => f(r)));
@@ -295,4 +296,37 @@ test("S4b lows: fullwidth, zero-width, %40 / =40 / entity-encoded and soft-wrapp
   const flat = JSON.stringify(db.inspection_reports[0].analysis_data);
   assert.ok(!/buyer|example|\u200b|%40|=40|&#64;/i.test(flat), flat);
   assert.strictEqual(db.inspection_reports[0].analysis_data.trustScore, 77);
+});
+
+// ── analysis_archive_enc (migration 0013): same treatment as analysis_enc ────────────────────────────────────────
+const aadArc = (id) => "inspection_reports:" + id + ":analysis_archive";
+const archiveOf = (extra = "") => ({ v: 1, kind: "legacy_analysis_archive", analysis_data: analysis(), report_text_excerpt: "Raw: " + ADDR + " " + REQ + extra });
+const withArchive = (db, i) => { const r = db.inspection_reports[i]; r.analysis_archive_enc = encryptField(JSON.stringify(archiveOf()), aadArc(r.id)); return r; };
+
+test("archive: the legacy raw-data archive is re-redacted with the removed values (and stays readable under its own AAD)", async () => {
+  const db = makeDb(); const r1 = withArchive(db, 0); const enc0 = r1.analysis_enc;
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0009", "--execute"]);
+  assert.strictEqual(S.failures, 0);
+  assert.notStrictEqual(r1.analysis_enc, enc0, "analysis_enc is still handled as before");
+  const a = JSON.parse(decryptField(r1.analysis_archive_enc, aadArc(r1.id)));
+  assert.strictEqual(a.kind, "legacy_analysis_archive"); assert.strictEqual(a.analysis_data.trustScore, 77);
+  const flat = JSON.stringify(a);
+  assert.ok(!flat.includes(REQ) && !flat.includes("Example St") && !flat.includes("buyer.test"), "no requester data left in the archive");
+  assert.throws(() => decryptField(r1.analysis_archive_enc, aadA(r1.id)), "archive AAD differs from analysis_enc AAD");
+});
+
+test("archive: an unreadable archive makes the report be skipped untouched (fail closed); a legal-hold report's archive is never touched", async () => {
+  const db = makeDb(); const r1 = withArchive(db, 0); const r2 = withArchive(db, 1);
+  r1.analysis_archive_enc = encryptField(JSON.stringify(archiveOf()), aadArc("99999999-0000-4000-8000-000000000009")); // wrong AAD
+  const before1 = clone(r1), before2 = clone(r2);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0010", "--execute"]);
+  assert.ok(S.reports_skipped_undecryptable >= 1);
+  assert.deepStrictEqual(r1, before1, "report with unreadable archive is left byte-for-byte");
+  assert.deepStrictEqual(r2, before2, "legal hold: archive untouched");
+});
+
+test("archive: if migration 0013 is not applied (column missing) deletion still works", async () => {
+  const db = makeDb(); db.noArchiveCol = true;
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0011", "--execute"]);
+  assert.strictEqual(S.failures, 0); assert.strictEqual(S.reports_deidentified, 2);
 });

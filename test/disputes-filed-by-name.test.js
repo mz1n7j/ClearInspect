@@ -123,3 +123,54 @@ test("null-legacy-plaintext now nulls disputes.filed_by_name once the vault hold
     assert.strictEqual(db.disputes.find((x) => x.id === did(1)).filed_by_name, FILER, "vault lacks filedByName: kept (fail closed)");
   } finally { global.fetch = orig; }
 });
+
+function readBackup(file) {
+  const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+  return lines.flatMap((l) => JSON.parse(decryptField(JSON.parse(l).blob, "legacy-disputes-pii-backup:v1")));
+}
+const withBackfill = async (db, confirm) => {
+  const orig = global.fetch; const origLog = console.log; const out = [];
+  const backup = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "bf-")), "backup.enc");
+  console.log = (s) => out.push(String(s)); install(db);
+  try { const S = await backfill.run({ confirm, backup }); return { S, backup, out }; } finally { global.fetch = orig; console.log = origLog; }
+};
+
+test("backfill: a row whose existing pii_enc is unreadable is skipped (not overwritten with plaintext-only) and counted", async () => {
+  const db = mkDb();
+  const bad = { v: 1, ct: "AA", iv: "AA", tag: "AA", wdek: "AA", wiv: "AA", wtag: "AA" };
+  const wrongAad = encryptField(JSON.stringify({ filedByEmail: "other.test@example.test" }), aad(did(9))); // valid ciphertext, wrong row
+  db.disputes.push({ id: did(3), pii_enc: bad, filed_by_name: "Garbled Vault", filed_by_email: null, inspector_name: null, property_address: null });
+  db.disputes.push({ id: did(4), pii_enc: wrongAad, filed_by_name: null, filed_by_email: "x.test@example.test", inspector_name: INSP, property_address: null });
+  const snap = JSON.stringify([db.disputes[2], db.disputes[3]]);
+  const dry = await withBackfill(db, false);
+  assert.deepStrictEqual([dry.S.pending, dry.S.skipped_unreadable_vault], [1, 2]);
+  assert.ok(!db.calls.some((c) => c.m === "PATCH"));
+  const { S, backup, out } = await withBackfill(db, true);
+  assert.deepStrictEqual([S.updated, S.failed, S.skipped_unreadable_vault], [1, 0, 2]);
+  assert.strictEqual(JSON.stringify([db.disputes[2], db.disputes[3]]), snap, "unreadable vaults and their plaintext are left exactly as they were");
+  assert.deepStrictEqual(readBackup(backup).map((x) => x.id), [did(1)], "skipped rows are not in the backup");
+  assert.ok(!out.join("").includes("Garbled"));
+});
+
+test("backfill: the encrypted backup keeps the old ciphertext, and other vault keys survive the rewrite", async () => {
+  const db = mkDb();
+  const old = encryptField(JSON.stringify({ filedByEmail: EMAIL, extraKey: "keep-me" }), aad(did(5)));
+  db.disputes.push({ id: did(5), pii_enc: old, filed_by_name: FILER, filed_by_email: null, inspector_name: INSP, property_address: null });
+  const { S, backup } = await withBackfill(db, true);
+  assert.deepStrictEqual([S.updated, S.failed], [2, 0]);
+  const snap = readBackup(backup);
+  const s5 = snap.find((x) => x.id === did(5)); const s1 = snap.find((x) => x.id === did(1));
+  assert.deepStrictEqual(s5.old_pii_enc, old, "old ciphertext preserved");
+  assert.strictEqual(JSON.parse(decryptField(s5.old_pii_enc, aad(did(5)))).extraKey, "keep-me", "and it still decrypts");
+  assert.ok(s1.old_pii_enc && s1.old_pii_enc.ct);
+  const v5 = JSON.parse(decryptField(db.disputes.find((d) => d.id === did(5)).pii_enc, aad(did(5))));
+  assert.strictEqual(v5.extraKey, "keep-me"); assert.strictEqual(v5.filedByName, FILER); assert.strictEqual(v5.inspectorName, INSP);
+});
+
+test("backfill: a row with no vault yet is still backfilled (old_pii_enc is null in the backup)", async () => {
+  const db = mkDb();
+  db.disputes.push({ id: did(6), pii_enc: null, filed_by_name: FILER, filed_by_email: EMAIL, inspector_name: null, property_address: null });
+  const { S, backup } = await withBackfill(db, true);
+  assert.strictEqual(S.updated, 2); assert.strictEqual(S.skipped_unreadable_vault, 0);
+  assert.strictEqual(readBackup(backup).find((x) => x.id === did(6)).old_pii_enc, null);
+});
