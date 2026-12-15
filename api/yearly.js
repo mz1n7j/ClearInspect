@@ -22,7 +22,7 @@ module.exports = async function handler(req, res) {
   try {
     // Get all completed reports for the year
     const r = await fetch(
-      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&review_status=eq.approved&select=license_no,license_hash,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
+      `${SB}/rest/v1/inspection_reports?report_year=eq.${year}&status=eq.complete&review_status=eq.approved&archived_at=is.null&select=license_no,license_hash,trust_score,balance_score,completeness_score,inspector_grade,analysis_data,report_year,status`,
       { headers: { "apikey": SK, "Authorization": `Bearer ${SK}` } }
     );
     const reports = await r.json();
