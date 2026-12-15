@@ -1,11 +1,13 @@
-// Staff-only catalog, rankings, and disputes.
-// Loaded with React.lazy only after a server-verified staff role check.
-// The current client treats every user as non-staff (no /api/auth me
-// endpoint), so this chunk is never requested at runtime, but it still
-// ships separately so grade / risk / fraud labels stay out of the main bundle.
+// Staff-only catalog, review queue, rankings, and disputes.
+// Loaded with React.lazy only after a server-verified staff role check
+// (POST /api/auth {action:"me"} returning 200 + a staff role). Non-staff
+// users never request this chunk. It ships separately so grade / risk /
+// fraud labels and score displays stay out of the main bundle.
+// Reports are identified only by their public "rpt_..." id.
 
 import { useState, useEffect } from "react";
 import { DisputeButton, DisputesQueue } from "./DisputeComponents";
+import StaffReviewQueue from "./StaffReviewQueue";
 import { formatCityState, reportLabel, present, locationLine } from "./privacyDisplay";
 
 const fmt = d => new Date(d).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"});
@@ -24,6 +26,15 @@ const bGold = {display:"inline-flex",alignItems:"center",justifyContent:"center"
 const bOut = {display:"inline-flex",alignItems:"center",justifyContent:"center",gap:8,background:"transparent",color:C.gold,border:`1px solid ${C.gold}`,borderRadius:8,padding:"11px 20px",fontSize:14,fontWeight:600,cursor:"pointer",fontFamily:"inherit"};
 const bGhost = {display:"inline-flex",alignItems:"center",justifyContent:"center",gap:6,background:"transparent",color:C.muted,border:`1px solid #2a2a2a`,borderRadius:6,padding:"7px 12px",fontSize:12,fontWeight:500,cursor:"pointer",fontFamily:"inherit"};
 const tag = c => ({display:"inline-block",color:c,background:`${c}15`,border:`1px solid ${c}40`,borderRadius:4,fontSize:11,fontFamily:"monospace",fontWeight:700,padding:"2px 10px"});
+
+// Rows from get_reports: public id only, model output under `analysis`
+// (some builds `analysis_data`), `review_status` instead of `status`, and a
+// date from created_at or published_at.
+const rowKey = r => r.public_id || "";
+const rowAnalysis = r => (r.analysis&&typeof r.analysis==="object"?r.analysis:(r.analysis_data&&typeof r.analysis_data==="object"?r.analysis_data:{}));
+const rowWhen = r => r.created_at||r.published_at||null;
+const rowYear = r => r.report_year||r.inspection_year||null;
+const inReview = r => r.review_status==="pending";
 
 function Spinner({lg}) {
   return <span style={{width:lg?40:18,height:lg?40:18,border:`${lg?3:2}px solid rgba(200,168,75,0.2)`,borderTopColor:C.gold,borderRadius:"50%",animation:"spin 0.8s linear infinite",display:"inline-block",flexShrink:0,verticalAlign:"middle"}}/>;
@@ -61,7 +72,6 @@ function StaffReportsDashboard({session,showToast}) {
   const [filterYear,setFilterYear]=useState("");
   const [filterRisk,setFilterRisk]=useState("");
   const [selected,setSelected]=useState(null);
-  const [resending,setResending]=useState(null);
   const [tileFilter,setTileFilter]=useState(null);
 
   const currentYear=new Date().getFullYear();
@@ -76,29 +86,14 @@ function StaffReportsDashboard({session,showToast}) {
         headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
         body:JSON.stringify({mode:"get_reports",filterYear:filterYear||undefined}),
       });
-      const data=await res.json();
-      setReports(data.reports||[]);
+      const data=await res.json().catch(()=>({}));
+      if(!res.ok){setReports([]);showToast(data.error==="FORBIDDEN"?"Reports are limited to staff accounts.":"Could not load reports","error");return;}
+      setReports(Array.isArray(data.reports)?data.reports:[]);
     } catch{showToast("Could not load reports","error");}
     finally{setLoading(false);}
   };
 
   useEffect(()=>{load();},[]);
-
-  const resendEmail=async(report,type,email)=>{
-    if(!email){showToast("No email address on file for this party","error");return;}
-    setResending(`${report.id}-${type}`);
-    try {
-      const res=await fetch("/api/analyze",{
-        method:"POST",
-        headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
-        body:JSON.stringify({mode:"resend_email",reportId:report.id,recipientType:type,recipientEmail:email}),
-      });
-      const data=await res.json();
-      if(data.success)showToast(`Email resent to ${email}`);
-      else showToast(data.error||"Resend failed","error");
-    } catch{showToast("Network error","error");}
-    finally{setResending(null);}
-  };
 
   const riskColor=r=>r==="High"?C.red:r==="Moderate"?C.gold:C.green;
   const gradeColor=g=>g==="A"?C.green:g==="B"?C.gold:g==="C"?"#e67e22":C.red;
@@ -106,8 +101,9 @@ function StaffReportsDashboard({session,showToast}) {
   const locMatch=(r,q)=>{
     if(!q)return true;
     const loc=formatCityState(r).toLowerCase();
-    const date=r.created_at?fmt(r.created_at).toLowerCase():"";
-    const year=String(r.report_year||(r.created_at?new Date(r.created_at).getFullYear():""));
+    const when=rowWhen(r);
+    const date=when?fmt(when).toLowerCase():"";
+    const year=String(rowYear(r)||(when?new Date(when).getFullYear():""));
     return loc.includes(q)||date.includes(q)||year.includes(q);
   };
   const q=(search||"").toLowerCase().trim();
@@ -116,11 +112,11 @@ function StaffReportsDashboard({session,showToast}) {
     tileFilter==="high" ? searched.filter(r=>r.fraud_risk==="High")
     : tileFilter==="buyer" ? searched.filter(r=>r.balance_score&&r.balance_score<35)
     : tileFilter==="seller" ? searched.filter(r=>r.balance_score!==undefined&&r.balance_score>65)
-    : tileFilter==="analyzing" ? searched.filter(r=>r.status!=="complete")
+    : tileFilter==="analyzing" ? searched.filter(inReview)
     : searched;
 
   if(selected){
-    const a=selected.analysis_data||{};
+    const a=rowAnalysis(selected);
     return (
       <div style={{maxWidth:960,margin:"0 auto"}}>
         <button onClick={()=>setSelected(null)} style={{background:"none",border:"none",color:C.dim,cursor:"pointer",fontSize:14,marginBottom:20,fontFamily:"inherit"}}>← Back to Reports</button>
@@ -128,7 +124,7 @@ function StaffReportsDashboard({session,showToast}) {
           <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",gap:14}}>
             <div>
               <h2 style={{fontSize:22,fontWeight:800,color:"#fff",marginBottom:4}}>{reportLabel(selected)}</h2>
-              {locationLine(selected,selected.created_at,"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,selected.created_at,"Location withheld")}</p>}
+              {locationLine(selected,rowWhen(selected),"Location withheld")&&<p style={{color:C.dim,fontSize:12,marginTop:3}}>📍 {locationLine(selected,rowWhen(selected),"Location withheld")}</p>}
             </div>
             <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:8}}>
               {typeof (a.trustScore??selected.trust_score)==="number"&&<ScoreBadge score={a.trustScore??selected.trust_score}/>}
@@ -209,7 +205,7 @@ function StaffReportsDashboard({session,showToast}) {
           ...(reports.some(r=>present(r.fraud_risk))?[{n:reports.filter(r=>present(r.fraud_risk)==="High").length,l:"High flags",c:C.red,k:"high"}]:[]),
           {n:reports.filter(r=>r.balance_score&&r.balance_score<35).length,l:"Buyer-Biased",c:C.gold,k:"buyer"},
           {n:reports.filter(r=>r.balance_score!==undefined&&r.balance_score>65).length,l:"Seller-Biased",c:C.purple,k:"seller"},
-          {n:reports.filter(r=>r.status!=="complete").length,l:"Analyzing",c:C.blue,k:"analyzing"},
+          {n:reports.filter(inReview).length,l:"In review",c:C.blue,k:"analyzing"},
         ].map(s=>{
           const active=tileFilter===s.k;
           const ac=s.c||C.gold;
@@ -229,7 +225,7 @@ function StaffReportsDashboard({session,showToast}) {
       </div>
 
       {tileFilter&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,fontSize:12,color:C.dim}}>
-        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="high"?"High Risk":tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"Analyzing"}</b></span>
+        <span>Showing {displayedReports.length} of {reports.length} · filtered by <b style={{color:C.text}}>{tileFilter==="high"?"High Risk":tileFilter==="buyer"?"Buyer-Biased":tileFilter==="seller"?"Seller-Biased":"In review"}</b></span>
         <button onClick={()=>setTileFilter(null)} style={{background:"none",border:`1px solid ${C.border2}`,color:C.muted,fontSize:11,cursor:"pointer",padding:"2px 10px",borderRadius:5,fontFamily:"inherit"}}>Clear ✕</button>
       </div>}
 
@@ -250,22 +246,22 @@ function StaffReportsDashboard({session,showToast}) {
       ):(
         <div style={{display:"flex",flexDirection:"column",gap:10}}>
           {displayedReports.map(r=>{
-            const a=r.analysis_data||{};
+            const a=rowAnalysis(r);
             return (
-              <div key={r.id} style={{...card,cursor:"pointer"}} onClick={()=>setSelected(r)}>
+              <div key={rowKey(r)} style={{...card,cursor:"pointer"}} onClick={()=>setSelected(r)}>
                 <div style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:4}}>
                       <span style={{fontWeight:700,fontSize:15,color:"#fff",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{reportLabel(r)}</span>
-                      {r.report_year&&<span style={{...tag(C.blue),fontSize:10}}>{r.report_year}</span>}
+                      {rowYear(r)&&<span style={{...tag(C.blue),fontSize:10}}>{rowYear(r)}</span>}
                     </div>
-                    {locationLine(r,r.created_at,"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,r.created_at,"Location withheld")}</div>}
+                    {locationLine(r,rowWhen(r),"Location withheld")&&<div style={{color:C.dim,fontSize:12}}>📍 {locationLine(r,rowWhen(r),"Location withheld")}</div>}
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
                     {typeof r.trust_score==="number"&&<ScoreBadge score={r.trust_score}/>}
                     {present(r.fraud_risk)&&<span style={tag(riskColor(present(r.fraud_risk)))}>{present(r.fraud_risk)} flag</span>}
                     {present(r.inspector_grade)&&<span style={{fontSize:16,fontFamily:"monospace",fontWeight:800,color:gradeColor(present(r.inspector_grade))}}>{present(r.inspector_grade)}</span>}
-                    <span style={{color:r.status==="complete"?C.green:C.gold,fontSize:11,fontFamily:"monospace"}}>{r.status==="complete"?"✓ Complete":"⋯ Analyzing"}</span>
+                    <span style={{color:r.review_status==="pending"?C.gold:r.review_status==="rejected"?C.red:C.green,fontSize:11,fontFamily:"monospace"}}>{r.review_status==="pending"?"⋯ In review":r.review_status==="rejected"?"✕ Rejected":"✓ Reviewed"}</span>
                   </div>
                 </div>
                 {r.balance_score!==undefined&&<div style={{marginTop:10}}><BalanceBar score={r.balance_score}/></div>}
@@ -280,24 +276,85 @@ function StaffReportsDashboard({session,showToast}) {
 }
 
 // ── YEARLY RANKINGS ──────────────────────────────────────────
-function YearlyRankings({session, reports, onRefresh}) {
-  const all = Array.isArray(reports) ? reports : [];
-  // Only completed analyses with a real trust score can be ranked.
-  const completed = all.filter(r => r.status === "complete" && r.analysis && typeof r.analysis.trustScore === "number");
+function isInspectorPublicId(v) {
+  return typeof v === "string" && /^insp_[A-Za-z0-9_-]{22}$/.test(v);
+}
 
-  // Aggregate a list of reports into per-inspector summaries, sorted best-first.
+function staffAnalysis(r) {
+  return rowAnalysis(r);
+}
+
+function staffTrust(r) {
+  const a = staffAnalysis(r);
+  if (typeof a.trustScore === "number") return a.trustScore;
+  if (typeof r.trust_score === "number") return r.trust_score;
+  return null;
+}
+
+function staffBalance(r) {
+  const a = staffAnalysis(r);
+  if (typeof a.balanceScore === "number") return a.balanceScore;
+  if (typeof r.balance_score === "number") return r.balance_score;
+  return null;
+}
+
+function staffWhen(r) {
+  return r.created_at || r.published_at || r.createdAt || null;
+}
+
+function isRankable(r) {
+  const rs = String(r.review_status || r.reviewStatus || "").toLowerCase();
+  if (rs === "pending" || rs === "rejected") return false;
+  return isInspectorPublicId(r.inspector_public_id) && typeof staffTrust(r) === "number";
+}
+
+function inspectorLabel(id) {
+  const s = String(id || "");
+  return s ? `Inspector ${s.slice(0, 13)}` : "Inspector";
+}
+
+function YearlyRankings({session, onRefresh}) {
+  const [rows,setRows]=useState([]);
+  const [loading,setLoading]=useState(true);
+
+  const load=async()=>{
+    if(!session?.token)return;
+    setLoading(true);
+    try {
+      const res=await fetch("/api/analyze",{
+        method:"POST",
+        headers:{"Content-Type":"application/json","Authorization":`Bearer ${session.token}`},
+        body:JSON.stringify({mode:"get_reports"}),
+      });
+      const data=await res.json().catch(()=>({}));
+      if(!res.ok){setRows([]);return;}
+      // Use the raw staff row: scores and inspector_public_id never pass through
+      // the main-bundle normalizer, which strips them for non-staff views.
+      setRows(Array.isArray(data.reports)?data.reports:[]);
+    } catch{setRows([]);}
+    finally{setLoading(false);}
+  };
+
+  useEffect(()=>{load();},[]);
+
+  const refresh=()=>{load();onRefresh&&onRefresh();};
+
+  const all = rows;
+  const completed = all.filter(isRankable);
+
   const aggregate = (list) => {
     const map = {};
     for (const r of list) {
-      const name = reportLabel(r);
-      const t = r.analysis.trustScore;
-      const b = r.analysis.balanceScore;
-      if (!map[name]) map[name] = { name, company: "", license: "", count: 0, sumT: 0, sumB: 0, bCount: 0, major: 0, minor: 0 };
-      const m = map[name];
+      const key = r.inspector_public_id;
+      const t = staffTrust(r);
+      const b = staffBalance(r);
+      const a = staffAnalysis(r);
+      if (!map[key]) map[key] = { id: key, name: inspectorLabel(key), count: 0, sumT: 0, sumB: 0, bCount: 0, major: 0, minor: 0 };
+      const m = map[key];
       m.count++; m.sumT += t;
       if (typeof b === "number") { m.sumB += b; m.bCount++; }
-      m.major += ((r.analysis.dealBreakers?.length) || 0) + ((r.analysis.notableIssues?.length) || 0);
-      m.minor += (r.analysis.minorObservations?.length) || 0;
+      m.major += ((a.dealBreakers?.length) || 0) + ((a.notableIssues?.length) || 0);
+      m.minor += (a.minorObservations?.length) || 0;
     }
     return Object.values(map).map(m => ({
       ...m,
@@ -314,7 +371,7 @@ function YearlyRankings({session, reports, onRefresh}) {
   const n = ranked.length;
 
   const now = new Date();
-  const thisMonth = completed.filter(r => { const d = r.createdAt ? new Date(r.createdAt) : null; return d && !isNaN(d) && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
+  const thisMonth = completed.filter(r => { const d = staffWhen(r) ? new Date(staffWhen(r)) : null; return d && !isNaN(d) && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
   const motm = aggregate(thisMonth)[0] || null;
   const monthName = now.toLocaleDateString("en-US", { month: "long", year: "numeric" });
 
@@ -323,12 +380,14 @@ function YearlyRankings({session, reports, onRefresh}) {
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20,flexWrap:"wrap",gap:12}}>
         <div>
           <h2 style={{fontSize:24,fontWeight:800,marginBottom:4,letterSpacing:"-0.02em"}}>Inspector Rankings</h2>
-          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — updates with every inspection analyzed. Inspectors compete to stay on top.</p>
+          <p style={{color:C.dim,fontSize:14}}>Live leaderboard — grouped by inspector identifier, never by name. Updates as reviews are approved.</p>
         </div>
-        {onRefresh&&<button onClick={onRefresh} style={bGhost}>↻ Refresh</button>}
+        <button onClick={refresh} style={bGhost}>↻ Refresh</button>
       </div>
 
-      {/* Inspector of the Month */}
+      {loading?(
+        <div style={{textAlign:"center",padding:"60px 0"}}><Spinner lg/><p style={{color:C.dim,marginTop:16,fontSize:14}}>Loading rankings...</p></div>
+      ):(<>
       <div style={{...card,marginBottom:20,borderColor:`${C.gold}55`,background:"linear-gradient(135deg,rgba(200,168,75,0.10),rgba(200,168,75,0.02))"}}>
         <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
           <span style={{fontSize:18}}>🏆</span>
@@ -346,15 +405,15 @@ function YearlyRankings({session, reports, onRefresh}) {
             </div>
           </div>
         ):(
-          <p style={{color:C.dim,fontSize:13}}>No inspections analyzed yet this month — be the first to claim the spot.</p>
+          <p style={{color:C.dim,fontSize:13}}>No reviewed inspections with an inspector identifier this month.</p>
         )}
       </div>
 
       {n===0?(
         <div style={{textAlign:"center",padding:"60px 0",border:`1px dashed ${C.border}`,borderRadius:12}}>
           <div style={{fontSize:48,marginBottom:14}}>📊</div>
-          <p style={{color:C.dim,marginBottom:6}}>No completed inspections to rank yet.</p>
-          <p style={{color:"#444",fontSize:13}}>Rankings build automatically as inspections are analyzed.</p>
+          <p style={{color:C.dim,marginBottom:6}}>No inspectors to rank yet.</p>
+          <p style={{color:"#444",fontSize:13}}>Rankings appear once approved reports include an inspector identifier.</p>
         </div>
       ):(
         <>
@@ -362,7 +421,7 @@ function YearlyRankings({session, reports, onRefresh}) {
             {[
               {n:n,l:"Inspectors Ranked"},
               {n:completed.length,l:"Total Inspections"},
-              {n:ranked[0]?.name?.split(" ")[0]||"—",l:"Top Inspector",c:C.gold},
+              {n:ranked[0]?.name||"—",l:"Top Inspector",c:C.gold},
               {n:ranked[0]?.avgTrust||"—",l:"Top Score",c:C.green},
             ].map(s=>(
               <div key={s.l} style={{...cardSm,textAlign:"center"}}>
@@ -377,13 +436,13 @@ function YearlyRankings({session, reports, onRefresh}) {
               const percentile=n>1?Math.round(((n-rank)/(n-1))*100):100;
               const grade=gradeFromTrust(d.avgTrust);
               return (
-              <div key={d.name} style={{...card,borderColor:rank<=3?`${C.gold}40`:C.border}}>
+              <div key={d.id} style={{...card,borderColor:rank<=3?`${C.gold}40`:C.border}}>
                 <div style={{display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
                   <div style={{fontSize:28,fontFamily:"monospace",fontWeight:800,color:rank<=3?C.gold:C.dim,minWidth:40}}>
                     {medal(rank)||`#${rank}`}
                   </div>
                   <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontWeight:700,fontSize:16,color:"#fff",marginBottom:2}}>{d.name}</div>
+                    <div style={{fontWeight:700,fontSize:16,color:"#fff",marginBottom:2,fontFamily:"monospace"}}>{d.name}</div>
                     <div style={{color:C.dim,fontSize:12}}>{d.count} inspection{d.count!==1?"s":""}</div>
                   </div>
                   <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
@@ -421,6 +480,7 @@ function YearlyRankings({session, reports, onRefresh}) {
           </div>
         </>
       )}
+      </>)}
     </div>
   );
 }
@@ -428,7 +488,8 @@ function YearlyRankings({session, reports, onRefresh}) {
 
 export default function StaffViews({view,session,showToast,reports,onRefresh,onChanged}){
   if(view==="reports")return <StaffReportsDashboard session={session} showToast={showToast}/>;
-  if(view==="rankings")return <YearlyRankings session={session} reports={reports} onRefresh={onRefresh}/>;
+  if(view==="rankings")return <YearlyRankings session={session} onRefresh={onRefresh}/>;
+  if(view==="review")return <StaffReviewQueue session={session} showToast={showToast} onChanged={onChanged}/>;
   if(view==="disputes")return <DisputesQueue session={session} showToast={showToast} onChanged={onChanged}/>;
   return null;
 }
