@@ -1,5 +1,8 @@
 // Privacy-safe KPI event tracker.
-// Fire-and-forget: callers must not await, and a failure must never fail the request.
+// Not fire-and-forget: track() returns a promise that callers await before responding. The write is handed to
+// waitUntil from @vercel/functions when that package is available (keeps the invocation alive after the
+// response); otherwise the caller waits for the write, bounded by a short timeout (EVENTS_TRACK_TIMEOUT_MS,
+// default 1500 ms). track() never rejects and never throws, so it can never break the response.
 // Never persist emails, names, IPs, addresses, or any other PII.
 
 const { safeLog } = require("./privacy/log");
@@ -134,15 +137,120 @@ async function writeEvent(eventType, { userId, role, props } = {}) {
   }
 }
 
-function track(eventType, payload = {}) {
-  const p = Promise.resolve()
-    .then(() => writeEvent(eventType, payload))
-    .catch(() => {
-      safeLog("error", "event track failed", { eventType: EVENT_TYPES.has(eventType) ? eventType : "unknown" });
-    });
+function loadWaitUntil() {
+  try {
+    const mod = require("@vercel/functions");
+    return mod && typeof mod.waitUntil === "function" ? mod.waitUntil : null;
+  } catch (_) { return null; }
+}
+
+function trackTimeoutMs() {
+  const n = Number(process.env.EVENTS_TRACK_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 10000) : 1500;
+}
+
+// Returns a promise that always resolves. Await it before sending the response.
+async function track(eventType, payload = {}) {
+  let p;
+  try {
+    p = Promise.resolve()
+      .then(() => writeEvent(eventType, payload))
+      .catch(() => {
+        safeLog("error", "event track failed", { eventType: EVENT_TYPES.has(eventType) ? eventType : "unknown" });
+      });
+  } catch (_) { return; }
   pending.add(p);
   p.finally(() => pending.delete(p));
-  return p;
+
+  const waitUntil = loadWaitUntil();
+  if (waitUntil) {
+    try { waitUntil(p); return; } catch (_) { /* fall through to bounded await */ }
+  }
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, trackTimeoutMs()); if (timer.unref) timer.unref(); });
+  try { await Promise.race([p, timeout]); } catch (_) {} finally { clearTimeout(timer); }
+}
+
+const USER_REF_ONLY_RE = /^usr_[A-Za-z0-9_-]{22}$/;
+
+// Deletion-request support (for scripts/process-deletion-request.js on privacy-policy-backend / PR #7).
+// Deletes every events row whose user_ref equals the given usr_ pseudonym. Accepts ONLY a usr_ ref, never a
+// raw auth uuid, email or name, so callers must compute userRef(userId) first. Returns { ok, deleted } where
+// deleted is the number of rows removed (null when unknown). Never throws. Dry-run callers should count with
+// countEventsForUserRef instead.
+async function deleteEventsForUserRef(userRef) {
+  if (typeof userRef !== "string" || !USER_REF_ONLY_RE.test(userRef)) return { ok: false, deleted: 0, error: "INVALID_USER_REF" };
+  const SB = process.env.SUPABASE_URL;
+  const SK = process.env.SUPABASE_SERVICE_KEY;
+  if (!SB || !SK) return { ok: false, deleted: 0, error: "SUPABASE_NOT_CONFIGURED" };
+  try {
+    const r = await fetch(`${SB}/rest/v1/events?user_ref=eq.${encodeURIComponent(userRef)}`, {
+      method: "DELETE",
+      headers: { apikey: SK, Authorization: `Bearer ${SK}`, Prefer: "return=representation" },
+    });
+    if (!r.ok) {
+      safeLog("error", "events delete failed", { status: r.status });
+      return { ok: false, deleted: 0, error: `EVENTS_DELETE_FAILED_${r.status}` };
+    }
+    const body = await r.json().catch(() => null);
+    return { ok: true, deleted: Array.isArray(body) ? body.length : null };
+  } catch (_) {
+    safeLog("error", "events delete failed", { status: 0 });
+    return { ok: false, deleted: 0, error: "EVENTS_DELETE_FAILED" };
+  }
+}
+
+// Count (no writes) the events rows for a usr_ pseudonym, for deletion-request dry runs.
+async function countEventsForUserRef(userRef) {
+  if (typeof userRef !== "string" || !USER_REF_ONLY_RE.test(userRef)) return { ok: false, count: 0, error: "INVALID_USER_REF" };
+  const SB = process.env.SUPABASE_URL;
+  const SK = process.env.SUPABASE_SERVICE_KEY;
+  if (!SB || !SK) return { ok: false, count: 0, error: "SUPABASE_NOT_CONFIGURED" };
+  try {
+    const r = await fetch(`${SB}/rest/v1/events?user_ref=eq.${encodeURIComponent(userRef)}&select=id`, {
+      headers: { apikey: SK, Authorization: `Bearer ${SK}`, Prefer: "count=exact", Range: "0-0" },
+    });
+    if (!r.ok) return { ok: false, count: 0, error: `EVENTS_COUNT_FAILED_${r.status}` };
+    const cr = r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-range") || "") : "";
+    const m = String(cr).match(/\/(\d+)/);
+    const body = await r.json().catch(() => []);
+    return { ok: true, count: m ? Number(m[1]) : (Array.isArray(body) ? body.length : 0) };
+  } catch (_) { return { ok: false, count: 0, error: "EVENTS_COUNT_FAILED" }; }
+}
+
+// Retention support for events. OFF by default: nothing is deleted unless BOTH
+// EVENTS_RETENTION_PURGE_ENABLED === "true" AND EVENTS_MAX_AGE_DAYS is a positive integer.
+// No scheduled job calls this; it exists so retention can adopt it later. dryRun counts only.
+function eventsMaxAgeDays() {
+  const n = Number(process.env.EVENTS_MAX_AGE_DAYS);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+async function purgeEventsOlderThanMaxAge({ dryRun = true, now = new Date() } = {}) {
+  const days = eventsMaxAgeDays();
+  if (days == null) return { ok: true, enabled: false, purged: 0, reason: "EVENTS_MAX_AGE_DAYS_UNSET" };
+  const cutoff = new Date(now.getTime() - days * 864e5).toISOString();
+  const SB = process.env.SUPABASE_URL;
+  const SK = process.env.SUPABASE_SERVICE_KEY;
+  if (!SB || !SK) return { ok: false, enabled: false, purged: 0, reason: "SUPABASE_NOT_CONFIGURED" };
+  const enabled = process.env.EVENTS_RETENTION_PURGE_ENABLED === "true";
+  try {
+    if (dryRun || !enabled) {
+      const r = await fetch(`${SB}/rest/v1/events?created_at=lt.${encodeURIComponent(cutoff)}&select=id`, {
+        headers: { apikey: SK, Authorization: `Bearer ${SK}`, Prefer: "count=exact", Range: "0-0" },
+      });
+      if (!r.ok) return { ok: false, enabled, purged: 0, cutoff, reason: `EVENTS_COUNT_FAILED_${r.status}` };
+      const cr = r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-range") || "") : "";
+      const m = String(cr).match(/\/(\d+)/);
+      return { ok: true, enabled, dryRun: true, cutoff, would_purge: m ? Number(m[1]) : 0, purged: 0 };
+    }
+    const r = await fetch(`${SB}/rest/v1/events?created_at=lt.${encodeURIComponent(cutoff)}`, {
+      method: "DELETE",
+      headers: { apikey: SK, Authorization: `Bearer ${SK}`, Prefer: "return=representation" },
+    });
+    if (!r.ok) return { ok: false, enabled, purged: 0, cutoff, reason: `EVENTS_DELETE_FAILED_${r.status}` };
+    const body = await r.json().catch(() => null);
+    return { ok: true, enabled, dryRun: false, cutoff, purged: Array.isArray(body) ? body.length : null };
+  } catch (_) { return { ok: false, enabled, purged: 0, reason: "EVENTS_RETENTION_FAILED" }; }
 }
 
 async function flushEvents() {
@@ -152,6 +260,10 @@ async function flushEvents() {
 module.exports = {
   track,
   flushEvents,
+  deleteEventsForUserRef,
+  countEventsForUserRef,
+  purgeEventsOlderThanMaxAge,
+  eventsMaxAgeDays,
   sanitizeProps,
   sanitizeUserId,
   userRef,

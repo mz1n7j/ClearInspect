@@ -19,7 +19,7 @@ module.exports = async function handler(req, res) {
       action === "cancel" ? "subscription_canceled" :
       action === "confirm_signup" ? "checkout_completed" :
       "checkout_started";
-    track(billingEvent, { props: { source: action } });
+    await track(billingEvent, { props: { source: action } });
     return sendFreeBeta(res);
   }
 

@@ -76,8 +76,9 @@ module.exports = async function handler(req, res) {
           body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.1" }),
         });
       } catch (_) {}
-      track("signup_completed", { userId, role: safeRole });
-      track("terms_accepted", { userId, role: safeRole, props: { terms_version: "1.1", source: "signup" } });
+      // KPI events: awaited (bounded), never throws.
+      await track("signup_completed", { userId, role: safeRole });
+      await track("terms_accepted", { userId, role: safeRole, props: { terms_version: "1.1", source: "signup" } });
       return res.status(200).json({ success: true });
     }
     if (action === "signin") {
@@ -129,7 +130,7 @@ module.exports = async function handler(req, res) {
         body: JSON.stringify({ terms_accepted_at: new Date().toISOString(), terms_version: "1.1" }),
       });
       if (!up.ok) { console.error(`accept_terms PATCH ${up.status}: ${await up.text()}`); return res.status(500).json({ error: "Could not record acceptance. Please try again." }); }
-      track("terms_accepted", { userId: u.id, props: { terms_version: "1.1", source: "accept_terms" } });
+      await track("terms_accepted", { userId: u.id, props: { terms_version: "1.1", source: "accept_terms" } });
       return res.status(200).json({ success: true });
     }
     if (action === "request_password_reset") {

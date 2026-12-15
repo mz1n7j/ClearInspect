@@ -2,9 +2,10 @@
 -- Pseudonymous refs (usr_..., and rpt_... report public ids in props), roles, and allowlisted non-PII props only.
 -- Never emails, names, IPs, addresses, license numbers, or raw auth uuids.
 -- Number 0002 is free on main (0001, 0003, 0004, 0005, 0007 exist); 0003 notes "0002 if present".
+-- Rerunnable: table and indexes use IF NOT EXISTS, so re-running on a database that already has them is a no-op.
 -- Written by the service role via server/events.js. anon/authenticated have no access.
 
-create table public.events (
+create table if not exists public.events (
   id uuid primary key default gen_random_uuid(),
   event_type text not null check (event_type in (
     'signup_completed',
@@ -24,8 +25,8 @@ create table public.events (
   created_at timestamptz not null default now()
 );
 
-create index events_type_created_at_idx on public.events (event_type, created_at);
-create index events_signup_role_created_at_idx on public.events (role, created_at)
+create index if not exists events_type_created_at_idx on public.events (event_type, created_at);
+create index if not exists events_signup_role_created_at_idx on public.events (role, created_at)
   where event_type = 'signup_completed';
 
 alter table public.events enable row level security;
