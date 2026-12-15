@@ -20,7 +20,9 @@ test("report serializer drops every non-allowlisted field", () => {
   const row = { id: "1", public_id: "rpt_x", state: "TX", trust_score: 80, buyer_email: "x@example.test", property_address: "1 A St",
     report_text_excerpt: "raw", submitted_by: "uuid", analysis_data: {}, report_photos: [] };
   const out = toPublicReport(row);
-  assert.deepStrictEqual(Object.keys(out).sort(), ["public_id", "state", "trust_score"]);
+  // Legal ruling: trust_score is staff-only, so the subscriber serializer drops it (staff keeps it).
+  assert.deepStrictEqual(Object.keys(out).sort(), ["public_id", "state"]);
+  assert.strictEqual(toPublicReport(row, { staff: true }).trust_score, 80);
   for (const k of Object.keys(out)) assert.ok(PUBLIC_REPORT_FIELDS.includes(k));
 });
 
@@ -28,7 +30,8 @@ test("inspector serializer hides contact fields; analysis hides party emails", (
   const i = toPublicInspector({ public_id: "insp_x", license_no: "123", display_name: "Sample Inspector A", company_name: "c", city: "c", email: "a@example.test", phone: "5550100", bio: "b", stripe_session_id: "cs_1", avg_grade: "B", avg_trust_score: 91, report_count: 4 });
   assert.strictEqual(i, null);
   const a = toPublicAnalysis({ trustScore: 70, emailBuyer: "text", emailSeller: "t", emailRealtor: "t" });
-  assert.deepStrictEqual(Object.keys(a), ["trustScore"]);
+  assert.deepStrictEqual(Object.keys(a), []);
+  assert.deepStrictEqual(Object.keys(toPublicAnalysis({ trustScore: 70 }, { staff: true })), ["trustScore"]);
   assert.deepStrictEqual(scanDeep({ a }), []);
 });
 
@@ -87,7 +90,9 @@ test("toLegacyReportView drops forbidden keys and coarsens address", () => {
   // Fail closed: no city/ZIP3 without k>=10 and population > 20,000.
   assert.ok(!("city" in out) && !("zip3" in out));
   assert.strictEqual(out.inspection_year, 2026);
-  assert.strictEqual(out.trust_score, 91);
+  // Legal ruling: 0-100 sub-scores are staff-only; non-staff legacy view omits them, staff view keeps them.
+  assert.ok(!("trust_score" in out));
+  assert.strictEqual(toLegacyReportView(row, { staff: true }).trust_score, 91);
   assert.strictEqual(out.year_built_decade, "1990s");
   assert.ok(!("inspector_public_id" in out));
   assert.ok(!("year_built" in out));

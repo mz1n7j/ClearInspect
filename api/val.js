@@ -86,7 +86,10 @@ function noStorePrivate(res) {
   res.setHeader("Pragma", "no-cache");
   res.setHeader("X-Content-Type-Options", "nosniff");
 }
-const send = (res, status, body) => res.status(status).json(body);
+// Legal ruling: per-report 0-100 sub-scores are staff-only. Every VAL JSON response (consumer and staff ops alike;
+// no VAL action needs scores) has any score key removed at any depth before it leaves the server. Fail closed.
+const { stripScoreFields } = require("../server/privacy/allowlist");
+const send = (res, status, body) => res.status(status).json(body && typeof body === "object" ? stripScoreFields(body) : body);
 const err = (res, status, code) => send(res, status, { error: code, code });
 const unavailable = (res) => err(res, 403, "VAL_UNAVAILABLE");
 
