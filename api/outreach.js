@@ -2,7 +2,11 @@ const { noStore } = require("../server/http");
 // /api/outreach — ADMIN ONLY. Sends role-targeted invitation / feedback emails via Resend.
 // Each recipient gets their own private email (no shared To/CC), so addresses are never exposed.
 // Body: { emails: string[], subject, bodyText, audience, replyTo?, senderName? }
+// CAN-SPAM: every email carries a per-recipient unsubscribe link + List-Unsubscribe (RFC 8058 one-click) headers; recipients on the
+// email_suppressions list are skipped (only their blind index is stored). Merge tag {{UNSUBSCRIBE_URL}} works in subject, body (html + text).
+// Admin suppression management: { action: "suppress_add" | "suppress_remove", email, reason?: "bounce"|"complaint", confirmResubscribe?: true }.
 const { getBearer, getRole, isAdminRole } = require("../server/authz");
+const { UNSUB_TAG, makeToken, unsubscribeUrl, emailBidx, addSuppression, findSuppressed, getSuppressionSource, removeSuppression } = require("../server/unsubscribe");
 
 module.exports = async function handler(req, res) {
   noStore(res);
@@ -31,14 +35,47 @@ module.exports = async function handler(req, res) {
   // Admin only (DB-verified role): otherwise any account could send mail from our domain.
   if (!isAdminRole(await getRole(SB, SK, userId))) return res.status(403).json({ error: "Admin access required.", code: "FORBIDDEN" });
 
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  // Admin: add / remove a suppression by email. Only the blind index is stored; the response never echoes the address.
+  const act = req.body && req.body.action;
+  if (act === "suppress_add" || act === "suppress_remove") {
+    const em = String(req.body.email || "").trim().toLowerCase();
+    if (!EMAIL_RE.test(em)) return res.status(400).json({ error: "A valid email is required." });
+    try {
+      const bidx = emailBidx(em);
+      if (act === "suppress_add") {
+        const reason = req.body.reason;
+        const source = reason === "bounce" ? "bounce" : reason === "complaint" ? "complaint" : "admin";
+        await addSuppression(SB, SK, bidx, source);
+        return res.status(200).json({ ok: true, action: act });
+      }
+      // Recipient-initiated opt-outs are only lifted with an explicit confirmation (e.g. they asked to re-subscribe).
+      const src = await getSuppressionSource(SB, SK, bidx);
+      if ((src === "one_click" || src === "link") && req.body.confirmResubscribe !== true)
+        return res.status(409).json({ error: "This address opted out itself. Pass confirmResubscribe: true only if the recipient asked to be re-added.", code: "RECIPIENT_OPT_OUT" });
+      if (src) await removeSuppression(SB, SK, bidx);
+      return res.status(200).json({ ok: true, action: act });
+    } catch (e) { console.error("outreach suppression error"); return res.status(500).json({ error: "Could not update the suppression list." }); }
+  }
+
   const { emails, subject, bodyText, replyTo, senderName } = req.body || {};
   if (!subject || !bodyText) return res.status(400).json({ error: "Subject and message are required." });
 
-  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const list = Array.isArray(emails) ? emails : [];
   const clean = [...new Set(list.map(e => String(e || "").trim().toLowerCase()).filter(e => EMAIL_RE.test(e)))];
   if (!clean.length) return res.status(400).json({ error: "No valid email addresses to send to." });
   if (clean.length > 10) return res.status(400).json({ error: "Please send to 10 or fewer addresses per batch." });
+
+  // CAN-SPAM suppression check (fail closed): any error here means NOTHING is sent.
+  let recipients, skipped;
+  try {
+    const bidxOf = new Map(clean.map(e => [e, emailBidx(e)]));
+    const suppressed = await findSuppressed(SB, SK, [...bidxOf.values()]);
+    recipients = clean.filter(e => !suppressed.has(bidxOf.get(e))).map(e => ({ email: e, bidx: bidxOf.get(e) }));
+    skipped = clean.length - recipients.length;
+  } catch (e) { console.error("outreach suppression check failed"); return res.status(503).json({ error: "Could not verify the unsubscribe list, so nothing was sent. Try again shortly.", code: "SUPPRESSION_CHECK_FAILED" }); }
+  if (!recipients.length) return res.status(200).json({ sent: 0, failed: 0, skipped, total: clean.length });
 
   const safe = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const paras = String(bodyText).split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
@@ -46,7 +83,12 @@ module.exports = async function handler(req, res) {
   const fromName = safe(senderName || "InspectorTrust");
   const replyAddr = (replyTo && EMAIL_RE.test(String(replyTo).trim())) ? String(replyTo).trim() : userEmail;
 
-  const html = `<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#1a1a1a;">
+  const hasTag = String(bodyText).includes(UNSUB_TAG);
+  const POSTAL = process.env.OUTREACH_POSTAL_ADDRESS || "[POSTAL ADDRESS REQUIRED BY CAN-SPAM: add the company's physical mailing address here before sending]";
+  const footerHtml = (hasTag ? "" : `<p style="margin:12px 0 0;color:#999;font-size:12px;line-height:1.5;">Don't want these emails? <a href="${UNSUB_TAG}" style="color:#999;">Unsubscribe</a>.</p>`)
+    + `<p style="margin:6px 0 0;color:#999;font-size:12px;line-height:1.5;">${safe(POSTAL)}</p>`;
+  const footerText = (hasTag ? "" : `\n\nTo unsubscribe: ${UNSUB_TAG}`) + `\n${POSTAL}`;
+  const htmlTpl = `<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#1a1a1a;">
     <div style="margin-bottom:18px;"><img src="${safe(SITE_URL)}/inspectortrust-logo.png" alt="InspectorTrust" width="120" style="display:block;border:0;outline:none;"></div>
     ${bodyHtml}
     <div style="text-align:center;margin:26px 0;">
@@ -54,14 +96,25 @@ module.exports = async function handler(req, res) {
     </div>
     <p style="margin:0 0 4px;color:#333;font-size:15px;">&mdash; ${fromName}</p>
     <p style="margin:0;color:#999;font-size:12px;line-height:1.5;">You can reply directly to this email with any thoughts &mdash; I read every one. If this isn't relevant to you, no need to do anything.</p>
+    ${footerHtml}
   </div>`;
-  const text = `${paras.join("\n\n")}\n\nTake a look: ${SITE_URL}\n\n— ${senderName || "InspectorTrust"}\nReply to this email with any thoughts.`;
+  const textTpl = `${paras.join("\n\n")}\n\nTake a look: ${SITE_URL}\n\n— ${senderName || "InspectorTrust"}\nReply to this email with any thoughts.${footerText}`;
 
-  const sendOne = async (to) => {
+  // One email per recipient, each with its own unsubscribe link (the address itself never appears in the URL).
+  const sendOne = async ({ email: to, bidx }) => {
+    const url = unsubscribeUrl(makeToken(bidx));
+    const fill = (tpl, asHtml) => tpl.split(UNSUB_TAG).join(asHtml ? `<a href="${url}">${url}</a>` : url);
+    // The footer's own <a href="{{tag}}"> is filled first; any other tag occurrence in the (escaped) body is linkified.
+    const html = fill(htmlTpl.split(`href="${UNSUB_TAG}"`).join(`href="${url}"`), true);
+    const text = fill(textTpl, false);
+    const subj = String(subject).split(UNSUB_TAG).join(url);
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${RESEND_API_KEY}` },
-      body: JSON.stringify({ from: EMAIL_FROM, to, subject: String(subject), html, text, reply_to: replyAddr }),
+      body: JSON.stringify({
+        from: EMAIL_FROM, to, subject: subj, html, text, reply_to: replyAddr,
+        headers: { "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+      }),
     });
     if (!r.ok) { const t = await r.text(); throw new Error(`${r.status} ${t.slice(0, 140)}`); }
     return to;
@@ -70,9 +123,9 @@ module.exports = async function handler(req, res) {
   // Send in small concurrent chunks with a short gap to stay friendly with rate limits.
   const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
   const sent = [], failed = [];
-  for (const group of chunk(clean, 5)) {
+  for (const group of chunk(recipients, 5)) {
     const rs = await Promise.allSettled(group.map(sendOne));
-    rs.forEach((r, i) => { if (r.status === "fulfilled") sent.push(group[i]); else failed.push(`${group[i]}: ${r.reason?.message || "failed"}`); });
+    rs.forEach((r, i) => { if (r.status === "fulfilled") sent.push(group[i].email); else failed.push(`${group[i].email}: ${r.reason?.message || "failed"}`); });
     await new Promise(r => setTimeout(r, 300));
   }
 
@@ -88,5 +141,5 @@ module.exports = async function handler(req, res) {
   } catch (e) { console.error("outreach metric error:", e.message); }
 
   if (failed.length) console.error("outreach failures:", failed.length);
-  return res.status(200).json({ sent: sent.length, failed: failed.length, total: clean.length });
+  return res.status(200).json({ sent: sent.length, failed: failed.length, skipped, total: clean.length });
 };
