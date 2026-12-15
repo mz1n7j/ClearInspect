@@ -98,3 +98,40 @@ keeps the previous ciphertext (`old_pii_enc`) and other vault keys survive the r
 
 scripts/process-deletion-request.js exits with code 5 when a report was skipped because its analysis_archive_enc is unreadable
 (counted as reports_skipped_unreadable_archive), so the skip cannot go unnoticed.
+
+
+## Archive retention (Legal items 3 and 4)
+Migration 0013 (NOT applied) adds `analysis_archive_enc`, `analysis_archived_at` (set by the migrate step in the same PATCH that
+writes the archive) and `analysis_archive_handled_at` (set by the deletion script when it re-redacts the archive). All three are
+removed from every view and listed in the forbidden-key lists.
+
+**Deletion requests (Legal item 3).** `scripts/process-deletion-request.js` handles the archive in the same run and the same PATCH as
+`analysis_enc`: decrypt (audited), redact with the removed values, re-encrypt, and set `analysis_archive_handled_at`. A legal-hold
+report is skipped, and an unreadable vault, analysis or archive leaves the report untouched. On `--execute` each of those skips of a
+report that has an archive writes a `deletion_request_archive_deferred` audit row. Every run checks those rows: if an archive is
+still unhandled more than 45 days after its first deferral, it is counted as `archives_overdue` and the run exits 6 (or -1 / exit 6
+if the check itself fails).
+
+Exit codes of the deletion script: 5 = a report was skipped because its archive is unreadable (takes precedence over 4 and 3); the
+skipped pseudonymous `rpt_` ids are listed in `skipped_unreadable_archive_report_ids`. 4 = failures, 3 = audit failures, 6 = overdue
+archives. An unreadable archive is counted only in `reports_skipped_unreadable_archive`, not in `reports_skipped_undecryptable`.
+
+**Decrypt access (Legal item 4).** Every decrypt of a stored `analysis_archive_enc` goes through
+`server/privacy/archiveAccess.js` `decryptArchiveAudited()`. It requires a reason, and writes one `analysis_archive_decrypt`
+audit row per report BEFORE decrypting (target = report, `meta.operator`, `meta.reason_code`, `meta.kind = analysis_archive`).
+If the audit row cannot be written, nothing is decrypted (fail closed; counted as `failed_archive_audit` / `archive_audit_failures`).
+Paths:
+- migrate: reading an existing archive (resume check) and the verify read-back after writing it;
+- approve: the check that analysis_data equals the redacted archive;
+- deletion: decrypting the archive to re-redact it (reason = ticket code, or `dry_run`).
+All three are staff-run scripts and require `--operator <label>`; migrate and approve also require `--reason <code>`. Labels are
+`[A-Za-z0-9._-]{1,64}`: no `@`, so email addresses are rejected. Dry runs are audited too, because a dry run decrypts.
+There is no HTTP/API path that decrypts the archive. The helper also supports an API caller, which must have role `admin` or
+`dispute_analyst` and give a reason, so any future endpoint can use it.
+**Who can read the archive today:** access is limited only by who holds the KEK (`PII_KEK_B64`) and the Supabase service key. Anyone
+with both can decrypt `analysis_archive_enc` outside these scripts without an audit row. The audit trail covers the scripts only;
+restricting and rotating those secrets is the real access control.
+
+**Planned follow-up (Legal items 1 and 2, out of scope here):** a purge job that deletes `analysis_archive_enc` (and its timestamps)
+2 years after `analysis_archived_at`; an open dispute, takedown, correction or legal hold pauses the purge until 90 days after it
+closes.

@@ -305,7 +305,7 @@ const withArchive = (db, i) => { const r = db.inspection_reports[i]; r.analysis_
 
 test("archive: the legacy raw-data archive is re-redacted with the removed values (and stays readable under its own AAD)", async () => {
   const db = makeDb(); const r1 = withArchive(db, 0); const enc0 = r1.analysis_enc;
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0009", "--execute"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0009", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.failures, 0);
   assert.notStrictEqual(r1.analysis_enc, enc0, "analysis_enc is still handled as before");
   const a = JSON.parse(decryptField(r1.analysis_archive_enc, aadArc(r1.id)));
@@ -319,15 +319,15 @@ test("archive: an unreadable archive makes the report be skipped untouched (fail
   const db = makeDb(); const r1 = withArchive(db, 0); const r2 = withArchive(db, 1);
   r1.analysis_archive_enc = encryptField(JSON.stringify(archiveOf()), aadArc("99999999-0000-4000-8000-000000000009")); // wrong AAD
   const before1 = clone(r1), before2 = clone(r2);
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0010", "--execute"]);
-  assert.ok(S.reports_skipped_undecryptable >= 1);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0010", "--execute", "--operator", "ops.bot"]);
+  assert.ok(S.reports_skipped_unreadable_archive >= 1); assert.strictEqual(S.reports_skipped_undecryptable, 0, "unreadable archive not double-counted"); assert.deepStrictEqual(S.skipped_unreadable_archive_report_ids, [r1.public_id].filter(Boolean));
   assert.deepStrictEqual(r1, before1, "report with unreadable archive is left byte-for-byte");
   assert.deepStrictEqual(r2, before2, "legal hold: archive untouched");
 });
 
 test("archive: if migration 0013 is not applied (column missing) deletion still works", async () => {
   const db = makeDb(); db.noArchiveCol = true;
-  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0011", "--execute"]);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0011", "--execute", "--operator", "ops.bot"]);
   assert.strictEqual(S.failures, 0); assert.strictEqual(S.reports_deidentified, 2);
 });
 
@@ -337,9 +337,83 @@ test("archive: an unreadable archive makes the CLI exit non-zero (5), in dry run
   const cli = async (db, args) => { installFetch(db); process.exitCode = 0; const log = console.log; console.log = () => {}; try { await main(args); } finally { console.log = log; } const c = process.exitCode; process.exitCode = saved; return c; };
   const bad = makeDb(); const r1 = withArchive(bad, 0);
   r1.analysis_archive_enc = encryptField(JSON.stringify(archiveOf()), aadArc("99999999-0000-4000-8000-000000000009")); // wrong AAD
-  assert.strictEqual(await cli(bad, ["--email", REQ]), 5, "dry run");
-  assert.strictEqual(await cli(bad, ["--email", REQ, "--request-ref", "DSR-2026-0012", "--execute"]), 5, "execute");
+  assert.strictEqual(await cli(bad, ["--email", REQ, "--operator", "ops.bot"]), 5, "dry run");
+  assert.strictEqual(await cli(bad, ["--email", REQ, "--request-ref", "DSR-2026-0012", "--execute", "--operator", "ops.bot"]), 5, "execute");
   const good = makeDb(); withArchive(good, 0);
-  assert.strictEqual(await cli(good, ["--email", REQ]), 0);
-  assert.strictEqual(await cli(good, ["--email", REQ, "--request-ref", "DSR-2026-0013", "--execute"]), 0);
+  assert.strictEqual(await cli(good, ["--email", REQ, "--operator", "ops.bot"]), 0);
+  assert.strictEqual(await cli(good, ["--email", REQ, "--request-ref", "DSR-2026-0013", "--execute", "--operator", "ops.bot"]), 0);
+});
+
+// ── Legal item 3 (A) and item 4 (B) for the deletion script ────────────────────────────────────────
+const decA = (db) => db.audit_log.filter((a) => a.action === "analysis_archive_decrypt");
+const deferredA = (db) => db.audit_log.filter((a) => a.action === "deletion_request_archive_deferred");
+
+test("A: deletion re-redacts the archive in the same run as analysis_enc and records analysis_archive_handled_at", async () => {
+  const db = makeDb(); const r1 = withArchive(db, 0);
+  const t0 = Date.now();
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-A1", "--execute", "--operator", "ops.bot"]);
+  assert.strictEqual(S.failures, 0);
+  assert.strictEqual(S.archives_handled, 1);
+  const ts = Date.parse(r1.analysis_archive_handled_at);
+  assert.ok(Number.isFinite(ts) && ts >= t0 - 1000, "handled timestamp recorded");
+  const patchCall = db.calls.find((c) => c.method === "PATCH" && c.path.endsWith("/inspection_reports") && c.body && "analysis_archive_enc" in c.body);
+  assert.ok(patchCall && "analysis_archive_handled_at" in patchCall.body, "handled time written with the re-encrypted archive");
+});
+
+test("B: deletion writes one archive-decrypt audit row per report, with operator and reason (ticket code), in dry run and execute", async () => {
+  for (const extra of [[], ["--request-ref", "DSR-B1", "--execute"]]) {
+    const db = makeDb(); const r1 = withArchive(db, 0);
+    await go(db, ["--email", REQ, "--operator", "ops.bot", ...extra]);
+    const a = decA(db);
+    assert.strictEqual(a.length, 1);
+    assert.strictEqual(a[0].meta.operator, "ops.bot");
+    assert.strictEqual(a[0].meta.reason_code, extra.length ? "DSR-B1" : "dry_run");
+    assert.strictEqual(a[0].target_id, r1.public_id);
+  }
+});
+
+test("B: deletion without --operator does not decrypt the archive (report skipped, nothing written); email-shaped operator rejected", async () => {
+  assert.throws(() => parseArgs(["--email", REQ, "--operator", "ops@example.test"]), (e) => e.code === "OPERATOR_INVALID");
+  assert.throws(() => parseArgs(["--email", REQ, "--operator", "--execute"]), (e) => e.code === "MISSING_VALUE_FOR_OPERATOR");
+  const db = makeDb(); const r1 = withArchive(db, 0); const before = clone(r1);
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-B2", "--execute"]);
+  assert.ok(S.archive_audit_failures >= 1); assert.ok(S.failures >= 1);
+  assert.deepStrictEqual(r1, before);
+  assert.strictEqual(decA(db).length, 0);
+});
+
+test("A: legal hold defers archive handling (execute records a deferral); overdue (>45 days, still unhandled) is counted and exits 6", async () => {
+  const { main } = require("../scripts/process-deletion-request");
+  const db = makeDb(); const held = withArchive(db, 1); const heldBefore = held.analysis_archive_enc;
+  await go(db, ["--email", REQ, "--request-ref", "DSR-H1", "--execute", "--operator", "ops.bot"]);
+  assert.strictEqual(held.analysis_archive_enc, heldBefore);
+  assert.ok(deferredA(db).some((a) => a.target_id === held.public_id && a.meta.reason_code === "legal_hold"));
+  assert.strictEqual(db.audit_log.filter((a) => a.action === "deletion_request_archive_deferred").length >= 1, true);
+  // fresh deferral: not overdue
+  const r1 = await go(db, ["--email", REQ, "--operator", "ops.bot"]);
+  assert.strictEqual(r1.S.archives_overdue, 0);
+  // age the deferral by 46 days
+  for (const a of deferredA(db)) a.at = new Date(Date.now() - 46 * 864e5).toISOString();
+  const r2 = await go(db, ["--email", REQ, "--operator", "ops.bot"]);
+  assert.strictEqual(r2.S.archives_overdue, 1);
+  const saved = process.exitCode; installFetch(db); process.exitCode = 0;
+  const log = console.log; console.log = () => {}; try { await main(["--email", REQ, "--operator", "ops.bot"]); } finally { console.log = log; }
+  assert.strictEqual(process.exitCode, 6); process.exitCode = saved;
+});
+
+test("low: exit 5 (unreadable archive) takes precedence over exit 4 (failures); skipped rpt_ ids are listed", async () => {
+  const { main } = require("../scripts/process-deletion-request");
+  const db = makeDb(); const r1 = withArchive(db, 0);
+  r1.analysis_archive_enc = encryptField(JSON.stringify(archiveOf()), aadArc("99999999-0000-4000-8000-000000000009"));
+  db.failDeleteObjects = true;
+  const cliOut = async (args) => { installFetch(db); process.exitCode = 0; const out = []; const w = process.stdout.write; process.stdout.write = (s) => { out.push(String(s)); return true; }; try { await main(args); } finally { process.stdout.write = w; } return { code: process.exitCode, out: out.join("") }; };
+  const saved = process.exitCode;
+  const dry = await cliOut(["--email", REQ, "--operator", "ops.bot"]);
+  assert.strictEqual(dry.code, 5);
+  const ex = await cliOut(["--email", REQ, "--request-ref", "DSR-X1", "--execute", "--delete-photos", "--operator", "ops.bot"]);
+  const S = JSON.parse(ex.out.trim().split("\n").find((l) => l.startsWith("{")));
+  assert.ok(S.failures >= 1, "photo failure counted");
+  assert.strictEqual(ex.code, 5, "exit 5 not hidden by exit 4");
+  assert.deepStrictEqual(S.skipped_unreadable_archive_report_ids, [r1.public_id]);
+  process.exitCode = saved;
 });
