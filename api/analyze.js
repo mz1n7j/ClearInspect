@@ -630,3 +630,54 @@ function normalizeDate(v) {
   if (m) { const mo = months[m[1].toLowerCase()]; if (mo) return `${m[3]}-${mo}-${m[2].padStart(2,"0")}`; }
   return "";
 }
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+// report_analyzed is observed from the outside: the exported handler is wrapped, and the event is recorded
+// only when analyze (ingest) answers 200 with status "needs_review" (analysis completed and quarantined for
+// staff review). Main's ingest/review code above is untouched. Only the public rpt_ id is recorded, plus a
+// hashed user ref derived inside server/events.js.
+const { track } = require("../server/events");
+const kpiInnerHandler = module.exports;
+const KPI_PUBLIC_ID_RX = /^rpt_[A-Za-z0-9_-]{22}$/;
+async function kpiUserFor(req) {
+  const SB = process.env.SUPABASE_URL, SK = process.env.SUPABASE_SERVICE_KEY;
+  const m = String((req.headers && (req.headers.authorization || req.headers.Authorization)) || "").match(/^Bearer\s+(\S+)\s*$/i);
+  if (!SB || !SK || !m) return null;
+  try {
+    const r = await fetch(`${SB}/auth/v1/user`, { headers: { apikey: SK, Authorization: `Bearer ${m[1]}` } });
+    const u = r.ok ? await r.json() : null;
+    if (!u || !u.id) return null;
+    let role = null;
+    try {
+      const pr = await fetch(`${SB}/rest/v1/profiles?id=eq.${encodeURIComponent(u.id)}&select=role`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+      const rows = pr.ok ? await pr.json() : [];
+      role = Array.isArray(rows) && rows[0] ? rows[0].role : null;
+    } catch (_) {}
+    return { id: u.id, role };
+  } catch (_) { return null; }
+}
+module.exports = async function handler(req, res) {
+  const mode = req && req.body && req.body.mode;
+  if (req.method !== "POST" || mode !== "analyze" || typeof res.json !== "function") return kpiInnerHandler(req, res);
+  const origJson = res.json;
+  let code = 200;
+  const origStatus = typeof res.status === "function" ? res.status : null;
+  if (origStatus) res.status = function (c) { code = c; return origStatus.call(this, c); };
+  res.json = function (body) {
+    try {
+      const pub = body && typeof body === "object" ? (body.reportPublicId || body.public_id) : null;
+      if (code === 200 && body && body.status === "needs_review" && body.saved === true && KPI_PUBLIC_ID_RX.test(String(pub || ""))) {
+        const p = kpiUserFor(req).then((u) => {
+          track("report_analyzed", { userId: u && u.id, role: u && u.role, props: { source: "analyze", saved: true, report_public_id: pub } });
+        }).catch(() => {});
+        kpiPendingLookups.add(p);
+        p.finally(() => kpiPendingLookups.delete(p));
+      }
+    } catch (_) {}
+    return origJson.call(this, body);
+  };
+  return kpiInnerHandler(req, res);
+};
+// Keep main's extra exports on the wrapped handler.
+for (const k of ["sendPartyEmail", "localCoarseExtract", "esc"]) if (kpiInnerHandler[k]) module.exports[k] = kpiInnerHandler[k];
+const kpiPendingLookups = new Set();
