@@ -132,7 +132,8 @@ test("ingest encrypts identity, stores no plaintext PII, redacts model input/out
   assert.strictEqual(row.review_status, "pending");
   assert.strictEqual(row.analysis_data, null);
   assert.match(row.license_hash, /^[0-9a-f]{64}$/);
-  assert.ok(row.purge_originals_after && Date.parse(row.purge_originals_after) - Date.parse(row.quarantined_at) === 90 * 864e5);
+  assert.ok(!("purge_originals_after" in row), "reports are retained: ingest no longer schedules a purge");
+  assert.ok(row.quarantined_at);
   // the encrypted analysis is already redacted
   const { decryptField } = require("../server/privacy/crypto");
   const stored = JSON.parse(decryptField(row.analysis_enc, `inspection_reports:${row.id}:analysis`));
