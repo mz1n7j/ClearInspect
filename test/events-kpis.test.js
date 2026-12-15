@@ -2,12 +2,17 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const {
-  track, flushEvents, sanitizeProps, sanitizeUserId, PROP_ALLOWLIST, FORBIDDEN_PROP_KEYS,
+  track, flushEvents, sanitizeProps, sanitizeUserId, userRef, PROP_ALLOWLIST, FORBIDDEN_PROP_KEYS,
 } = require("../server/events");
+const crypto = require("node:crypto");
 
 process.env.SUPABASE_URL = process.env.SUPABASE_URL || "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "svc";
 delete process.env.BILLING_ENABLED;
+for (const k of ["PII_KEK_B64", "PUBLIC_ID_HMAC_KEY_B64", "BLIND_INDEX_KEY_B64"]) {
+  if (!process.env[k]) process.env[k] = crypto.randomBytes(32).toString("base64");
+}
+const { publicId } = require("../server/privacy/crypto");
 
 const ADMIN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const BUYER_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -43,6 +48,14 @@ test("sanitizeProps drops PII keys and keeps only the allowlist", () => {
   assert.strictEqual(sanitizeUserId("person@example.test"), null);
   assert.strictEqual(sanitizeUserId("203.0.113.10"), null);
   assert.strictEqual(sanitizeUserId(BUYER_ID), BUYER_ID);
+  // Stored ref is the HMAC pseudonym, never the raw auth uuid.
+  assert.match(userRef(BUYER_ID), /^usr_[A-Za-z0-9_-]{22}$/);
+  assert.strictEqual(userRef(BUYER_ID), publicId("usr", BUYER_ID));
+  assert.strictEqual(userRef("person@example.test"), null);
+  const savedKey = process.env.PUBLIC_ID_HMAC_KEY_B64;
+  delete process.env.PUBLIC_ID_HMAC_KEY_B64;
+  assert.strictEqual(userRef(BUYER_ID), null, "missing HMAC key must not fall back to the raw uuid");
+  process.env.PUBLIC_ID_HMAC_KEY_B64 = savedKey;
   for (const k of FORBIDDEN_PROP_KEYS) {
     assert.deepStrictEqual(sanitizeProps({ [k]: "x", terms_version: "1.0" }), { terms_version: "1.0" });
   }
@@ -81,7 +94,9 @@ test("track never writes PII keys, and billing events are no-ops while billing i
     assert.strictEqual(calls[0].method, "POST");
     const row = JSON.parse(calls[0].body);
     assert.strictEqual(row.event_type, "signup_completed");
-    assert.strictEqual(row.user_id, BUYER_ID);
+    assert.strictEqual(row.user_ref, publicId("usr", BUYER_ID));
+    assert.ok(!("user_id" in row));
+    assert.ok(!JSON.stringify(row).includes(BUYER_ID), "raw auth uuid must not be stored");
     assert.strictEqual(row.role, "buyer");
     assert.deepStrictEqual(row.props, { source: "signup" });
     const blob = JSON.stringify(row);
@@ -189,7 +204,7 @@ test("kpis requires admin and returns aggregate counts only (no PII)", async () 
   // Event query must not request PII columns
   const ev = calls.find((c) => c.url.includes("/rest/v1/events"));
   assert.ok(ev.url.includes("select=role,created_at"));
-  assert.ok(!ev.url.includes("email") && !ev.url.includes("user_id") && !ev.url.includes("props"));
+  assert.ok(!ev.url.includes("email") && !ev.url.includes("user_ref") && !ev.url.includes("props"));
 });
 
 async function callAuth(body, { eventsFail = false, eventsCalls } = {}) {
@@ -242,7 +257,8 @@ test("signup emits signup_completed and terms_accepted without PII; track failur
   assert.deepStrictEqual(types, ["signup_completed", "terms_accepted"]);
   for (const c of eventPosts) {
     const row = JSON.parse(c.body);
-    assert.strictEqual(row.user_id, NEW_USER_ID);
+    assert.strictEqual(row.user_ref, publicId("usr", NEW_USER_ID));
+    assert.ok(!JSON.stringify(row).includes(NEW_USER_ID), "raw auth uuid must not be stored");
     assert.strictEqual(row.role, "buyer");
     const blob = JSON.stringify(row);
     for (const k of PII_KEYS) assert.ok(!new RegExp(`"${k}"`).test(blob), `signup event stored pii key: ${k}`);
@@ -285,4 +301,90 @@ test("billing checkout track is a no-op (no network) while billing is off", asyn
   } finally {
     global.fetch = orig;
   }
+});
+
+test("props drop free text, licenses, and non-public report ids; report_analyzed keeps only rpt_ ids", async () => {
+  assert.deepStrictEqual(sanitizeProps({ source: "Jane Example", terms_version: "HI-44120", plan: "1 Main St", report_public_id: "11111111-1111-4111-8111-111111111111" }), {});
+  assert.deepStrictEqual(sanitizeProps({ report_public_id: "rpt_abcdefghijklmnopqrstuv", source: "analyze", saved: true }), { report_public_id: "rpt_abcdefghijklmnopqrstuv", source: "analyze", saved: true });
+  const calls = [];
+  const orig = global.fetch;
+  global.fetch = async (url, opts = {}) => { calls.push({ url: String(url), body: opts.body && String(opts.body) }); return { ok: true, status: 201, json: async () => ({}), text: async () => "" }; };
+  try {
+    await track("report_analyzed", { userId: BUYER_ID, role: "buyer", props: { source: "analyze", saved: true, report_public_id: "rpt_abcdefghijklmnopqrstuv", license_no: "HI-44120", address: "100 Example St" } });
+    await flushEvents();
+    const row = JSON.parse(calls.find((c) => c.url.includes("/rest/v1/events")).body);
+    assert.deepStrictEqual(row.props, { source: "analyze", saved: true, report_public_id: "rpt_abcdefghijklmnopqrstuv" });
+    const blob = JSON.stringify(row);
+    assert.ok(!/HI-44120|Example St|license/.test(blob));
+    assert.ok(!blob.includes(BUYER_ID));
+  } finally { global.fetch = orig; }
+});
+
+test("report_analyzed is recorded after a successful analyze ingest, with only the rpt_ id and a hashed user ref", async () => {
+  const crypto = require("node:crypto");
+  const saved = { ...process.env };
+  Object.assign(process.env, { SUPABASE_URL: "http://sb.local", SUPABASE_SERVICE_KEY: "svc", ANTHROPIC_API_KEY: "x", AI_ANALYSIS_ENABLED: "true" });
+  for (const k of ["PII_KEK_B64", "PUBLIC_ID_HMAC_KEY_B64", "BLIND_INDEX_KEY_B64"]) process.env[k] = crypto.randomBytes(32).toString("base64");
+  delete process.env.BILLING_ENABLED;
+  const calls = [];
+  const ok = (j, s = 200) => ({ ok: s < 400, status: s, headers: { get: () => null }, json: async () => j, text: async () => JSON.stringify(j) });
+  const orig = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url); const m = opts.method || "GET";
+    calls.push({ url: u, method: m, body: opts.body && String(opts.body) });
+    if (u.includes("/auth/v1/user")) return ok({ id: BUYER_ID, email: "buyer.person@example.test" });
+    if (u.includes("/rest/v1/profiles") && m === "GET") return ok([{ id: BUYER_ID, role: "realtor", subscription_status: "free_beta", inspection_count: 0 }]);
+    if (u.includes("api.anthropic.com")) return ok({ content: [{ type: "text", text: JSON.stringify({ trustScore: 80, summary: "Roof shows normal wear." }) }] });
+    if (u.includes("/rest/v1/inspection_reports") && m === "POST") return ok([{}], 201);
+    if (u.includes("/rest/v1/inspection_reports") && m === "PATCH") return ok([{}]);
+    if (u.includes("/rest/v1/events")) return ok([], 201);
+    return ok([]);
+  };
+  try {
+    delete require.cache[require.resolve("../api/analyze")];
+    const res = mkRes();
+    await require("../api/analyze")({ method: "POST", headers: { authorization: "Bearer t" }, body: {
+      mode: "analyze", reportText: "Roof shows wear and the water heater is aged. GFCI missing in the kitchen area.",
+      inspectorName: "Synthetic Inspector", propertyAddress: "100 Example St, Testville, TX 00000", buyerEmail: "b@example.test",
+    } }, res);
+    assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+    assert.strictEqual(res.body.status, "needs_review");
+    for (let i = 0; i < 20 && !calls.some((c) => c.url.includes("/rest/v1/events")); i++) await new Promise((r) => setTimeout(r, 10));
+    await flushEvents();
+    const ev = calls.filter((c) => c.url.includes("/rest/v1/events") && c.method === "POST");
+    assert.strictEqual(ev.length, 1);
+    const row = JSON.parse(ev[0].body);
+    assert.strictEqual(row.event_type, "report_analyzed");
+    assert.strictEqual(row.user_ref, publicId("usr", BUYER_ID));
+    assert.strictEqual(row.role, "realtor");
+    assert.strictEqual(row.props.report_public_id, res.body.reportPublicId);
+    assert.match(row.props.report_public_id, /^rpt_[A-Za-z0-9_-]{22}$/);
+    const blob = JSON.stringify(row);
+    assert.ok(!blob.includes(BUYER_ID), "raw auth uuid stored");
+    assert.ok(!/example\.test|Example St|Synthetic Inspector|license/i.test(blob));
+
+    // A failed/disabled analyze records nothing.
+    calls.length = 0;
+    delete process.env.AI_ANALYSIS_ENABLED;
+    delete require.cache[require.resolve("../api/analyze")];
+    const res2 = mkRes();
+    await require("../api/analyze")({ method: "POST", headers: { authorization: "Bearer t" }, body: { mode: "analyze", reportText: "Roof shows wear and the water heater is aged." } }, res2);
+    assert.strictEqual(res2.code, 503);
+    await new Promise((r) => setTimeout(r, 30));
+    await flushEvents();
+    assert.strictEqual(calls.filter((c) => c.url.includes("/rest/v1/events")).length, 0);
+  } finally {
+    global.fetch = orig;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("kpis aggregate path keeps no-store and main's ping path unchanged", async () => {
+  const { res } = await callMetrics({ action: "kpis" }, { authorization: "Bearer admin" });
+  assert.strictEqual(res.code, 200);
+  assert.strictEqual(res.headers["Cache-Control"], "no-store");
+  const ping = await callMetrics({ action: "ping" }, { authorization: "Bearer buyer" });
+  assert.strictEqual(ping.res.code, 200);
+  assert.strictEqual(ping.res.headers["Cache-Control"], "no-store");
 });
