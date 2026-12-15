@@ -91,3 +91,11 @@ test("vercel.json already rewrites /privacy to the SPA shell", () => {
   const rewrite = (json.rewrites || []).some((r) => r.source === "/((?!api/|assets/).*)" && r.destination === "/index.html");
   assert.ok(rewrite, "SPA rewrite for /privacy is missing from vercel.json");
 });
+
+test("auto-linked URLs and emails drop trailing sentence punctuation", () => {
+  const src = readSrc("PrivacyPolicy.jsx");
+  assert.match(src, /const link = tok\.replace\(\/\[\.,;:\)\]\+\$\/, ""\);/);
+  assert.match(src, /href: link,/);
+  assert.match(src, /href: `mailto:\$\{link\}`/);
+  assert.doesNotMatch(src, /href: tok\b/);
+});

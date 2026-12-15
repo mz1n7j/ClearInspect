@@ -41,7 +41,7 @@ function approvedRow(extra = {}) {
     inspector_name: "Zed Fictitious", company_name: "Fictional Co", license_no: "ZZ-00000",
     license_hash: LICENSE_HASH, property_address: "1 Nowhere Ln, Testville, TX 00000",
     analysis_data: { summary: "Roof wear consistent with age.", trustScore: 80, dealBreakers: [] },
-    impacted_sale: true, report_photos: [{ path: "photos/x.jpg", section: "Roof" }],
+    impacted_sale: true, report_photos: [{ path: "u-owner/x.jpg", section: "Roof" }],
     ...extra,
   };
 }
@@ -89,7 +89,10 @@ test("template.get_photos resolves rpt_ public_id and keeps the ownership check"
     }
     if (u.includes("/rest/v1/inspection_reports") && u.includes("public_id=eq.")) return ok([row]);
     if (u.includes("/rest/v1/inspection_reports")) return ok([]);
-    if (u.includes("/storage/v1/object/sign/")) return ok({ signedURL: "https://sb.local/signed/photos/x.jpg" });
+    if (u.includes("/storage/v1/object/authenticated/")) { // legacy plaintext object (valid 1x1 JPEG); served only after metadata stripping
+      const jpg = Buffer.from("ffd8ffc0000b080001000101011100ffda000801010000003f0000ffd9", "hex");
+      return { ok: true, status: 200, arrayBuffer: async () => jpg.buffer.slice(jpg.byteOffset, jpg.byteOffset + jpg.length) };
+    }
     return ok([]);
   };
   let res = await call("../api/template", { action: "get_photos", reportId: PUBLIC }, { authorization: "Bearer owner" });

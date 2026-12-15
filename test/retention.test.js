@@ -270,3 +270,26 @@ test("vercel.json schedules the retention cron daily", () => {
   assert.ok(c);
   assert.match(c.schedule, /^\d+ \d+ \* \* \*$/);
 });
+
+test("R3h lows: references written with ./, ../, backslashes, ?query, #fragment or as signed URLs still protect the object; a true orphan is deleted", async () => {
+  const db = makeDb();
+  db.reports.push({ id: "11111111-0000-4000-8000-000000000005", public_id: "rpt_dots000000000000000005", submitted_by: "user-5", legal_hold: false, created_at: ago(100),
+    report_photos: [{ path: "user-5/./a.jpg" }, { path: "user-5\\b.jpg" }, { path: "user-5/c.jpg?token=abc" }, { path: "user-5/d.jpg#frag" }, { path: "user-5/x/../f.jpg" },
+      { path: "https://sb.local/storage/v1/object/sign/inspection-photos/user-5/e.jpg?token=zzz" }, { path: "/./inspection-photos//user-5//g.jpg" }] });
+  db.templates.push({ user_id: "user-5", template: { fills: { a: { photos: [{ path: "inspection-photos\\user-5\\h.jpg?v=2" }] } }, note: "see user-5/i.jpg#top for roof" } });
+  for (const n of ["a", "b", "c", "d", "e", "f", "g", "h", "i", "orphan"]) db.objects["inspection-photos"][`user-5/${n}.jpg`] = ago(120);
+  installFetch(db);
+  const res = await callCron({ authorization: "Bearer test-cron-secret-0123456789" });
+  assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+  const photos = db.objects["inspection-photos"];
+  for (const n of ["a", "b", "c", "d", "e", "f", "g", "h", "i"]) assert.ok(`user-5/${n}.jpg` in photos, `${n} must be kept`);
+  assert.ok(!("user-5/orphan.jpg" in photos), "a real orphan is still cleaned up");
+});
+
+test("0008: purge_after loses NOT NULL as well as its default, so ingest inserts that omit it keep working", () => {
+  const mig = require("fs").readFileSync(require("path").join(__dirname, "../db/migrations/0008_privacy_policy_backend.sql"), "utf8").replace(/--.*$/gm, "");
+  const dropNotNull = mig.search(/alter table quarantine\.report_ingest alter column purge_after drop not null/);
+  const dropDefault = mig.search(/alter table quarantine\.report_ingest alter column purge_after drop default/);
+  assert.ok(dropNotNull >= 0 && dropDefault >= 0, "both statements present");
+  assert.ok(dropNotNull < dropDefault, "NOT NULL is dropped before the default");
+});
