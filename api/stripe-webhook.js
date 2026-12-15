@@ -4,8 +4,10 @@
 // avoids the raw-body requirement of HMAC signature verification on Vercel and
 // is safe because a forged POST can't fabricate a real Stripe event.
 const { billingEnabled } = require("../server/billing");
+const { noStore } = require("../server/http");
 
 module.exports = async function handler(req, res) {
+  noStore(res);
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   // BILLING OFF (default): ack and do nothing. No Stripe fetch, no profile/subscription writes, so a webhook can't grant or revoke anything.
@@ -79,6 +81,6 @@ module.exports = async function handler(req, res) {
   } catch (e) {
     console.error("webhook error:", e.message);
     // 200 so Stripe doesn't retry-storm on our bug; the error is logged.
-    return res.status(200).json({ received: true, error: e.message });
+    return res.status(200).json({ received: true });
   }
 };
