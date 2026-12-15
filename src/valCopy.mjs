@@ -1,6 +1,6 @@
 // Verified address lookup (VAL): every user-facing string lives here so Legal
-// can review one file. Dev does not edit wording. Strings marked LEGAL-REVIEW
-// are working copy that Legal has not signed off yet. Lazy chunk only.
+// can review one file. Dev does not edit wording. Legal signed off on this copy
+// on Dec 14, 2026. Lazy chunk only.
 // Spec: /workspace/inspector-trust-legal/address-lookup/verified-address-lookup-spec.md
 
 export const VAL_CONTACT_EMAIL = "inspectortrustfeedback@gmail.com";
@@ -33,7 +33,7 @@ export const VAL_COPY = {
   unavailable: "This isn't available.",
   emailUnconfirmed: "Confirm your email to continue",
   emailUnconfirmedBody: "Check the inbox for your account, confirm the address, then come back here.",
-  // LEGAL-REVIEW: friendly messages for named error codes. No record details.
+  // friendly messages for named error codes. No record details.
   capReachedError: "You've reached the limit of verified properties. Close one, or contact us to request a higher limit.",
   rateLimited: "Please try again later.",
   uploadExpired: "The upload window expired. Choose the file and try again.",
@@ -75,7 +75,7 @@ export const VAL_COPY = {
     linkPath: "How are you connected to this property?",
     closingDate: "Closing date (optional)",
   },
-  // LEGAL-REVIEW: labels for the four realtor authorization paths in the backend contract.
+  // labels for the four realtor authorization paths in the backend contract.
   linkPaths: {
     listing_agreement: "I have a listing agreement for this property",
     buyer_representation: "I have a buyer-representation agreement for this property",
@@ -94,15 +94,14 @@ export const VAL_COPY = {
   addFile: "Choose file",
   removeFile: "Remove",
   attestHeading: "Attestation",
-  // LEGAL-REVIEW: attestation text, from spec section 4 intake.
   attestation:
-    "I attest that the evidence I am submitting is true, unaltered, and submitted only for this verification.",
+    "I confirm that I am the person named in this request, that my connection to this property is as I described, and that the information and documents I submit are true, complete, and unaltered. I understand that false verification will end my access and may close my account. I agree not to share, repost, or download anything I view, except as the Terms allow.",
   agreeLinks: { terms: "Terms & Conditions", privacy: "Privacy Policy", contact: "Contact and takedown" },
   next: "Next",
   submit: "Submit request",
   submitting: "Submitting…",
-  // LEGAL-REVIEW: the "two business days" wording is a company target.
-  received: "Request received. We review within two business days.",
+  // "usually" is deliberate: a target, not a promise.
+  received: "Request received. We usually review requests within two business days.",
   partialUpload:
     "Your request was received, but a file could not be uploaded. Open the request and add the file again.",
   invalid: {
@@ -135,9 +134,9 @@ export const VAL_COPY = {
     expired: "Expired",
     closed: "Closed",
   },
-  // LEGAL-REVIEW: generic denial copy. No reasons, no record details.
-  deniedGeneric: "Verification was not successful.",
-  deniedAgain: "You can start a new request with additional evidence.",
+  // Generic denial copy. No reasons, no record details.
+  deniedGeneric: "We couldn't verify this request.",
+  deniedAgain: `You can start a new request with additional evidence, or email ${VAL_CONTACT_EMAIL} if you think this is a mistake.`,
   addEvidence: "Add evidence",
   startNew: "Start a new request",
   endedGeneric: "This access has ended.",
@@ -149,7 +148,7 @@ export const VAL_COPY = {
   confirmYes: "Confirm access",
   confirmNo: "Decline",
 
-  // LEGAL-REVIEW: owner withhold. Free; takes effect only after staff verify
+  // owner withhold. Free; takes effect only after staff verify
   // ownership, then ends access for everyone at the address, including the owner.
   withholdAction: "Withhold reports for this address",
   withholdConfirm: "This asks us to stop sharing reports for this address. It takes effect after we verify you own it, and it ends access for everyone at this address, including you. Continue?",

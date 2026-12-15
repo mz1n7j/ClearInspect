@@ -331,7 +331,11 @@ test("copy lint: marketing says 'for verified owners and buyers', never open sea
   assert.match(VAL_COPY.intro, /for verified owners and buyers/i);
   assert.match(VAL_COPY.explainer, /^For verified owners and buyers\./);
   assert.equal(VAL_COPY.emptyView, "No shareable reports are available for this address.");
-  assert.equal(VAL_COPY.deniedGeneric, "Verification was not successful.");
+  assert.equal(VAL_COPY.deniedGeneric, "We couldn't verify this request.");
+  assert.equal(VAL_COPY.received, "Request received. We usually review requests within two business days.");
+  assert.match(VAL_COPY.attestation, /^I confirm that I am the person named in this request/);
+  assert.equal(VAL_COPY.deniedAgain, "You can start a new request with additional evidence, or email inspectortrustfeedback@gmail.com if you think this is a mistake.");
+  assert.doesNotMatch(read("valCopy.mjs"), /LEGAL-REVIEW/);
   assert.equal(VAL_COPY.capOf(2, 3), "2 of 3 verified properties");
   assert.equal(VAL_COPY.emailUnconfirmed, "Confirm your email to continue");
   assert.equal(VAL_COPY.rateLimited, "Please try again later.");
@@ -339,7 +343,7 @@ test("copy lint: marketing says 'for verified owners and buyers', never open sea
   assert.ok(VAL_COPY.uploadExpired);
   assert.ok(VAL_COPY.evidenceRejected);
   assert.equal(VAL_COPY.withholdAction, "Withhold reports for this address");
-  assert.match(read("valCopy.mjs"), /LEGAL-REVIEW: owner withhold/);
+  assert.match(read("valCopy.mjs"), /\/\/ owner withhold/);
 });
 
 test("withhold list: only whd_ ids and known statuses; no address", async () => {
@@ -425,7 +429,7 @@ test("render: home lists only this account's grants; cap indicator; button disab
   assert.ok(html.includes("2 of 3 verified properties"));
   assert.ok(html.includes("For verified owners and buyers."));
   assert.ok(html.includes(FAKE_ADDR));
-  assert.ok(html.includes("Verification was not successful."));
+  assert.ok(html.includes("We couldn&#x27;t verify this request.") || html.includes("We couldn't verify this request."));
   assert.ok(html.includes("Withhold reports for this address"));
   assert.ok(html.includes("Under review"));
   assert.doesNotMatch(html, /vrq_|grt_|whd_/, "opaque ids are not printed");
@@ -488,7 +492,7 @@ function build(env) {
   return { files, all };
 }
 
-const VAL_STRINGS = ["Verified properties", "verified owners and buyers", "No shareable reports", "val_view", "grants_list", "request_list", "request_create", "evidence_upload_url", "evidence_finalize", "grant_close", "val_photo", "val_pdf", "realtor_confirm_lookup", "realtor_confirm_accept", "val_confirm", "withhold_request", "withhold_list", "grt_", "vrq_", "acct_", "evd_", "whd_", "VAL_UNAVAILABLE", "data-val-", "Treated defect photos", "Verification was not successful", "Close this verification", "Withhold reports for this address", "attest that the evidence", "Request access to a property", "Confirm your email to continue"];
+const VAL_STRINGS = ["Verified properties", "verified owners and buyers", "No shareable reports", "val_view", "grants_list", "request_list", "request_create", "evidence_upload_url", "evidence_finalize", "grant_close", "val_photo", "val_pdf", "realtor_confirm_lookup", "realtor_confirm_accept", "val_confirm", "withhold_request", "withhold_list", "grt_", "vrq_", "acct_", "evd_", "whd_", "VAL_UNAVAILABLE", "data-val-", "Treated defect photos", "verify this request", "Close this verification", "Withhold reports for this address", "my connection to this property", "Request access to a property", "Confirm your email to continue"];
 const CONSENT_STRINGS = ["Share this report", "shareWithVerified", "consentVersion", "sharingConsent", "withdraw this anytime"];
 
 test("BUILD flags off: dist has no VAL chunk, no VAL strings and no consent text", () => {
