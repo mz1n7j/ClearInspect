@@ -87,7 +87,7 @@ const writes = (db) => db.calls.filter((c) => c.keys);
 test("parseArgs: dry run is the default, --confirm is required to write, --approve flags validated", () => {
   assert.strictEqual(parseArgs([]).confirm, false);
   assert.strictEqual(parseArgs(["--confirm"]).confirm, true);
-  assert.deepStrictEqual(parseArgs(["--approve", "--reviewed-by", REVIEWER, "--ids", "a, b"]).ids, ["a", "b"]);
+  assert.deepStrictEqual(parseArgs(["--approve", "--reviewed-by", REVIEWER, "--operator", "ops.bot", "--ids", "a, b"]).ids, ["a", "b"]);
   assert.throws(() => parseArgs(["--execute"]), /UNKNOWN_ARGUMENT/);
   assert.throws(() => parseArgs(["--reviewed-by", REVIEWER]), /REVIEWED_BY_ONLY_WITH_APPROVE/);
   assert.throws(() => parseArgs(["--ids", ""]), /IDS_EMPTY/);
@@ -305,11 +305,12 @@ test("retention and the API never write analysis_archive_enc", () => {
 
 // ── APPROVE step ───────────────────────────────────────────────────────────────────────────────────────────────
 const migratedRows = async (n = 2, over = {}) => { const rows = Array.from({ length: n }, (_, i) => mkRow(i + 1, over)); await run({ confirm: true }, { db: makeDb(rows), log: () => {} }); return rows; };
+const OP = "ops.bot";
 const STAFF = [{ id: REVIEWER, role: "admin" }, { id: "33333333-0000-4000-8000-000000000002", role: "buyer" }];
 
 test("approve: dry run by default (counts only, no writes); validates the reviewer", async () => {
   const rows = await migratedRows(2); const db = makeDb(rows, { profiles: STAFF }); const out = [];
-  const S = await runApprove({ approve: true, reviewedBy: REVIEWER }, { db, log: (s) => out.push(s) });
+  const S = await runApprove({ approve: true, operator: OP, reviewedBy: REVIEWER }, { db, log: (s) => out.push(s) });
   assert.strictEqual(S.mode, "approve-dry-run"); assert.strictEqual(S.would_approve, 2); assert.strictEqual(S.approved, 0);
   assert.strictEqual(db.calls.length, 0); assert.ok(rows.every((r) => r.review_status === "pending"));
   assert.deepStrictEqual(leaks(out.join("")), []);
@@ -318,7 +319,7 @@ test("approve: dry run by default (counts only, no writes); validates the review
 test("approve --confirm: audit row first per report, then review_status/reviewed_by/reviewed_at/published_at; analysis data untouched", async () => {
   const rows = await migratedRows(2); const snap = rows.map((r) => JSON.stringify([r.analysis_data, r.analysis_archive_enc, r.analysis_enc]));
   const db = makeDb(rows, { profiles: STAFF });
-  const S = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER }, { db, log: () => {} });
+  const S = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: REVIEWER }, { db, log: () => {} });
   assert.strictEqual(S.approved, 2); assert.strictEqual(S.failures, 0);
   for (const r of rows) {
     assert.strictEqual(r.review_status, "approved"); assert.strictEqual(r.reviewed_by, REVIEWER);
@@ -333,13 +334,13 @@ test("approve --confirm: audit row first per report, then review_status/reviewed
   assert.ok(!JSON.stringify(db.calls.map((c) => c.entry)).match(/Fernsby|Evergreen|example\.test/), "audit has no PII");
   assert.match(db.calls.find((c) => c.keys).guard, /review_status=eq\.pending/);
   // idempotent: approved rows are not pending any more
-  const S2 = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
+  const S2 = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: REVIEWER }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
   assert.strictEqual(S2.skipped_not_pending, 2); assert.strictEqual(S2.approved, 0);
 });
 
 test("approve --ids approves only the named reports", async () => {
   const rows = await migratedRows(3);
-  const S = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER, ids: [rows[1].public_id] }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
+  const S = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: REVIEWER, ids: [rows[1].public_id] }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
   assert.strictEqual(S.scanned, 1); assert.strictEqual(S.approved, 1);
   assert.deepStrictEqual(rows.map((r) => r.review_status), ["pending", "approved", "pending"]);
 });
@@ -347,12 +348,12 @@ test("approve --ids approves only the named reports", async () => {
 test("approve fails closed: no audit -> no publish; failed write is audited; unmigrated, legal-hold and gate-failing rows are skipped", async () => {
   let rows = await migratedRows(1);
   let db = makeDb(rows, { profiles: STAFF, failAudit: true });
-  let S = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER }, { db, log: () => {} });
+  let S = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: REVIEWER }, { db, log: () => {} });
   assert.strictEqual(S.failed_audit, 1); assert.strictEqual(S.approved, 0); assert.strictEqual(rows[0].review_status, "pending");
   assert.ok(!db.calls.some((c) => c.keys), "no PATCH without an audit row");
 
   rows = await migratedRows(1); db = makeDb(rows, { profiles: STAFF, failApproveWrite: true });
-  S = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER }, { db, log: () => {} });
+  S = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: REVIEWER }, { db, log: () => {} });
   assert.strictEqual(S.failed_approve_write, 1); assert.strictEqual(rows[0].review_status, "pending");
   assert.deepStrictEqual(db.calls.filter((c) => c.audit).map((c) => c.audit), ["review_approve", "review_approve_failed"]);
 
@@ -364,7 +365,7 @@ test("approve fails closed: no audit -> no publish; failed write is audited; unm
   const all = [unmigrated, held, excerpt, leaky, nonObj].map((r, i) => ({ ...r, id: rid(i + 1), public_id: "rpt_x" + i }));
   // re-encrypt vault/archive under the new ids is unnecessary: unmigrated has none; others fail on AAD -> counted as not migrated
   const db2 = makeDb(all, { profiles: STAFF });
-  S = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER }, { db: db2, log: () => {} });
+  S = await runApprove({ approve: true, confirm: true, operator: OP, ids: all.map((r) => r.id), reviewedBy: REVIEWER }, { db: db2, log: () => {} });
   assert.strictEqual(S.approved, 0); assert.strictEqual(db2.calls.length, 0);
   assert.strictEqual(S.skipped_legal_hold, 1); assert.ok(S.skipped_not_migrated >= 3);
 });
@@ -372,20 +373,98 @@ test("approve fails closed: no audit -> no publish; failed write is audited; unm
 test("approve gate: a migrated row edited to contain identity text is refused", async () => {
   const rows = await migratedRows(1); rows[0].analysis_data = { ...rows[0].analysis_data, summary: "Prepared by " + NAME };
   const db = makeDb(rows, { profiles: STAFF });
-  const S = await runApprove({ approve: true, confirm: true, reviewedBy: REVIEWER }, { db, log: () => {} });
+  const S = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: REVIEWER }, { db, log: () => {} });
   assert.strictEqual(S.failed_gate, 1); assert.strictEqual(S.approved, 0); assert.strictEqual(db.calls.length, 0);
 });
 
 test("approve reviewer: required, must be staff; a usr_ ref resolves to the staff user id", async () => {
   const rows = await migratedRows(1);
-  await assert.rejects(runApprove({ approve: true, confirm: true }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /REVIEWED_BY_REQUIRED/);
-  await assert.rejects(runApprove({ approve: true, reviewedBy: "someone" }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /REVIEWED_BY_INVALID/);
-  await assert.rejects(runApprove({ approve: true, reviewedBy: STAFF[1].id }, { db: makeDb(rows, { profiles: [STAFF[1]] }), log: () => {} }), /REVIEWER_NOT_STAFF/);
-  await assert.rejects(runApprove({ approve: true, reviewedBy: "33333333-0000-4000-8000-0000000000ff" }, { db: makeDb(rows, { profiles: [] }), log: () => {} }), /REVIEWER_NOT_STAFF/);
+  await assert.rejects(runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id) }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /REVIEWED_BY_REQUIRED/);
+  await assert.rejects(runApprove({ approve: true, operator: OP, reviewedBy: "someone" }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /REVIEWED_BY_INVALID/);
+  await assert.rejects(runApprove({ approve: true, operator: OP, reviewedBy: STAFF[1].id }, { db: makeDb(rows, { profiles: [STAFF[1]] }), log: () => {} }), /REVIEWER_NOT_STAFF/);
+  await assert.rejects(runApprove({ approve: true, operator: OP, reviewedBy: "33333333-0000-4000-8000-0000000000ff" }, { db: makeDb(rows, { profiles: [] }), log: () => {} }), /REVIEWER_NOT_STAFF/);
   const ref = publicId("usr", REVIEWER);
-  const S = await runApprove({ approve: true, confirm: true, reviewedBy: ref }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
+  const S = await runApprove({ approve: true, confirm: true, operator: OP, ids: rows.map((r) => r.id), reviewedBy: ref }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
   assert.strictEqual(S.approved, 1); assert.strictEqual(rows[0].reviewed_by, REVIEWER);
-  await assert.rejects(runApprove({ approve: true, reviewedBy: publicId("usr", "33333333-0000-4000-8000-0000000000aa") }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /REVIEWER_NOT_STAFF/);
+  await assert.rejects(runApprove({ approve: true, operator: OP, reviewedBy: publicId("usr", "33333333-0000-4000-8000-0000000000aa") }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /REVIEWER_NOT_STAFF/);
+});
+
+
+// ── QA round: approval must match the redacted archive, --ids on confirm, operator in the audit meta ─────────────
+test("approve: refuses a migrated row whose analysis_data is not the redacted form of the archive (edited after migration)", async () => {
+  const rows = await migratedRows(1);
+  rows[0].analysis_data = { ...rows[0].analysis_data, summary: "Staff rewrote this summary without PII." };
+  const db = makeDb(rows, { profiles: STAFF });
+  const S = await runApprove({ approve: true, confirm: true, operator: OP, ids: [rows[0].id], reviewedBy: REVIEWER }, { db, log: () => {} });
+  assert.strictEqual(S.failed_edited, 1); assert.strictEqual(S.failures, 1); assert.strictEqual(S.approved, 0);
+  assert.strictEqual(db.calls.length, 0); assert.strictEqual(rows[0].review_status, "pending");
+  const D = await runApprove({ approve: true, operator: OP, reviewedBy: REVIEWER }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} });
+  assert.strictEqual(D.failed_edited, 1); assert.strictEqual(D.would_approve, 0);
+  // a benign edit that only changes a non-text field is an edit too
+  const rows2 = await migratedRows(1); rows2[0].analysis_data = { ...rows2[0].analysis_data, trustScore: 12 };
+  const S2 = await runApprove({ approve: true, confirm: true, operator: OP, ids: [rows2[0].id], reviewedBy: REVIEWER }, { db: makeDb(rows2, { profiles: STAFF }), log: () => {} });
+  assert.strictEqual(S2.failed_edited, 1);
+});
+
+test("approve --allow-edited: bypasses the equality check only when explicit, still gated, and is recorded in the audit meta", async () => {
+  const rows = await migratedRows(1);
+  rows[0].analysis_data = { ...rows[0].analysis_data, summary: "Staff rewrote this summary without PII." };
+  const db = makeDb(rows, { profiles: STAFF });
+  const S = await runApprove({ approve: true, confirm: true, allowEdited: true, operator: OP, ids: [rows[0].id], reviewedBy: REVIEWER }, { db, log: () => {} });
+  assert.strictEqual(S.approved, 1); assert.strictEqual(rows[0].review_status, "approved");
+  const meta = db.calls.find((c) => c.audit).entry.meta;
+  assert.strictEqual(meta.allow_edited, true); assert.strictEqual(meta.operator, OP);
+  // the gate still applies with --allow-edited
+  const leaky = await migratedRows(1); leaky[0].analysis_data = { ...leaky[0].analysis_data, summary: "Prepared by " + NAME };
+  const S2 = await runApprove({ approve: true, confirm: true, allowEdited: true, operator: OP, ids: [leaky[0].id], reviewedBy: REVIEWER }, { db: makeDb(leaky, { profiles: STAFF }), log: () => {} });
+  assert.strictEqual(S2.failed_gate, 1); assert.strictEqual(S2.approved, 0);
+  // an unedited row records allow_edited false
+  const plain = await migratedRows(1); const db3 = makeDb(plain, { profiles: STAFF });
+  await runApprove({ approve: true, confirm: true, operator: OP, ids: [plain[0].id], reviewedBy: REVIEWER }, { db: db3, log: () => {} });
+  assert.strictEqual(db3.calls.find((c) => c.audit).entry.meta.allow_edited, false);
+});
+
+test("approve: --confirm requires --ids (CLI and API); dry run may omit them", async () => {
+  assert.throws(() => parseArgs(["--approve", "--reviewed-by", REVIEWER, "--operator", OP, "--confirm"]), /IDS_REQUIRED_FOR_APPROVE_CONFIRM/);
+  assert.strictEqual(parseArgs(["--approve", "--reviewed-by", REVIEWER, "--operator", OP, "--confirm", "--ids", rid(1)]).confirm, true);
+  assert.strictEqual(parseArgs(["--approve", "--reviewed-by", REVIEWER, "--operator", OP]).ids, null);
+  const rows = await migratedRows(2); const db = makeDb(rows, { profiles: STAFF });
+  await assert.rejects(runApprove({ approve: true, confirm: true, operator: OP, reviewedBy: REVIEWER }, { db, log: () => {} }), /IDS_REQUIRED_FOR_APPROVE_CONFIRM/);
+  await assert.rejects(runApprove({ approve: true, confirm: true, operator: OP, ids: [], reviewedBy: REVIEWER }, { db, log: () => {} }), /IDS_REQUIRED_FOR_APPROVE_CONFIRM/);
+  assert.strictEqual(db.calls.length, 0);
+  // migrate --confirm does not need --ids
+  assert.strictEqual(parseArgs(["--confirm"]).confirm, true);
+});
+
+test("approve: --operator is required, validated, and recorded in the audit meta of every approval (including a failed write)", async () => {
+  assert.throws(() => parseArgs(["--approve", "--reviewed-by", REVIEWER]), /OPERATOR_REQUIRED/);
+  assert.throws(() => parseArgs(["--approve", "--reviewed-by", REVIEWER, "--operator", "has spaces"]), /OPERATOR_INVALID/);
+  assert.throws(() => parseArgs(["--approve", "--reviewed-by", REVIEWER, "--operator", "x".repeat(65)]), /OPERATOR_INVALID/);
+  assert.throws(() => parseArgs(["--operator", OP]), /OPERATOR_ONLY_WITH_APPROVE/);
+  assert.throws(() => parseArgs(["--allow-edited"]), /ALLOW_EDITED_ONLY_WITH_APPROVE/);
+  assert.strictEqual(parseArgs(["--approve", "--operator", "ops.bot-1", "--reviewed-by", REVIEWER]).operator, "ops.bot-1");
+  const rows = await migratedRows(1);
+  await assert.rejects(runApprove({ approve: true, reviewedBy: REVIEWER }, { db: makeDb(rows, { profiles: STAFF }), log: () => {} }), /OPERATOR_REQUIRED/);
+  const db = makeDb(rows, { profiles: STAFF });
+  await runApprove({ approve: true, confirm: true, operator: "ryan.ops", ids: [rows[0].id], reviewedBy: REVIEWER }, { db, log: () => {} });
+  const a = db.calls.find((c) => c.audit).entry;
+  assert.strictEqual(a.meta.operator, "ryan.ops"); assert.strictEqual(a.actor, REVIEWER, "reviewed_by stays the reviewer");
+  const f = await migratedRows(1); const db2 = makeDb(f, { profiles: STAFF, failApproveWrite: true });
+  await runApprove({ approve: true, confirm: true, operator: "ryan.ops", ids: [f[0].id], reviewedBy: REVIEWER }, { db: db2, log: () => {} });
+  assert.deepStrictEqual(db2.calls.filter((c) => c.audit).map((c) => c.audit), ["review_approve", "review_approve_failed"]);
+  assert.strictEqual(db2.calls.find((c) => c.audit).entry.meta.operator, "ryan.ops");
+  // survives the audit writer's meta whitelist
+  const { cleanMeta } = require("../server/audit");
+  assert.deepStrictEqual(cleanMeta({ operator: "ryan.ops", allow_edited: true, result: "approved" }), { operator: "ryan.ops", allow_edited: true, result: "approved" });
+});
+
+test("approve audit meta reaches the database: the writer keeps operator and allow_edited", async () => {
+  const { writeAudit } = require("../server/audit");
+  const orig = global.fetch; let sent = null;
+  global.fetch = async (url, opts) => { sent = JSON.parse(opts.body); return { ok: true, status: 201, text: async () => "" }; };
+  try { assert.strictEqual(await writeAudit({ SB: "http://sb.local", SK: "k" }, { actor: REVIEWER, action: "review_approve", meta: { operator: "ryan.ops", allow_edited: true, secret_note: "drop" } }), true); }
+  finally { global.fetch = orig; }
+  assert.deepStrictEqual(sent.meta, { operator: "ryan.ops", allow_edited: true });
 });
 
 // ── downstream: migrated rows still work for public views and aggregates ─────────────────────────────────────

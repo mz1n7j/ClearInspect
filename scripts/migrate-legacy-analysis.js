@@ -16,14 +16,16 @@
 //
 // APPROVE (--approve), separate and also a dry run by default. Publishes migrated PENDING rows: writes reviewed_by,
 //   reviewed_at, published_at, review_status='approved' and one audit_log row per report (audit first; no audit, no
-//   publish). Run it ONLY after staff have READ the redacted text of each report: the gate redacts known identity
+//   publish). analysis_data must equal the redacted form of the decrypted archive (unless --allow-edited, recorded in
+//   the audit meta); --approve needs --operator <label> (recorded in the audit meta); --approve --confirm needs --ids. Run it ONLY after staff have READ the redacted text of each report: the gate redacts known identity
 //   values from the vault, but bare names that are not in the vault cannot be caught automatically.
 //
 // Usage:
 //   node scripts/migrate-legacy-analysis.js [--ids a,b]                                   # dry run (default)
 //   node scripts/migrate-legacy-analysis.js --confirm --env-file <file> [--ids a,b]        # write
-//   node scripts/migrate-legacy-analysis.js --approve --reviewed-by <uuid|usr_ref> [--ids a,b]            # dry run
-//   node scripts/migrate-legacy-analysis.js --approve --reviewed-by <uuid|usr_ref> --confirm --env-file <file> [--ids a,b]
+//   node scripts/migrate-legacy-analysis.js --approve --reviewed-by <uuid|usr_ref> --operator <label> [--ids a,b]            # dry run
+//   node scripts/migrate-legacy-analysis.js --approve --reviewed-by <uuid|usr_ref> --operator <label> --confirm --ids a,b --env-file <file>
+//   add --allow-edited only to approve a migrated report whose redacted text staff deliberately edited
 // Requires migration 0013 (analysis_archive_enc). Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, PII_KEK_B64
 // (+ PUBLIC_ID_HMAC_KEY_B64 to resolve a usr_ ref). Never printed. Output is counts only.
 // No local backup file is written: analysis_archive_enc IS the encrypted archive (restore = decrypt it and PATCH it back).
@@ -44,23 +46,34 @@ const piiAad = (id) => "inspection_reports:" + id + ":pii";
 const archiveAad = (id) => "inspection_reports:" + id + ":analysis_archive";
 const IDENT_COLS = "inspector_name,company_name,license_no,property_address,buyer_email,seller_email,realtor_email";
 const COLS = "id,public_id,review_status,legal_hold,pii_enc,analysis_data,analysis_archive_enc,report_text_excerpt," + IDENT_COLS;
+const OPERATOR_RX = /^[A-Za-z0-9._@-]{1,64}$/; // code-like label; the audit meta is capped at 64 chars
 const STAFF_ROLES = ["admin", "dispute_analyst"];
 
 class CliError extends Error { constructor(code, exit = 1) { super(code); this.code = code; this.exit = exit; } }
 
 function parseArgs(argv) {
-  const o = { confirm: false, approve: false, ids: null, reviewedBy: null };
+  const o = { confirm: false, approve: false, ids: null, reviewedBy: null, allowEdited: false, operator: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--confirm") o.confirm = true;
     else if (a === "--approve") o.approve = true;
     else if (a === "--env-file") o.envFile = argv[++i];
     else if (a === "--reviewed-by") o.reviewedBy = argv[++i];
+    else if (a === "--allow-edited") o.allowEdited = true;
+    else if (a === "--operator") o.operator = String(argv[++i] || "");
     else if (a === "--ids") o.ids = String(argv[++i] || "").split(",").map((x) => x.trim()).filter(Boolean);
     else throw new CliError("UNKNOWN_ARGUMENT");
   }
   if (o.ids && !o.ids.length) throw new CliError("IDS_EMPTY");
   if (o.reviewedBy && !o.approve) throw new CliError("REVIEWED_BY_ONLY_WITH_APPROVE");
+  if (o.allowEdited && !o.approve) throw new CliError("ALLOW_EDITED_ONLY_WITH_APPROVE");
+  if (o.operator !== null) {
+    if (!o.approve) throw new CliError("OPERATOR_ONLY_WITH_APPROVE");
+    if (!OPERATOR_RX.test(o.operator)) throw new CliError("OPERATOR_INVALID");
+  }
+  if (o.approve && !o.operator) throw new CliError("OPERATOR_REQUIRED");
+  // Approving is per report, after each one was read by staff: never approve everything in one unattended run.
+  if (o.approve && o.confirm && !o.ids) throw new CliError("IDS_REQUIRED_FOR_APPROVE_CONFIRM");
   return o;
 }
 
@@ -288,12 +301,14 @@ async function runApprove(opts, { log = (s) => process.stdout.write(s + "\n"), d
   requireKek();
   db = connect(db);
   const write = !!opts.confirm;
+  if (!opts.operator || !OPERATOR_RX.test(opts.operator)) throw new CliError(opts.operator ? "OPERATOR_INVALID" : "OPERATOR_REQUIRED", 2);
+  if (write && !(opts.ids && opts.ids.length)) throw new CliError("IDS_REQUIRED_FOR_APPROVE_CONFIRM", 2);
   const reviewer = await resolveReviewer(db, opts.reviewedBy); // validated in dry run too
   const requestId = "legacy-approve-" + require("crypto").randomBytes(6).toString("hex");
   const S = {
     mode: write ? "approve-confirm" : "approve-dry-run", scanned: 0, eligible: 0, would_approve: 0, approved: 0,
     skipped_not_pending: 0, skipped_legal_hold: 0, skipped_not_migrated: 0, skipped_vault_undecryptable: 0, skipped_no_identity: 0,
-    failed_gate: 0, failed_audit: 0, failed_approve_write: 0, failed_approve_verify: 0, failed_unexpected: 0, failures: 0,
+    failed_gate: 0, failed_edited: 0, failed_audit: 0, failed_approve_write: 0, failed_approve_verify: 0, failed_unexpected: 0, failures: 0,
   };
   const fail = (k) => { S[k]++; S.failures++; };
 
@@ -312,11 +327,18 @@ async function runApprove(opts, { log = (s) => process.stdout.write(s + "\n"), d
     if (!known.length) { S.skipped_no_identity++; return; }
     S.eligible++;
     try { gate(row.analysis_data, known); } catch (_) { fail("failed_gate"); return; }
+    // analysis_data must be exactly the redacted form of the archived original. Anything else was edited after the
+    // migration and needs the explicit --allow-edited flag (recorded in the audit meta).
+    let expected = null;
+    try { expected = isObj(archive.analysis_data) ? buildPublishable(archive.analysis_data, known) : null; } catch (_) { expected = null; }
+    const unedited = expected ? same(row.analysis_data, expected) : row.analysis_data == null;
+    if (!unedited && !opts.allowEdited) { fail("failed_edited"); return; }
     if (!write) { S.would_approve++; return; }
 
     const target = row.public_id || row.id;
     // Audit FIRST: if the approval cannot be recorded, nothing is published (same rule as review_approve).
-    const audited = await db.audit({ actor: reviewer, action: "review_approve", target_type: "report", target_id: target, request_id: requestId, item_count: 1, meta: { result: "approved", kind: "legacy_migration" } });
+    const audited = await db.audit({ actor: reviewer, action: "review_approve", target_type: "report", target_id: target, request_id: requestId, item_count: 1,
+      meta: { result: "approved", kind: "legacy_migration", operator: opts.operator, allow_edited: !!opts.allowEdited } });
     if (!audited) { fail("failed_audit"); return; }
     const ts = now().toISOString();
     const n = await db.patch(row.id, { review_status: "approved", reviewed_by: reviewer, reviewed_at: ts, published_at: ts },
@@ -353,5 +375,5 @@ async function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { parseArgs, run, runApprove, buildPublishable, knownOf, CliError, ARCHIVE_KIND };
+module.exports = { OPERATOR_RX, parseArgs, run, runApprove, buildPublishable, knownOf, CliError, ARCHIVE_KIND };
 if (require.main === module) main();

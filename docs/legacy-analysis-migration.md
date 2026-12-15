@@ -28,7 +28,18 @@ No local backup file is written. `analysis_archive_enc` is the encrypted archive
 `--ids a,b` (uuid or `rpt_` public id) limits a run.
 
 ### 2. Approve (`--approve`; dry run unless `--confirm`)
-`node scripts/migrate-legacy-analysis.js --approve --reviewed-by <staff uuid | usr_ ref> [--ids ...] [--confirm --env-file ...]`
+`node scripts/migrate-legacy-analysis.js --approve --reviewed-by <staff uuid | usr_ ref> --operator <label> [--ids ...] [--allow-edited] [--confirm --env-file ...]`
+
+- OPERATOR: --operator <label> is required and is recorded in the audit meta (meta.operator). I chose an explicit flag over the OS user:
+  the box is shared by several agents that all run as the same OS user, so the OS user does not say who ran the command. Use a short
+  code-like label (letters, digits, . _ @ -, at most 64 chars), e.g. the operator's staff handle. Never a name or email.
+- UNEDITED: analysis_data must equal the redacted form of the decrypted archive (the exact result of the migrate step). A row edited
+  afterwards is refused (failed_edited) unless --allow-edited is given; that flag is recorded in the audit meta (meta.allow_edited).
+  The PII gate still applies with --allow-edited.
+- IDS: --approve --confirm requires --ids (approve only the reports staff have read). The dry run may omit --ids.
+- WHERE STAFF READ: staff read migrated rows in the staff view, not the review queue. The review queue lists only pending rows that
+  have an analysis_enc; migrated legacy rows have an empty analysis_enc and never appear there. The staff view shows analysis_data
+  (the redacted form) to staff.
 
 Run it ONLY after staff have READ the redacted text of each report. The gate removes the identity values held in the vault and
 anything the regexes recognise (emails, phones, addresses, licence patterns); **bare names that are not in the vault (a homeowner,
@@ -68,13 +79,22 @@ keeps the previous ciphertext (`old_pii_enc`) and other vault keys survive the r
 `filedByName`; the deletion script removes it. Run the backfill only after this code is deployed.
 
 ## Real-run order
-1. Merge (QA first), deploy. Apply `0013_analysis_archive_enc.sql` (and 0012 from the outreach branch when that merges; independent).
-2. `node scripts/backfill-disputes-pii.js` (dry run), then `--confirm`.
-3. `node scripts/migrate-legacy-analysis.js --env-file /workspace/secure-keys/vercel-prod-keys.env` (dry run). Expect
-   `failures: 0`, `would_migrate` = number of legacy rows.
-4. Same with `--confirm`. Expect `migrated` = `would_migrate`, `migrated_pending` = 5, `failures: 0`. Rows stay pending.
-5. Staff read the redacted text of each report (staff views). Fix anything found (bare names) in `analysis_data` by hand.
-6. `node scripts/migrate-legacy-analysis.js --approve --reviewed-by <staff> --env-file ...` (dry run), then `--confirm`.
-7. `node scripts/null-legacy-plaintext.js` (dry run) then `--execute` for any remaining identity plaintext.
-8. Re-check read-only: no report with a non-null `report_text_excerpt`; archives decrypt; public lists render; yearly and
-   update_scores still work.
+1. Merge (QA first) and deploy.
+2. Apply db/migrations/0013_analysis_archive_enc.sql BEFORE any migrate run, including the dry run (the migrate step reads
+   analysis_archive_enc). 0012 belongs to the outreach branch and is independent.
+3. node scripts/backfill-disputes-pii.js (dry run), then --confirm.
+4. node scripts/migrate-legacy-analysis.js --env-file /workspace/secure-keys/vercel-prod-keys.env (dry run). Expect failures: 0,
+   would_migrate = number of legacy rows.
+5. Same with --confirm. Expect migrated = would_migrate, migrated_pending = 5, failures: 0. All 5 stay pending.
+6. QA re-verifies (read-only).
+7. A staff member reads the redacted text of each report in the staff view (not the review queue). Fix anything found (bare names)
+   in analysis_data by hand; an edited row then needs --allow-edited at approval.
+8. node scripts/migrate-legacy-analysis.js --approve --reviewed-by <staff> --operator <label> --ids <ids> --env-file ... (dry run),
+   then the same with --confirm.
+9. QA checks the owner and share views.
+10. node scripts/null-legacy-plaintext.js (dry run) then --execute for any remaining identity plaintext.
+11. Re-check read-only: no report with a non-null report_text_excerpt; archives decrypt; public lists render; yearly and
+    update_scores still work.
+
+scripts/process-deletion-request.js exits with code 5 when a report was skipped because its analysis_archive_enc is unreadable
+(counted as reports_skipped_unreadable_archive), so the skip cannot go unnoticed.

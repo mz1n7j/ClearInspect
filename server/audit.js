@@ -1,7 +1,7 @@
 // Append-only audit log writer (public.audit_log; UPDATE/DELETE blocked by trigger in migration 0003).
 // Records who/what/when/count only: actor uuid, action, target type/id (internal or pseudonymous id),
 // item_count, and non-PII meta (counts, bucket names, finding TYPES). Never names, emails, addresses, paths or text.
-const SAFE_META_KEYS = new Set(["bucket", "kind", "reason_code", "finding_types", "cutoff", "dry_run", "run_id", "level", "result"]);
+const SAFE_META_KEYS = new Set(["bucket", "kind", "reason_code", "finding_types", "cutoff", "dry_run", "run_id", "level", "result", "operator", "allow_edited"]);
 
 function cleanMeta(meta = {}) {
   const out = {};
