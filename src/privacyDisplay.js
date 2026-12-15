@@ -10,7 +10,7 @@ export function formatCityState(r){
 export function locationGroupKey(r){
   const loc=formatCityState(r);
   if(loc)return loc;
-  const d=present(r?.date)||formatWhen(r?.created_at);
+  const d=present(r?.date)||formatWhen(r?.created_at)||present(r?.inspectionYear||r?.inspection_year);
   return d?`Inspected ${d}`:"Date unknown";
 }
 
@@ -39,18 +39,16 @@ export function locationLine(r, dateVal, fallback){
   const loc=formatCityState(r);
   const date=formatWhen(dateVal!==undefined?dateVal:(r&&(r.created_at||r.date)));
   const left=loc||(fallback||"");
-  return metaLine(left, date);
+  const yr=date?"":present(r&&(r.inspectionYear||r.inspection_year||r.report_year));
+  return metaLine(left, date, yr&&`Inspected ${yr}`);
 }
 
-/** Pseudonymous public label. Never a personal name, company, or license. */
+/** Pseudonymous label for a report: its public id ("rpt_..."), shortened. Never a name, company, or license. */
 export function reportLabel(r){
   if(!r||typeof r!=="object")return "Report";
-  const pub=present(r.public_id||r.inspector_public_id||r.inspectorPublicId||r.publicId||"");
-  if(pub)return `Inspector ${pub}`;
-  const id=r.id||r.report_id||"";
-  if(id){
-    const s=String(id);
-    return `Report ${s.slice(0,8)}`;
-  }
+  const pub=present(r.public_id||r.publicId||r.report_public_id||"");
+  if(/^rpt_[A-Za-z0-9_-]{4,}$/.test(pub))return `Report ${pub.slice(0,12)}`;
+  const ref=present(r.report_id||"");
+  if(/^rpt_[A-Za-z0-9_-]{4,}$/.test(ref))return `Report ${ref.slice(0,12)}`;
   return "Report";
 }
