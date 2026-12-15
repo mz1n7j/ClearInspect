@@ -44,6 +44,7 @@ function toPublicReportId(internalId) {
 function hydrateDisputePii(row) {
   if (!row || typeof row !== "object") return row;
   let email = row.filed_by_email || null;
+  let filedByName = row.filed_by_name || null;
   let inspectorName = row.inspector_name || null;
   let propertyAddress = row.property_address || null;
   if (row.pii_enc && process.env.PII_KEK_B64) {
@@ -53,13 +54,14 @@ function hydrateDisputePii(row) {
       const pii = JSON.parse(decryptField(enc, `disputes:${row.id}:pii`));
       if (pii && typeof pii === "object") {
         if (!email && pii.filedByEmail) email = pii.filedByEmail;
+        if (!filedByName && pii.filedByName) filedByName = pii.filedByName;
         if (!inspectorName && pii.inspectorName) inspectorName = pii.inspectorName;
         if (!propertyAddress && pii.propertyAddress) propertyAddress = pii.propertyAddress;
       }
     } catch (_) {}
   }
   const { pii_enc, ...rest } = row;
-  return { ...rest, filed_by_email: email, inspector_name: inspectorName, property_address: propertyAddress };
+  return { ...rest, filed_by_email: email, filed_by_name: filedByName, inspector_name: inspectorName, property_address: propertyAddress };
 }
 const hydrateFiledByEmail = hydrateDisputePii; // back-compat alias used by tests
 const svcHeaders = (extra) => ({
@@ -169,11 +171,12 @@ module.exports = async (req, res) => {
       const id = crypto.randomUUID();
       const identity = {
         filedByEmail: profile?.email || user.email || null,
+        filedByName: profile?.name || null,
         inspectorName: body.inspectorName || null,
         propertyAddress: body.propertyAddress || null,
       };
       let pii_enc = null;
-      if (identity.filedByEmail || identity.inspectorName || identity.propertyAddress) {
+      if (identity.filedByEmail || identity.filedByName || identity.inspectorName || identity.propertyAddress) {
         try {
           const { encryptField } = require("../server/privacy/crypto");
           pii_enc = encryptField(JSON.stringify(identity), `disputes:${id}:pii`);
@@ -193,7 +196,7 @@ module.exports = async (req, res) => {
         reason,
         status: "pending",
         filed_by: profile?.id || user.id,
-        filed_by_name: profile?.name || null,
+        filed_by_name: null, // lives in pii_enc (filedByName); hydrateDisputePii restores it for staff
         filed_by_email: null,
         pii_enc,
       };

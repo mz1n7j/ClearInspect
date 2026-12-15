@@ -260,7 +260,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     if (d.property_address) known.push(d.property_address);
     take("propertyAddress");
     if (filer) {
-      take("filedByEmail"); patch.filed_by_email = null; patch.filed_by_name = null;
+      take("filedByEmail"); take("filedByName"); patch.filed_by_email = null; patch.filed_by_name = null;
       if (d.filed_by_email) known.push(d.filed_by_email);
       if (d.filed_by_name) known.push(d.filed_by_name);
       if (opts.unlinkUser && d.filed_by === userId) patch.filed_by = null;
