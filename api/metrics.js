@@ -49,8 +49,24 @@ module.exports = async function handler(req, res) {
     if (role !== "admin") return res.status(403).json({ error: "Admin access required." });
 
     try {
-      const pr = await fetch(`${SB}/rest/v1/profiles?select=id,email,name,role,created_at,subscription_status,login_count,session_count,active_seconds,last_login_at,last_seen_at,outreach_sent,outreach_batches`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+      const pr = await fetch(`${SB}/rest/v1/profiles?select=id,email,name,role,subscription_status,login_count,session_count,active_seconds,last_login_at,last_seen_at,outreach_sent,outreach_batches`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+      // A failed profiles query (e.g. PostgREST 400) must be an error, not a silently empty users list.
+      if (!pr.ok) { console.error("kpis profiles query failed:", pr.status); return res.status(500).json({ error: "Could not load metrics." }); }
       const profiles = await pr.json();
+
+      // profiles has no created_at column in prod; the signup time lives on auth.users. Read it with the service role
+      // (admin-only endpoint) and join by id. Best-effort: if it fails, created_at is null and the list still loads.
+      const createdById = {};
+      try {
+        for (let page = 1; page <= 50; page++) {
+          const ar = await fetch(SB + "/auth/v1/admin/users?page=" + page + "&per_page=1000", { headers: { apikey: SK, Authorization: "Bearer " + SK } });
+          if (!ar.ok) break;
+          const aj = await ar.json();
+          const list = Array.isArray(aj && aj.users) ? aj.users : Array.isArray(aj) ? aj : [];
+          for (const u of list) if (u && u.id && u.created_at) createdById[u.id] = u.created_at;
+          if (list.length < 1000) break;
+        }
+      } catch (e) { console.error("kpis auth users error:", e.message); }
 
       // reports uploaded per user
       const repMap = {};
@@ -61,7 +77,7 @@ module.exports = async function handler(req, res) {
       } catch (e) { console.error("kpis reports error:", e.message); }
 
       const users = (Array.isArray(profiles) ? profiles : []).map(p => ({
-        email: p.email, name: p.name, role: p.role, created_at: p.created_at, subscription_status: p.subscription_status,
+        email: p.email, name: p.name, role: p.role, created_at: p.created_at || createdById[p.id] || null, subscription_status: p.subscription_status,
         login_count: p.login_count || 0,
         avg_session_seconds: p.session_count ? Math.round((p.active_seconds || 0) / p.session_count) : 0,
         active_seconds: p.active_seconds || 0,
