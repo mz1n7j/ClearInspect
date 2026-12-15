@@ -330,3 +330,16 @@ test("archive: if migration 0013 is not applied (column missing) deletion still 
   const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-2026-0011", "--execute"]);
   assert.strictEqual(S.failures, 0); assert.strictEqual(S.reports_deidentified, 2);
 });
+
+test("archive: an unreadable archive makes the CLI exit non-zero (5), in dry run and execute; a clean run exits 0", async () => {
+  const { main } = require("../scripts/process-deletion-request");
+  const saved = process.exitCode;
+  const cli = async (db, args) => { installFetch(db); process.exitCode = 0; const log = console.log; console.log = () => {}; try { await main(args); } finally { console.log = log; } const c = process.exitCode; process.exitCode = saved; return c; };
+  const bad = makeDb(); const r1 = withArchive(bad, 0);
+  r1.analysis_archive_enc = encryptField(JSON.stringify(archiveOf()), aadArc("99999999-0000-4000-8000-000000000009")); // wrong AAD
+  assert.strictEqual(await cli(bad, ["--email", REQ]), 5, "dry run");
+  assert.strictEqual(await cli(bad, ["--email", REQ, "--request-ref", "DSR-2026-0012", "--execute"]), 5, "execute");
+  const good = makeDb(); withArchive(good, 0);
+  assert.strictEqual(await cli(good, ["--email", REQ]), 0);
+  assert.strictEqual(await cli(good, ["--email", REQ, "--request-ref", "DSR-2026-0013", "--execute"]), 0);
+});

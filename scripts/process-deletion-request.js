@@ -147,7 +147,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
   const runId = `dsr-${now.getTime().toString(36)}`;
   const S = {
     mode: dry ? "dry-run" : "execute", scope: opts.scope, requester_profile_found: false,
-    reports_scanned: 0, reports_matched: 0, reports_skipped_legal_hold: 0, reports_skipped_undecryptable: 0, vaults_unreadable: 0, reports_deidentified: 0,
+    reports_scanned: 0, reports_matched: 0, reports_skipped_legal_hold: 0, reports_skipped_undecryptable: 0, vaults_unreadable: 0, reports_skipped_unreadable_archive: 0, reports_deidentified: 0,
     disputes_matched: 0, disputes_skipped_legal_hold: 0, disputes_deidentified: 0,
     shares_closed: 0, email_sends_scrubbed: 0, correction_requests_scrubbed: 0, photo_objects_deleted: 0,
     failures: 0, audit_failures: 0,
@@ -230,10 +230,11 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
       if (!a.ok) { S.reports_skipped_undecryptable++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
       patch.analysis_enc = encryptField(JSON.stringify(redactDeep(a.vault, known)), analysisAad(row.id));
     }
-    // Legacy raw-data archive (migrate-legacy-analysis.js): same treatment as analysis_enc. Unreadable => skip the report.
+    // Legacy raw-data archive (migrate-legacy-analysis.js): same treatment as analysis_enc. Unreadable => skip the report
+    // (counted apart, and the process exits non-zero so the skip cannot go unnoticed).
     if (row.analysis_archive_enc) {
       const arc = parseVault(row.analysis_archive_enc, analysisArchiveAad(row.id));
-      if (!arc.ok) { S.reports_skipped_undecryptable++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
+      if (!arc.ok) { S.reports_skipped_undecryptable++; S.reports_skipped_unreadable_archive++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
       patch.analysis_archive_enc = encryptField(JSON.stringify(redactDeep(arc.vault, known)), analysisArchiveAad(row.id));
     }
     if (opts.unlinkUser && isSubmitter) patch.submitted_by = null;
@@ -324,7 +325,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
 
 async function main(argv = process.argv.slice(2)) {
   let opts;
-  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.failures ? 4 : S.audit_failures ? 3 : 0; }
+  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.failures ? 4 : S.audit_failures ? 3 : S.reports_skipped_unreadable_archive ? 5 : 0; }
   catch (e) {
     const code = e instanceof CliError ? e.code : "UNEXPECTED_ERROR"; // never echo upstream/error text (could contain PII)
     process.stderr.write(JSON.stringify({ error: code }) + "\n");
