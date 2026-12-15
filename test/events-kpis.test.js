@@ -655,3 +655,143 @@ test("track waits for the write (bounded) and never rejects; deletion helper onl
     assert.ok(!calls.some((c, i) => i > 1 && c.method === "DELETE"), "purge disabled by default");
   } finally { global.fetch = orig; }
 });
+
+// ── QA hold on 97cdd90: bounded, isolated KPI background work ──
+const VERCEL_CTX_SYM = Symbol.for("@vercel/request-context");
+function withVercelContext(fn) {
+  const held = [];
+  const prev = globalThis[VERCEL_CTX_SYM];
+  globalThis[VERCEL_CTX_SYM] = { get: () => ({ waitUntil: (p) => held.push(p) }) };
+  return Promise.resolve().then(() => fn(held)).finally(() => {
+    if (prev === undefined) delete globalThis[VERCEL_CTX_SYM]; else globalThis[VERCEL_CTX_SYM] = prev;
+  });
+}
+function analyzeFetchMock({ hangLookupFor = null, events = [] } = {}) {
+  const ok = (j, s = 200) => ({ ok: s < 400, status: s, headers: { get: () => null }, json: async () => j, text: async () => JSON.stringify(j) });
+  const authCalls = new Map();
+  return async (url, opts = {}) => {
+    const u = String(url); const m = opts.method || "GET";
+    const auth = String((opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "").replace(/^Bearer\s+/i, "");
+    if (u.includes("/auth/v1/user")) {
+      const n = (authCalls.get(auth) || 0) + 1; authCalls.set(auth, n);
+      // The inner handler's own auth check succeeds; the KPI lookup (a later call for the same token) may hang.
+      if (hangLookupFor && hangLookupFor.has(auth) && n > 1) return new Promise(() => {});
+      return ok({ id: BUYER_ID, email: "buyer.person@example.test" });
+    }
+    if (u.includes("/rest/v1/profiles") && m === "GET") return ok([{ id: BUYER_ID, role: "buyer", subscription_status: "free_beta", inspection_count: 0 }]);
+    if (u.includes("api.anthropic.com")) return ok({ content: [{ type: "text", text: JSON.stringify({ trustScore: 80, summary: "Roof shows normal wear." }) }] });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([{}], m === "POST" ? 201 : 200);
+    if (u.includes("/rest/v1/events")) { events.push({ at: Date.now(), body: opts.body && String(opts.body) }); return ok([], 201); }
+    return ok([]);
+  };
+}
+const analyzeReq = (token) => ({ method: "POST", headers: { authorization: `Bearer ${token}` }, body: {
+  mode: "analyze", reportText: "Roof shows wear and the water heater is aged. GFCI missing in the kitchen area.",
+} });
+async function withAnalyzeEnv(fn) {
+  const saved = { ...process.env };
+  Object.assign(process.env, { SUPABASE_URL: "http://sb.local", SUPABASE_SERVICE_KEY: "svc", ANTHROPIC_API_KEY: "x", AI_ANALYSIS_ENABLED: "true", EVENTS_TRACK_TIMEOUT_MS: "300" });
+  const orig = global.fetch;
+  try { return await fn(); } finally {
+    global.fetch = orig;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+}
+const loadAnalyze = () => { delete require.cache[require.resolve("../api/analyze")]; return require("../api/analyze"); };
+
+test("analyze: a hanging user lookup cannot hold the handler beyond the bound (fallback, no waitUntil)", () => withAnalyzeEnv(async () => {
+  delete globalThis[VERCEL_CTX_SYM];
+  const events = [];
+  global.fetch = analyzeFetchMock({ hangLookupFor: new Set(["hang"]), events });
+  const analyze = loadAnalyze();
+  let sentAt = 0;
+  const res = mkRes();
+  const oj = res.json; res.json = function (b) { sentAt = Date.now(); return oj.call(this, b); };
+  const t0 = Date.now();
+  await analyze(analyzeReq("hang"), res);
+  const elapsed = Date.now() - t0;
+  assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+  assert.ok(sentAt && sentAt - t0 < 1000, "response is sent");
+  assert.ok(elapsed < 1500, `handler held ${elapsed}ms; bound is lookup 300ms + write 300ms`);
+  // After the lookup bound the event is still recorded, without a user ref.
+  for (let i = 0; i < 50 && !events.length; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(JSON.parse(events[0].body).user_ref, null);
+}));
+
+test("analyze: on Vercel the lookup+track chain goes to waitUntil and the handler returns right after responding", () => withAnalyzeEnv(async () => {
+  const events = [];
+  global.fetch = analyzeFetchMock({ hangLookupFor: new Set(["hang"]), events });
+  await withVercelContext(async (held) => {
+    const analyze = loadAnalyze();
+    const res = mkRes();
+    const t0 = Date.now();
+    await analyze(analyzeReq("hang"), res);
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+    assert.ok(elapsed < 250, `handler waited ${elapsed}ms although waitUntil was available`);
+    assert.strictEqual(held.length, 1, "chain registered with waitUntil");
+    // The registered chain itself is bounded: it settles after the lookup timeout and still writes the event.
+    const r = await Promise.race([Promise.allSettled(held).then(() => "settled"), new Promise((r) => setTimeout(() => r("hung"), 1500))]);
+    assert.strictEqual(r, "settled");
+    assert.strictEqual(events.length, 1);
+  });
+}));
+
+test("analyze: KPI background work is per-request; a hung lookup in one request does not delay another", () => withAnalyzeEnv(async () => {
+  delete globalThis[VERCEL_CTX_SYM];
+  global.fetch = analyzeFetchMock({ hangLookupFor: new Set(["hang"]) });
+  const analyze = loadAnalyze();
+  const resA = mkRes();
+  const a = analyze(analyzeReq("hang"), resA);
+  await new Promise((r) => setTimeout(r, 50)); // A is now stuck in its post-response lookup
+  const resB = mkRes();
+  const t0 = Date.now();
+  await analyze(analyzeReq("fast"), resB);
+  const bMs = Date.now() - t0;
+  assert.strictEqual(resB.code, 200, JSON.stringify(resB.body));
+  assert.ok(bMs < 250, `request B waited ${bMs}ms on request A's hung lookup`);
+  const ta = Date.now();
+  await a;
+  assert.ok(Date.now() - ta < 1500);
+  assert.strictEqual(resA.code, 200);
+}));
+
+test("signup: the two KPI events are written in parallel under one bounded wait", async () => {
+  const saved = process.env.EVENTS_TRACK_TIMEOUT_MS;
+  process.env.EVENTS_TRACK_TIMEOUT_MS = "300";
+  delete globalThis[VERCEL_CTX_SYM];
+  const orig = global.fetch;
+  const starts = [];
+  const ok = (j, s = 200) => ({ ok: s < 400, status: s, headers: { get: () => null }, json: async () => j, text: async () => JSON.stringify(j) });
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url); const m = opts.method || "GET";
+    if (u.includes("/rest/v1/events")) { starts.push(Date.now()); return new Promise(() => {}); } // events table hangs
+    if (u.includes("/auth/v1/admin/users") && m === "POST") return ok({ id: NEW_USER_ID });
+    if (u.includes("/rest/v1/profiles")) return ok([], m === "POST" ? 201 : 204);
+    return ok([]);
+  };
+  try {
+    delete require.cache[require.resolve("../api/auth")];
+    const res = mkRes();
+    const t0 = Date.now();
+    await require("../api/auth")({ method: "POST", headers: {}, body: { action: "signup", email: "person@example.test", password: "secret", name: "Jane Q Example", role: "buyer" } }, res);
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+    assert.deepStrictEqual(res.body, { success: true });
+    assert.strictEqual(starts.length, 2, "both events started");
+    assert.ok(Math.abs(starts[1] - starts[0]) < 150, "writes start together (parallel)");
+    assert.ok(elapsed < 550, `signup took ${elapsed}ms with hanging events; one 300ms bound expected`);
+  } finally {
+    global.fetch = orig;
+    if (saved === undefined) delete process.env.EVENTS_TRACK_TIMEOUT_MS; else process.env.EVENTS_TRACK_TIMEOUT_MS = saved;
+  }
+});
+
+test("waitUntil is used only inside a Vercel request context; elsewhere track falls back to the bounded wait", async () => {
+  const { loadWaitUntil } = require("../server/events");
+  delete globalThis[VERCEL_CTX_SYM];
+  assert.strictEqual(loadWaitUntil(), null, "package installed but no Vercel context: no waitUntil");
+  await withVercelContext(async () => { assert.strictEqual(typeof loadWaitUntil(), "function"); });
+});

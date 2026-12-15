@@ -77,8 +77,12 @@ module.exports = async function handler(req, res) {
         });
       } catch (_) {}
       // KPI events: awaited (bounded), never throws.
-      await track("signup_completed", { userId, role: safeRole });
-      await track("terms_accepted", { userId, role: safeRole, props: { terms_version: "1.1", source: "signup" } });
+      // Both writes run in parallel under one bounded wait (or one waitUntil), so a hanging events table
+      // costs at most one EVENTS_TRACK_TIMEOUT_MS, not two.
+      await trackMany([
+        ["signup_completed", { userId, role: safeRole }],
+        ["terms_accepted", { userId, role: safeRole, props: { terms_version: "1.1", source: "signup" } }],
+      ]);
       return res.status(200).json({ success: true });
     }
     if (action === "signin") {
@@ -195,4 +199,4 @@ module.exports = async function handler(req, res) {
 };
 
 // KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
-const { track } = require("../server/events");
+const { track, trackMany } = require("../server/events");

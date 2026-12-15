@@ -636,7 +636,7 @@ function normalizeDate(v) {
 // only when analyze (ingest) answers 200 with status "needs_review" (analysis completed and quarantined for
 // staff review). Main's ingest/review code above is untouched. Only the public rpt_ id is recorded, plus a
 // hashed user ref derived inside server/events.js.
-const { track } = require("../server/events");
+const { startEvent, settleBackground, withTimeout, trackTimeoutMs, loadWaitUntil } = require("../server/events");
 const kpiInnerHandler = module.exports;
 const KPI_PUBLIC_ID_RX = /^rpt_[A-Za-z0-9_-]{22}$/;
 async function kpiUserFor(req) {
@@ -663,30 +663,35 @@ module.exports = async function handler(req, res) {
   let code = 200;
   const origStatus = typeof res.status === "function" ? res.status : null;
   if (origStatus) res.status = function (c) { code = c; return origStatus.call(this, c); };
+  // Per-request: only this request's report_analyzed chain is waited on, never another request's.
+  let kpiChain = null;
+  let kpiDeferred = false;
   res.json = function (body) {
-    let p = null;
     try {
       const pub = body && typeof body === "object" ? (body.reportPublicId || body.public_id) : null;
-      if (code === 200 && body && body.status === "needs_review" && body.saved === true && KPI_PUBLIC_ID_RX.test(String(pub || ""))) {
-        // Not fire-and-forget: send the response, then keep the handler pending until the event write settles
-        // (bounded by track's timeout), so the platform does not freeze the function before the write.
-        p = Promise.resolve()
-          .then(() => origJson.call(this, body))
-          .then(() => kpiUserFor(req))
-          .then((u) => track("report_analyzed", { userId: u && u.id, role: u && u.role, props: { source: "analyze", saved: true, report_public_id: pub } }))
+      if (!kpiChain && code === 200 && body && body.status === "needs_review" && body.saved === true && KPI_PUBLIC_ID_RX.test(String(pub || ""))) {
+        // Send the response first, then look up the caller (bounded by EVENTS_TRACK_TIMEOUT_MS, so a hanging
+        // auth/profile fetch cannot hold anything) and write the event. On Vercel the whole chain goes to
+        // waitUntil; otherwise the handler waits for it after the inner handler returns, bounded.
+        const sent = origJson.call(this, body);
+        const lookupMs = trackTimeoutMs();
+        kpiChain = Promise.resolve()
+          .then(() => withTimeout(Promise.resolve().then(() => kpiUserFor(req)), lookupMs, null))
+          .then((u) => startEvent("report_analyzed", { userId: u && u.id, role: u && u.role, props: { source: "analyze", saved: true, report_public_id: pub } }))
           .catch(() => {});
-        kpiPendingLookups.add(p);
-        p.finally(() => kpiPendingLookups.delete(p));
+        if (loadWaitUntil()) {
+          kpiDeferred = true;
+          settleBackground(kpiChain).catch(() => {});
+        }
+        return sent;
       }
-    } catch (_) { p = null; }
-    if (p) return p;
+    } catch (_) {}
     return origJson.call(this, body);
   };
   const result = await kpiInnerHandler(req, res);
-  // Wait for any report_analyzed write started while sending the response (never throws).
-  if (kpiPendingLookups.size) await Promise.allSettled([...kpiPendingLookups]);
+  // Fallback (no waitUntil): wait for this request's lookup + write, at most lookup timeout + write timeout.
+  if (kpiChain && !kpiDeferred) await settleBackground(kpiChain, 2 * trackTimeoutMs());
   return result;
 };
 // Keep main's extra exports on the wrapped handler.
 for (const k of ["sendPartyEmail", "localCoarseExtract", "esc"]) if (kpiInnerHandler[k]) module.exports[k] = kpiInnerHandler[k];
-const kpiPendingLookups = new Set();
