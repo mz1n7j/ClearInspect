@@ -242,6 +242,12 @@ test("flags that need unmerged backend work default to false", () => {
     assert.match(cfg, new RegExp(`export const ${name} = String\\(`), name);
   }
   assert.equal((cfg.match(/\|\| "false"/g) || []).length, 6);
+  // the three VAL flags are default-off build-time constants (direct === "true"
+  // so the bundler can drop their code); test/val.test.js proves the dist
+  for (const name of ["VAL_ENABLED", "UPLOAD_SHARING_CONSENT_ENABLED", "VAL_PDF_ENABLED"]) {
+    assert.match(cfg, new RegExp(`export const ${name} = import\\.meta\\.env\\.VITE_${name} === "true";`), name);
+  }
+  assert.equal((cfg.match(/=== "true";/g) || []).length, 3 + 7, "7 String() flags + 3 direct flags");
   // the founder approved publishing /privacy on Dec 4, 2026
   assert.match(cfg, /VITE_PRIVACY_PAGES_ENABLED\) \|\| "true"/);
   // the photo tab and dispute filing are gated by those flags
