@@ -14,6 +14,12 @@ module.exports = async function handler(req, res) {
 
   // BILLING OFF (default): no Stripe session is created, nothing is charged, no subscription state is written.
   if (!billingEnabled() && ["signup_checkout", "confirm_signup", "checkout", "cancel"].includes(action)) {
+    // Reserved billing events are no-ops while BILLING_ENABLED is off (no writes, no network).
+    const billingEvent =
+      action === "cancel" ? "subscription_canceled" :
+      action === "confirm_signup" ? "checkout_completed" :
+      "checkout_started";
+    track(billingEvent, { props: { source: action } });
     return sendFreeBeta(res);
   }
 
@@ -253,3 +259,6 @@ module.exports = async function handler(req, res) {
     return sendError(res, 500, "SERVER_ERROR");
   }
 };
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+const { track } = require("../server/events");

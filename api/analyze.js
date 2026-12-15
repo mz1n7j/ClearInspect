@@ -18,8 +18,9 @@ const { prepareForLLM } = require("../server/privacy/llm");
 const { redactDeep, scrubKnown, assertPublishable, scanDeep } = require("../server/privacy/redact");
 const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELDS } = require("../server/privacy/allowlist");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
-const { toReportView, reportPublicId, knownIdentity, isApproved } = require("../server/privacy/views");
+const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
+const { allowedPhotoKey, MAX_PHOTO_PATHS } = require("../server/privacy/photoPath");
 const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
 
@@ -34,7 +35,6 @@ const AI_DISABLED_BODY = Object.freeze({
 });
 
 const ROUTE = "/api/analyze";
-const RETENTION_DAYS = 90; // privacy policy: identifiable originals deleted within 90 days (api/retention.js)
 const UUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const piiAad = (id) => `inspection_reports:${id}:pii`;
@@ -242,7 +242,23 @@ module.exports = async function handler(req, res) {
       }
       if (resolvedYear && resolvedAge == null) resolvedAge = now.getFullYear() - resolvedYear;
 
-      // Save the quarantined record FIRST. No plaintext identity, no excerpt; originals purge after 90 days.
+      // Photos may only be attached under the caller's user-id prefix (or this report's id). Reject the
+      // whole ingest if any path is outside that, malformed, too long, or too many (P10) — never silently drop
+      // or truncate. The canonical (strict-normalised) key is what gets stored.
+      const attachedPhotos = [];
+      const photoList = Array.isArray(photos) ? photos : [];
+      const rejectPhotos = () => res.status(400).json({ error: "PHOTO_PATH_REJECTED", code: "PHOTO_PATH_REJECTED" });
+      if (photoList.length > MAX_PHOTO_PATHS) return rejectPhotos();
+      const photoBucket = process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos";
+      for (const p of photoList) {
+        if (!p || typeof p !== "object") continue;
+        if (p.path == null) continue;
+        const key = allowedPhotoKey(p.path, { userId, reportId: id, publicId: public_id, bucket: photoBucket });
+        if (!key) return rejectPhotos();
+        attachedPhotos.push({ path: key, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) });
+      }
+
+      // Save the quarantined record FIRST. No plaintext identity, no excerpt; reports are retained (never auto-purged).
       const saved = await sbPost("inspection_reports", {
         id, public_id, submitted_by: userId,
         inspector_name: null, company_name: null, license_no: null, property_address: null,
@@ -253,11 +269,9 @@ module.exports = async function handler(req, res) {
         state: loc.state || null, city: loc.city || null, zip3: loc.zip3 || null,
         report_year: inspDate ? Number(inspDate.slice(0, 4)) : now.getFullYear(),
         year_built: resolvedYear || null, property_type: resolvedType || null,
-        report_photos: Array.isArray(photos) ? photos.filter((p) => p && typeof p.path === "string" && /^[A-Za-z0-9_\/.-]{1,200}$/.test(p.path))
-          .slice(0, 100).map((p) => ({ path: p.path, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) })) : [],
+        report_photos: attachedPhotos,
         status: "analyzing", review_status: "pending",
         quarantined_at: now.toISOString(),
-        purge_originals_after: new Date(now.getTime() + RETENTION_DAYS * 864e5).toISOString(),
         created_at: now.toISOString(),
       });
       if (!saved) return sendError(res, 500, "INGEST_SAVE_FAILED", requestId);
@@ -378,8 +392,9 @@ ${clean}`, 3000, true);
     if (mode === "resend_email") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,submitted_by,created_at,review_status");
+      const report = await findReport(body.reportId, "id,submitted_by,created_at,review_status,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
+      if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (report.created_at < new Date(Date.now() - 5 * 365 * 864e5).toISOString()) return res.status(403).json({ error: "Reports older than 5 years cannot be resent." });
       const recipientType = ["buyer", "seller", "realtor"].includes(body.recipientType) ? body.recipientType : null;
@@ -391,8 +406,9 @@ ${clean}`, 3000, true);
     if (mode === "send_party_emails") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at");
+      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
+      if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (!isApproved(report)) return res.status(409).json({ error: "REPORT_PENDING_REVIEW" });
       const idn = identityOf(report);
@@ -414,7 +430,7 @@ ${clean}`, 3000, true);
       const v = await viewer();
       if (!v) return;
       const { search, filterYear, filterRisk } = body;
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,archived_at,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
       // P0 hotfix rule kept: non-staff queries never read fraud_risk / inspector_grade (staff-only).
       // Legal ruling: the 0-100 sub-score columns are staff-only too, so non-staff queries never read them.
       const NON_STAFF_HIDDEN_COLS = new Set(["fraud_risk", "inspector_grade", "license_hash",
@@ -425,13 +441,14 @@ ${clean}`, 3000, true);
       if (v.staff && /^(Low|Moderate|High)$/.test(String(filterRisk || ""))) query += `&fraud_risk=eq.${filterRisk}`; // staff-only filter
       // Individual report list: non-staff see ONLY their own reports (matches main/#1). Other users' reports,
       // even staff-approved ones, never appear here; k-gated aggregates are served separately.
-      if (!v.staff) query += `&submitted_by=eq.${encodeURIComponent(v.user.id)}`;
+      if (!v.staff) query += `&submitted_by=eq.${encodeURIComponent(v.user.id)}&archived_at=is.null`;
       const rows = await sbGet(query);
       const index = v.staff ? null : await fetchGroupIndex(sbGet);
       let reports = [];
       for (const r of rows) {
         const isOwner = r.submitted_by === v.user.id;
         if (!v.staff && !isOwner) continue; // defense in depth: own reports only
+        if (!v.staff && isArchived(r)) continue; // unpublished: hidden from every non-staff view
         const out = toReportView(r, { staff: v.staff, isOwner, index });
         if (!out) continue;
         out.can_flag = isOwner; // impacted_sale is owner-writable only
@@ -444,31 +461,35 @@ ${clean}`, 3000, true);
       return res.status(200).json({ reports, viewerRole: v.role });
     }
 
-    // ── DELETE REPORT (admin only) ───────────────────────────
+    // ── DELETE REPORT (admin only): archive / unpublish. The action name is unchanged so the
+    // frontend keeps working. Reports, photos, children and the identity vault are NEVER hard-deleted
+    // (privacy policy). Hidden from every non-staff view and from rankings. Refused under legal hold.
     if (mode === "delete_report") {
       const v = await viewer();
       if (!v) return;
       if (v.role !== "admin") return res.status(403).json({ error: "Only admins can delete reports." });
-      const report = await findReport(body.reportId, "id,public_id,report_photos");
+      const report = await findReport(body.reportId, "id,public_id,status,archived_at,legal_hold");
       if (!report) return res.status(404).json({ error: "Report not found." });
-      for (const t of ["email_sends", "report_shares", "correction_requests"]) {
-        try {
-          const cr = await fetch(`${SB}/rest/v1/${t}?report_id=eq.${encodeURIComponent(report.id)}`, { method: "DELETE", headers: { ...sbHeaders, "Prefer": "return=minimal" } });
-          if (!cr.ok) log("error", "delete child failed", { status: cr.status });
-        } catch (_) { log("error", "delete child threw"); }
-      }
-      const r = await fetch(`${SB}/rest/v1/inspection_reports?id=eq.${encodeURIComponent(report.id)}`, { method: "DELETE", headers: { ...sbHeaders, "Prefer": "return=minimal" } });
-      if (!r.ok) { log("error", "delete report failed", { status: r.status }); return sendError(res, 500, "DELETE_FAILED", requestId); }
-      await writeAudit({ SB, SK }, { actor: v.user.id, action: "report_delete", target_type: "report", target_id: reportPublicId(report) || null, request_id: requestId, item_count: 1 });
-      return res.status(200).json({ success: true });
+      if (report.legal_hold === true) return res.status(403).json({ error: "LEGAL_HOLD", code: "LEGAL_HOLD" });
+      // Fail closed if we could not read the hold flag (migration 0008 not applied).
+      if (report.legal_hold !== false) return sendError(res, 503, "LEGAL_HOLD_COLUMN_MISSING", requestId);
+      if (isArchived(report)) return res.status(200).json({ success: true, archived: true });
+      const nowIso = new Date().toISOString();
+      const ok = await sbPatch(`inspection_reports?id=eq.${encodeURIComponent(report.id)}&legal_hold=eq.false`, {
+        status: "archived", archived_at: nowIso, archived_by: v.user.id, published_at: null,
+      });
+      if (!ok) return sendError(res, 500, "ARCHIVE_FAILED", requestId);
+      await writeAudit({ SB, SK }, { actor: v.user.id, action: "report_archive", target_type: "report", target_id: reportPublicId(report) || null, request_id: requestId, item_count: 1, meta: { kind: "unpublish" } });
+      return res.status(200).json({ success: true, archived: true });
     }
 
     // ── FLAG SALE IMPACT (realtor who loaded the report, or admin) ──
     if (mode === "flag_impact") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,submitted_by");
+      const report = await findReport(body.reportId, "id,submitted_by,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
+      if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (report.submitted_by !== v.user.id) return res.status(403).json({ error: "Only the report owner can flag a sale impact." });
       const flag = !!body.impacted;
       const ok = await sbPatch(`inspection_reports?id=eq.${encodeURIComponent(report.id)}`, { impacted_sale: flag, impacted_sale_at: flag ? new Date().toISOString() : null, impacted_sale_by: flag ? v.user.id : null });
@@ -631,3 +652,54 @@ function normalizeDate(v) {
   if (m) { const mo = months[m[1].toLowerCase()]; if (mo) return `${m[3]}-${mo}-${m[2].padStart(2,"0")}`; }
   return "";
 }
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+// report_analyzed is observed from the outside: the exported handler is wrapped, and the event is recorded
+// only when analyze (ingest) answers 200 with status "needs_review" (analysis completed and quarantined for
+// staff review). Main's ingest/review code above is untouched. Only the public rpt_ id is recorded, plus a
+// hashed user ref derived inside server/events.js.
+const { track } = require("../server/events");
+const kpiInnerHandler = module.exports;
+const KPI_PUBLIC_ID_RX = /^rpt_[A-Za-z0-9_-]{22}$/;
+async function kpiUserFor(req) {
+  const SB = process.env.SUPABASE_URL, SK = process.env.SUPABASE_SERVICE_KEY;
+  const m = String((req.headers && (req.headers.authorization || req.headers.Authorization)) || "").match(/^Bearer\s+(\S+)\s*$/i);
+  if (!SB || !SK || !m) return null;
+  try {
+    const r = await fetch(`${SB}/auth/v1/user`, { headers: { apikey: SK, Authorization: `Bearer ${m[1]}` } });
+    const u = r.ok ? await r.json() : null;
+    if (!u || !u.id) return null;
+    let role = null;
+    try {
+      const pr = await fetch(`${SB}/rest/v1/profiles?id=eq.${encodeURIComponent(u.id)}&select=role`, { headers: { apikey: SK, Authorization: `Bearer ${SK}` } });
+      const rows = pr.ok ? await pr.json() : [];
+      role = Array.isArray(rows) && rows[0] ? rows[0].role : null;
+    } catch (_) {}
+    return { id: u.id, role };
+  } catch (_) { return null; }
+}
+module.exports = async function handler(req, res) {
+  const mode = req && req.body && req.body.mode;
+  if (req.method !== "POST" || mode !== "analyze" || typeof res.json !== "function") return kpiInnerHandler(req, res);
+  const origJson = res.json;
+  let code = 200;
+  const origStatus = typeof res.status === "function" ? res.status : null;
+  if (origStatus) res.status = function (c) { code = c; return origStatus.call(this, c); };
+  res.json = function (body) {
+    try {
+      const pub = body && typeof body === "object" ? (body.reportPublicId || body.public_id) : null;
+      if (code === 200 && body && body.status === "needs_review" && body.saved === true && KPI_PUBLIC_ID_RX.test(String(pub || ""))) {
+        const p = kpiUserFor(req).then((u) => {
+          track("report_analyzed", { userId: u && u.id, role: u && u.role, props: { source: "analyze", saved: true, report_public_id: pub } });
+        }).catch(() => {});
+        kpiPendingLookups.add(p);
+        p.finally(() => kpiPendingLookups.delete(p));
+      }
+    } catch (_) {}
+    return origJson.call(this, body);
+  };
+  return kpiInnerHandler(req, res);
+};
+// Keep main's extra exports on the wrapped handler.
+for (const k of ["sendPartyEmail", "localCoarseExtract", "esc"]) if (kpiInnerHandler[k]) module.exports[k] = kpiInnerHandler[k];
+const kpiPendingLookups = new Set();
