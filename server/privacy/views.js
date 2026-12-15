@@ -95,7 +95,7 @@ function gateApprovedAnalysis(row, opts = {}) {
 
 function assignViewId(out, row, public_id, staff) {
   if (!out) return out;
-  delete out.pii_enc; delete out.analysis_enc; delete out.analysis_archive_enc; delete out.report_text_excerpt;
+  delete out.pii_enc; delete out.analysis_enc; delete out.analysis_archive_enc; delete out.analysis_archived_at; delete out.analysis_archive_handled_at; delete out.report_text_excerpt;
   delete out.license_hash;
   // Every client (including staff) uses rpt_ public ids. Endpoints resolve them server-side.
   if (public_id) { out.id = public_id; out.public_id = public_id; out.reportPublicId = public_id; }

@@ -36,6 +36,7 @@ const { redactDeep, assertPublishable } = require("../server/privacy/redact");
 const { toPublicAnalysis } = require("../server/privacy/allowlist");
 const { knownIdentity } = require("../server/privacy/views");
 const { writeAudit } = require("../server/audit");
+const { decryptArchiveAudited } = require("../server/privacy/archiveAccess");
 
 const PAGE = 200;
 const MAX_PAGES = 500;
@@ -45,14 +46,14 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const piiAad = (id) => "inspection_reports:" + id + ":pii";
 const archiveAad = (id) => "inspection_reports:" + id + ":analysis_archive";
 const IDENT_COLS = "inspector_name,company_name,license_no,property_address,buyer_email,seller_email,realtor_email";
-const COLS = "id,public_id,review_status,legal_hold,pii_enc,analysis_data,analysis_archive_enc,report_text_excerpt," + IDENT_COLS;
-const OPERATOR_RX = /^[A-Za-z0-9._@-]{1,64}$/; // code-like label; the audit meta is capped at 64 chars
+const COLS = "id,public_id,review_status,legal_hold,pii_enc,analysis_data,analysis_archive_enc,analysis_archived_at,report_text_excerpt," + IDENT_COLS;
+const OPERATOR_RX = /^[A-Za-z0-9._-]{1,64}$/; // no "@": email-shaped labels are rejected // code-like label; the audit meta is capped at 64 chars
 const STAFF_ROLES = ["admin", "dispute_analyst"];
 
 class CliError extends Error { constructor(code, exit = 1) { super(code); this.code = code; this.exit = exit; } }
 
 function parseArgs(argv) {
-  const o = { confirm: false, approve: false, ids: null, reviewedBy: null, allowEdited: false, operator: null };
+  const o = { confirm: false, approve: false, ids: null, reviewedBy: null, allowEdited: false, operator: null, reason: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--confirm") o.confirm = true;
@@ -60,17 +61,18 @@ function parseArgs(argv) {
     else if (a === "--env-file") o.envFile = argv[++i];
     else if (a === "--reviewed-by") o.reviewedBy = argv[++i];
     else if (a === "--allow-edited") o.allowEdited = true;
-    else if (a === "--operator") o.operator = String(argv[++i] || "");
+    else if (a === "--operator") { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new CliError("MISSING_VALUE_FOR_OPERATOR"); o.operator = String(v); }
+    else if (a === "--reason") { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new CliError("MISSING_VALUE_FOR_REASON"); o.reason = String(v); }
     else if (a === "--ids") o.ids = String(argv[++i] || "").split(",").map((x) => x.trim()).filter(Boolean);
     else throw new CliError("UNKNOWN_ARGUMENT");
   }
   if (o.ids && !o.ids.length) throw new CliError("IDS_EMPTY");
   if (o.reviewedBy && !o.approve) throw new CliError("REVIEWED_BY_ONLY_WITH_APPROVE");
   if (o.allowEdited && !o.approve) throw new CliError("ALLOW_EDITED_ONLY_WITH_APPROVE");
-  if (o.operator !== null) {
-    if (!o.approve) throw new CliError("OPERATOR_ONLY_WITH_APPROVE");
-    if (!OPERATOR_RX.test(o.operator)) throw new CliError("OPERATOR_INVALID");
-  }
+  if (o.operator !== null && !OPERATOR_RX.test(o.operator)) throw new CliError("OPERATOR_INVALID");
+  if (!o.operator) throw new CliError("OPERATOR_REQUIRED"); // every run may decrypt the archive: the operator is audited
+  if (o.reason !== null && !OPERATOR_RX.test(o.reason)) throw new CliError("REASON_INVALID");
+  if (!o.reason) throw new CliError("REASON_REQUIRED"); // Legal: every archive decrypt records a reason
   if (o.approve && !o.operator) throw new CliError("OPERATOR_REQUIRED");
   // Approving is per report, after each one was read by staff: never approve everything in one unattended run.
   if (o.approve && o.confirm && !o.ids) throw new CliError("IDS_REQUIRED_FOR_APPROVE_CONFIRM");
@@ -170,6 +172,12 @@ function connect(db) {
   return makeDb(SB, SK);
 }
 function requireKek() { try { encryptField("probe", "probe"); } catch (_) { throw new CliError("PII_KEK_B64_NOT_CONFIGURED", 2); } }
+const isAccessErr = (e) => !!e && typeof e.code === "string" && e.code.startsWith("ARCHIVE_");
+// The ONLY way this script decrypts analysis_archive_enc: staff-run script, operator + reason required, audit row first.
+const archiveReader = (db, opts) => (row, reason) => decryptArchiveAudited({
+  enc: row.analysis_archive_enc, id: row.id, target: row.public_id || row.id,
+  caller: { kind: "script", operator: opts.operator }, reason: opts.reason, audit: (entry) => db.audit(entry),
+});
 const wanted = (opts, row) => !opts.ids || opts.ids.includes(row.id) || (row.public_id && opts.ids.includes(row.public_id));
 
 // ── MIGRATE ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -182,11 +190,12 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), db, gate
     eligible: 0, would_migrate: 0, migrated: 0, migrated_pending: 0, migrated_approved: 0, migrated_other_status: 0, resumed: 0, already_migrated: 0,
     skipped_legal_hold: 0, skipped_nothing_to_migrate: 0, skipped_already_clean: 0, skipped_archive_unreadable: 0,
     skipped_vault_undecryptable: 0, skipped_no_identity: 0, skipped_archive_mismatch: 0,
-    failed_gate: 0, failed_roundtrip: 0, failed_archive_write: 0, failed_archive_verify: 0, failed_publish_write: 0, failed_publish_verify: 0, failed_unexpected: 0,
+    failed_gate: 0, failed_roundtrip: 0, failed_archive_write: 0, failed_archive_verify: 0, failed_publish_write: 0, failed_publish_verify: 0, failed_archive_audit: 0, failed_unexpected: 0,
     excerpts_to_null: 0, excerpts_nulled: 0, failures: 0,
   };
   const fail = (k) => { S[k]++; S.failures++; };
 
+  const decryptArchive = archiveReader(db, opts);
   async function processRow(row) {
     if (row.legal_hold !== false) { S.skipped_legal_hold++; return; }
     // analysis_data must be absent or a JSON object. Anything else (string, array, number) cannot be gated: fail
@@ -207,7 +216,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), db, gate
     let archive = null;
     if (hasArchive) {
       let a;
-      try { a = decryptJson(row.analysis_archive_enc, archiveAad(row.id)); } catch (_) { S.skipped_archive_unreadable++; return; }
+      try { a = await decryptArchive(row, "legacy_migration_resume_check"); } catch (e) { if (isAccessErr(e)) { fail("failed_archive_audit"); return; } S.skipped_archive_unreadable++; return; }
       if (!isObj(a) || a.kind !== ARCHIVE_KIND) { S.skipped_archive_unreadable++; return; }
       archive = a;
       const rawNow = hasAnalysis ? row.analysis_data : null;
@@ -234,7 +243,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), db, gate
     if (!archive) {
       try {
         enc = encryptField(JSON.stringify(payload), archiveAad(row.id));
-        if (!same(decryptJson(enc, archiveAad(row.id)), payload)) throw new Error("mismatch");
+        if (!same(JSON.parse(decryptField(enc, archiveAad(row.id))), payload)) throw new Error("mismatch");
       } catch (_) { fail("failed_roundtrip"); return; }
     }
     if (hasExcerpt) S.excerpts_to_null++;
@@ -243,11 +252,12 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), db, gate
     // 1. archive (skipped when resuming)
     if (!archive) {
       const guard = row.analysis_archive_enc === null ? "&analysis_archive_enc=is.null" : "";
-      if ((await db.patch(row.id, { analysis_archive_enc: enc }, guard + "&legal_hold=eq.false")) !== 1) { fail("failed_archive_write"); return; }
+      const archivedAt = new Date().toISOString(); // per-row migration timestamp (future purge job keys on it)
+      if ((await db.patch(row.id, { analysis_archive_enc: enc, analysis_archived_at: archivedAt }, guard + "&legal_hold=eq.false")) !== 1) { fail("failed_archive_write"); return; }
       let back = null;
-      try { back = await db.one(row.id, "id,analysis_archive_enc,analysis_data,report_text_excerpt"); } catch (_) { back = null; }
+      try { back = await db.one(row.id, "id,analysis_archive_enc,analysis_archived_at,analysis_data,report_text_excerpt"); } catch (_) { back = null; }
       let ok = false;
-      try { ok = !!back && same(decryptJson(back.analysis_archive_enc, archiveAad(row.id)), payload) && same(back.analysis_data, raw) && (!hasExcerpt || same(back.report_text_excerpt, row.report_text_excerpt)); } catch (_) { ok = false; }
+      try { ok = !!back && !!back.analysis_archived_at && same(await decryptArchive(back, "legacy_migration_verify"), payload) && same(back.analysis_data, raw) && (!hasExcerpt || same(back.report_text_excerpt, row.report_text_excerpt)); } catch (_) { ok = false; }
       if (!ok) { fail("failed_archive_verify"); return; } // analysis_data untouched
     }
 
@@ -308,16 +318,17 @@ async function runApprove(opts, { log = (s) => process.stdout.write(s + "\n"), d
   const S = {
     mode: write ? "approve-confirm" : "approve-dry-run", scanned: 0, eligible: 0, would_approve: 0, approved: 0,
     skipped_not_pending: 0, skipped_legal_hold: 0, skipped_not_migrated: 0, skipped_vault_undecryptable: 0, skipped_no_identity: 0,
-    failed_gate: 0, failed_edited: 0, failed_audit: 0, failed_approve_write: 0, failed_approve_verify: 0, failed_unexpected: 0, failures: 0,
+    failed_gate: 0, failed_edited: 0, failed_audit: 0, failed_approve_write: 0, failed_approve_verify: 0, failed_archive_audit: 0, failed_unexpected: 0, failures: 0,
   };
   const fail = (k) => { S[k]++; S.failures++; };
 
+  const decryptArchive = archiveReader(db, opts);
   async function processRow(row) {
     if (row.review_status !== "pending") { S.skipped_not_pending++; return; }
     if (row.legal_hold !== false) { S.skipped_legal_hold++; return; }
     // Must have been through the migrate step: verified archive present, excerpt gone, analysis_data an object.
     let archive = null;
-    try { archive = isEmptyJson(row.analysis_archive_enc) ? null : decryptJson(row.analysis_archive_enc, archiveAad(row.id)); } catch (_) { archive = null; }
+    try { archive = isEmptyJson(row.analysis_archive_enc) ? null : await decryptArchive(row, "legacy_migration_approve_check"); } catch (e) { if (isAccessErr(e)) { fail("failed_archive_audit"); return; } archive = null; }
     const hasExcerpt = row.report_text_excerpt != null && String(row.report_text_excerpt) !== "";
     if (!archive || archive.kind !== ARCHIVE_KIND || hasExcerpt || !isObj(row.analysis_data)) { S.skipped_not_migrated++; return; }
     let vault;

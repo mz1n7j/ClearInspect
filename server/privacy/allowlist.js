@@ -231,7 +231,7 @@ const LEGACY_REPORT_FORBIDDEN_KEYS = [
   "inspector_name", "company_name", "license_no", "report_text_excerpt",
   "report_photos", "submitted_by", "emailBuyer", "emailSeller",
   "emailRealtor", "street", "address", "zip5", "zip", "inspector_public_id",
-  "year_built", "pii_enc", "analysis_enc", "analysis_archive_enc",
+  "year_built", "pii_enc", "analysis_enc", "analysis_archive_enc", "analysis_archived_at", "analysis_archive_handled_at",
   ...STAFF_ONLY_KEYS,
 ];
 
