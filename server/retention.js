@@ -19,7 +19,7 @@
 // is exactly "true" (api/retention.js runs this as a dry run otherwise).
 const { writeAudit } = require("./audit");
 const { safeLog } = require("./privacy/log");
-const { normalizeStoragePath, pathPrefix, parseUtc } = require("./privacy/photoPath");
+const { referenceKeys, parseUtc } = require("./privacy/photoPath");
 
 const ABANDONED_UPLOAD_DAYS = 90;
 // Quarantine ingests in these states never became a report and may be cleaned up. "approved" is never deleted.
@@ -28,12 +28,12 @@ const DAY_MS = 864e5;
 const PAGE = 500;
 const MAX_PAGES = 20;
 
+// Every key a stored reference might refer to (leading slash, bucket prefix, URL encoding, backslashes, ./ ../, ?/#).
 function photoPaths(list, bucket) {
   const out = [];
   for (const p of Array.isArray(list) ? list : []) {
     const raw = typeof p === "string" ? p : p && typeof p.path === "string" ? p.path : "";
-    const n = normalizeStoragePath(raw, bucket);
-    if (n) out.push(n);
+    for (const k of referenceKeys(raw, bucket)) out.push(k);
   }
   return out;
 }
@@ -78,7 +78,7 @@ async function listExpiredObjects(db, bucket, cutoffMs) {
         const full = prefix ? `${prefix}/${e.name}` : e.name;
         if (!e.id) { if (depth < 3) await walk(full, depth + 1); continue; } // folder
         const created = parseUtc(e.created_at || e.updated_at || "");
-        if (Number.isFinite(created) && created <= cutoffMs) expired.push(normalizeStoragePath(full, bucket) || full);
+        if (Number.isFinite(created) && created <= cutoffMs) expired.push(full); // keep the real object key for deletion; comparison uses referenceKeys()
       }
       if (entries.length < PAGE) break;
     }
@@ -87,10 +87,14 @@ async function listExpiredObjects(db, bucket, cutoffMs) {
   return expired;
 }
 
+function isReferenced(path, refs, bucket) {
+  for (const k of referenceKeys(path, bucket)) if (refs.has(k)) return true;
+  return false;
+}
+
 function isHeldPath(path, heldPrefixes, bucket) {
-  const n = normalizeStoragePath(path, bucket) || path;
-  const head = pathPrefix(n, bucket);
-  return heldPrefixes.has(head) || heldPrefixes.has(n);
+  for (const k of referenceKeys(path, bucket)) if (heldPrefixes.has(k) || heldPrefixes.has(k.split("/")[0])) return true;
+  return false;
 }
 
 // Every photo path referenced by a report or a saved template, plus prefixes of legal-hold reports.
@@ -109,14 +113,18 @@ async function referencedPhotoPaths(db, bucket) {
     if (rows.length < PAGE) break;
     if (page === MAX_PAGES * 10 - 1) throw Object.assign(new Error("REFERENCE_SCAN_INCOMPLETE"), { status: 0 });
   }
-  const RX = /(?:\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp)/gi;
+  const RX = /[^\s"'<>()]+\.(?:jpe?g|png|webp)(?:[?#][^\s"'<>()]*)?/gi;
+  const addTemplateRefs = (v, depth = 0) => {
+    if (depth > 12 || v == null) return;
+    if (typeof v === "string") {
+      if (/\.(?:jpe?g|png|webp)\b/i.test(v)) { for (const k of referenceKeys(v, bucket)) refs.add(k); for (const m of v.match(RX) || []) for (const k of referenceKeys(m, bucket)) refs.add(k); }
+    } else if (Array.isArray(v)) for (const x of v) addTemplateRefs(x, depth + 1);
+    else if (typeof v === "object") for (const x of Object.values(v)) addTemplateRefs(x, depth + 1);
+  };
   for (let page = 0; page < MAX_PAGES * 10; page++) {
     const rows = await db.get(`inspector_templates?select=user_id,template&order=user_id.asc&limit=${PAGE}&offset=${page * PAGE}`);
     for (const r of rows) {
-      for (const m of JSON.stringify(r.template || {}).match(RX) || []) {
-        const n = normalizeStoragePath(m, bucket);
-        if (n) refs.add(n);
-      }
+      addTemplateRefs(r.template || {});
     }
     if (rows.length < PAGE) break;
     if (page === MAX_PAGES * 10 - 1) throw Object.assign(new Error("REFERENCE_SCAN_INCOMPLETE"), { status: 0 });
@@ -136,7 +144,7 @@ async function runRetention({ SB, SK, now = new Date(), dryRun = false, bucket =
   try {
     const { refs, heldPrefixes } = await referencedPhotoPaths(db, bucket); // throws => skip the sweep entirely
     const expired = (await listExpiredObjects(db, bucket, cutoff.getTime()))
-      .filter((p) => !refs.has(normalizeStoragePath(p, bucket) || p) && !isHeldPath(p, heldPrefixes, bucket));
+      .filter((p) => !isReferenced(p, refs, bucket) && !isHeldPath(p, heldPrefixes, bucket));
     for (let i = 0; i < expired.length; i += 100) {
       const chunk = expired.slice(i, i + 100);
       if (dryRun) { summary.abandoned_photo_objects_deleted += chunk.length; continue; }

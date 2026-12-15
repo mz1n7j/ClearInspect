@@ -263,3 +263,36 @@ test("S4b: --email and --user-id must name the same account; a mismatch refuses 
   assert.strictEqual(S.requester_profile_found, true);
   assert.ok(S.reports_deidentified >= 1);
 });
+
+test("S4b lows: fullwidth, zero-width, %40 / =40 / entity-encoded and soft-wrapped forms of the requester's email are redacted; unrelated text and scores survive", async () => {
+  const { scrubKnown, foldText } = require("../server/privacy/redact");
+  const FW = (s) => s.replace(/[a-z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0)).replace(/@/g, "\uff20").replace(/\./g, "\uff0e");
+  const cases = {
+    fullwidth: FW("buyer.test@example.test"),
+    fullwidthAt: "buyer.test\uff20example.test",
+    zeroWidth: "b\u200buyer.t\u200be\u2060st@exa\ufeffmple.te\u00adst",
+    percent: "buyer.test%40example.test",
+    qp: "buyer.test=40example.test",
+    qpDot: "buyer=2Etest=40example=2Etest",
+    entity: "buyer.test&#64;example.test",
+    softWrap: "buyer.test=\n@example.test",
+    mixed: "B\u200bU Y E R\uff0eTEST (at) example [dot] test",
+    ideographicDot: "buyer\u3002test@example\u3002test",
+  };
+  for (const [name, form] of Object.entries(cases)) {
+    const out = scrubKnown(`Contact ${form} today. Score 77.`, [REQ]);
+    assert.ok(!/buyer|example|test@/i.test(out.replace(/\[REDACTED\]/g, "")), `${name}: ${out}`);
+    assert.match(out, /Contact \[REDACTED\] today\. Score 77\./, name);
+  }
+  assert.strictEqual(scrubKnown("buyers and examples are not an email: tests@host", [REQ]).includes("[REDACTED]"), false, "partial words are not redacted");
+  assert.strictEqual(foldText("a\u200b b").text, "a b");
+  // End to end through the script: stored analysis is rewritten without any of those forms and keeps its score.
+  const db = makeDb();
+  db.inspection_reports[0].analysis_data = { summary: Object.values(cases).join(" | "), trustScore: 77 };
+  db.inspection_reports[0].analysis_enc = encryptField(JSON.stringify(db.inspection_reports[0].analysis_data), aadA(rid(1)));
+  const { S } = await go(db, ["--email", REQ, "--request-ref", "DSR-S4B2", "--execute"]);
+  assert.strictEqual(S.failures, 0);
+  const flat = JSON.stringify(db.inspection_reports[0].analysis_data);
+  assert.ok(!/buyer|example|\u200b|%40|=40|&#64;/i.test(flat), flat);
+  assert.strictEqual(db.inspection_reports[0].analysis_data.trustScore, 77);
+});
