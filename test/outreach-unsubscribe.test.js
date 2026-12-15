@@ -8,7 +8,8 @@ process.env.SUPABASE_SERVICE_KEY = "svc-test";
 process.env.RESEND_API_KEY = "re_test";
 process.env.EMAIL_FROM = "noreply@example.test";
 for (const k of ["PII_KEK_B64", "PUBLIC_ID_HMAC_KEY_B64", "BLIND_INDEX_KEY_B64"]) process.env[k] = crypto.randomBytes(32).toString("base64");
-delete process.env.OUTREACH_POSTAL_ADDRESS;
+process.env.OUTREACH_POSTAL_ADDRESS = "1 Example Plaza, Testville, TX 00000";
+delete process.env.PUBLIC_BASE_URL; delete process.env.VERCEL_URL; delete process.env.VERCEL_ENV;
 
 const U = require("../server/unsubscribe");
 const outreach = require("../api/outreach");
@@ -30,6 +31,7 @@ function install() {
     if (u.includes("/rest/v1/profiles")) return ok([{ role: "admin" }]);
     if (u.includes("/rest/v1/email_suppressions")) {
       if (method === "POST") { if (insertFails) return ok({}, 500); const b = JSON.parse(opts.body); if (!suppressions.has(b.email_bidx)) suppressions.set(b.email_bidx, b); return ok([]); }
+      if (method === "PATCH") { const b = JSON.parse(opts.body); const id = u.split("email_bidx=eq.")[1].split("&")[0]; const row = suppressions.get(id); if (row && (!u.includes("source=eq.") || row.source === u.split("source=eq.")[1])) Object.assign(row, b); return ok([]); }
       if (method === "DELETE") { suppressions.delete(decodeURIComponent(u.split("email_bidx=eq.")[1])); return ok([]); }
       if (lookupFails) return ok({ message: "boom" }, 500);
       if (u.includes("email_bidx=in.(")) { const list = u.split("email_bidx=in.(")[1].replace(")", "").split(","); return ok(list.filter(b => suppressions.has(b)).map(b => ({ email_bidx: b }))); }
@@ -215,19 +217,36 @@ test("{{UNSUBSCRIBE_URL}} is replaced in subject, html and text with the per-rec
   }
 });
 
-test("a template without the tag gets an unsubscribe footer plus a clearly marked postal placeholder", async () => {
+test("a template without the tag gets an unsubscribe footer plus the configured postal address", async () => {
   install();
   await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "No tag here." });
   const m = sent[0], url = urlOf(m);
   assert.ok(m.text.includes(`To unsubscribe: ${url}`));
   assert.ok(m.html.includes(`href="${url}"`));
-  assert.match(m.text, /\[POSTAL ADDRESS REQUIRED BY CAN-SPAM/);
-  assert.match(m.html, /\[POSTAL ADDRESS REQUIRED BY CAN-SPAM/);
-  process.env.OUTREACH_POSTAL_ADDRESS = "1 Example Plaza, Testville, TX 00000";
-  sent.length = 0;
-  await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "No tag here." });
-  delete process.env.OUTREACH_POSTAL_ADDRESS;
-  assert.ok(sent[0].text.includes("1 Example Plaza") && !sent[0].text.includes("[POSTAL"));
+  assert.ok(m.text.includes("1 Example Plaza") && m.html.includes("1 Example Plaza"));
+  assert.ok(!m.text.includes("[POSTAL") && !m.html.includes("[POSTAL"));
+});
+
+test("BLOCKER: missing or blank OUTREACH_POSTAL_ADDRESS -> 503 POSTAL_ADDRESS_MISSING, nothing sent, no suppression lookup", async () => {
+  const saved = process.env.OUTREACH_POSTAL_ADDRESS;
+  for (const v of [undefined, "", "   \t\n "]) {
+    install();
+    let lookups = 0; const orig = global.fetch;
+    global.fetch = async (url, opts) => { if (String(url).includes("email_suppressions")) lookups++; return orig(url, opts); };
+    if (v === undefined) delete process.env.OUTREACH_POSTAL_ADDRESS; else process.env.OUTREACH_POSTAL_ADDRESS = v;
+    try {
+      const res = await callOutreach({ emails: [ADDR(1), ADDR(2)], subject: "s", bodyText: "b" });
+      assert.strictEqual(res.code, 503);
+      assert.strictEqual(res.body.code, "POSTAL_ADDRESS_MISSING");
+      assert.strictEqual(sent.length, 0);
+      assert.strictEqual(lookups, 0);
+    } finally { process.env.OUTREACH_POSTAL_ADDRESS = saved; }
+  }
+  // a padded address is trimmed and used
+  install(); process.env.OUTREACH_POSTAL_ADDRESS = "  2 Padded Rd, Testville  ";
+  await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "b" });
+  process.env.OUTREACH_POSTAL_ADDRESS = saved;
+  assert.ok(sent[0].text.includes("\n2 Padded Rd, Testville") && !sent[0].text.includes("  2 Padded"));
 });
 
 test("end to end: the emailed link, confirmed by POST, suppresses that recipient on the next send", async () => {
@@ -284,4 +303,80 @@ test("migration 0011 is RLS-locked and stores no plaintext email", () => {
   assert.ok(!/create policy/i.test(sql));
   assert.ok(!/\bemail\s+text/i.test(sql));
   assert.match(sql, /'one_click','link','admin','bounce','complaint'/);
+});
+
+test("LOW: bounce, complaint and unknown-source suppressions need confirmResubscribe; admin entries remove freely", async () => {
+  for (const src of ["bounce", "complaint", "link", "something_new"]) {
+    install();
+    const bidx = U.emailBidx(ADDR(6)); suppressions.set(bidx, { source: src });
+    let res = await callOutreach({ action: "suppress_remove", email: ADDR(6) });
+    assert.strictEqual(res.code, 409, src); assert.ok(suppressions.has(bidx), src);
+    if (src === "bounce" || src === "complaint") assert.strictEqual(res.body.code, "PROTECTED_SUPPRESSION");
+    res = await callOutreach({ action: "suppress_remove", email: ADDR(6), confirmResubscribe: "true" });
+    assert.strictEqual(res.code, 409, src); // must be boolean true
+    res = await callOutreach({ action: "suppress_remove", email: ADDR(6), confirmResubscribe: true });
+    assert.strictEqual(res.code, 200); assert.ok(!suppressions.has(bidx));
+  }
+  install();
+  await callOutreach({ action: "suppress_add", email: ADDR(7) });
+  assert.strictEqual((await callOutreach({ action: "suppress_remove", email: ADDR(7) })).code, 200);
+  assert.strictEqual(suppressions.size, 0);
+});
+
+test("LOW: an admin entry is upgraded when the recipient later opts out, so removal then needs confirmation", async () => {
+  install();
+  await callOutreach({ action: "suppress_add", email: ADDR(4) });
+  const bidx = U.emailBidx(ADDR(4)); assert.strictEqual(suppressions.get(bidx).source, "admin");
+  await callUnsub({ method: "POST", t: U.makeToken(bidx), body: { "List-Unsubscribe": "One-Click" } });
+  assert.strictEqual(suppressions.get(bidx).source, "one_click");
+  assert.strictEqual((await callOutreach({ action: "suppress_remove", email: ADDR(4) })).code, 409);
+  // a later bounce does not downgrade a recipient opt-out
+  await callOutreach({ action: "suppress_add", email: ADDR(4), reason: "bounce" });
+  assert.strictEqual(suppressions.get(bidx).source, "one_click");
+});
+
+test("LOW: plus-aliases normalize to the base address for storing, lookup and tokens", async () => {
+  assert.strictEqual(U.normalizeEmail(" Person+Promo@Example.TEST "), "person@example.test");
+  assert.strictEqual(U.normalizeEmail("+tag@example.test"), "+tag@example.test");
+  assert.strictEqual(U.emailBidx("person1+x@example.test"), U.emailBidx("PERSON1@example.test"));
+  // suppressed base -> alias skipped
+  install(); suppressions.set(U.emailBidx(ADDR(1)), { source: "link" });
+  let res = await callOutreach({ emails: ["person1+news@example.test", ADDR(2)], subject: "s", bodyText: "b" });
+  assert.deepStrictEqual(res.body, { sent: 1, failed: 0, skipped: 1, total: 2 });
+  // unsubscribed via alias link -> stored under base; base and other aliases skipped
+  install();
+  await callOutreach({ emails: ["person3+a@example.test"], subject: "s", bodyText: "b" });
+  assert.strictEqual(sent[0].to, "person3+a@example.test"); // delivered as entered
+  assert.strictEqual(U.verifyToken(tokenOf(urlOf(sent[0]))).bidx, U.emailBidx(ADDR(3)));
+  await callUnsub({ method: "POST", t: tokenOf(urlOf(sent[0])), body: {} });
+  assert.ok(suppressions.has(U.emailBidx(ADDR(3))));
+  sent.length = 0;
+  res = await callOutreach({ emails: [ADDR(3), "person3+b@example.test"], subject: "s", bodyText: "b" });
+  assert.deepStrictEqual(res.body, { sent: 0, failed: 0, skipped: 2, total: 2 });
+  // admin add via alias, remove via base
+  await callOutreach({ action: "suppress_add", email: "person5+z@example.test" });
+  assert.ok(suppressions.has(U.emailBidx(ADDR(5))));
+  await callOutreach({ action: "suppress_remove", email: ADDR(5) });
+  assert.ok(!suppressions.has(U.emailBidx(ADDR(5))));
+});
+
+test("LOW: unsubscribe base URL comes from PUBLIC_BASE_URL, else preview VERCEL_URL, else www", async () => {
+  assert.strictEqual(U.publicBaseUrl({}), "https://www.inspectortrust.com");
+  assert.strictEqual(U.publicBaseUrl({ VERCEL_URL: "x.vercel.app", VERCEL_ENV: "production" }), "https://www.inspectortrust.com");
+  assert.strictEqual(U.publicBaseUrl({ VERCEL_URL: "clearinspect-abc.vercel.app", VERCEL_ENV: "preview" }), "https://clearinspect-abc.vercel.app");
+  assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "https://staging.example.test/", VERCEL_URL: "x.vercel.app", VERCEL_ENV: "preview" }), "https://staging.example.test");
+  assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "   " }), "https://www.inspectortrust.com");
+  install();
+  process.env.VERCEL_ENV = "preview"; process.env.VERCEL_URL = "clearinspect-abc.vercel.app";
+  try {
+    await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "b" });
+    assert.ok(urlOf(sent[0]).startsWith("https://clearinspect-abc.vercel.app/api/unsubscribe?t="));
+    assert.ok(sent[0].text.includes("https://clearinspect-abc.vercel.app/api/unsubscribe?t="));
+  } finally { delete process.env.VERCEL_ENV; delete process.env.VERCEL_URL; }
+});
+
+test("LOW: key-rotation warning is documented in code, migration and docs", () => {
+  const fs = require("fs"), path = require("path");
+  for (const f of ["../server/unsubscribe.js", "../db/migrations/0011_email_suppressions.sql", "../docs/outreach-unsubscribe.md"])
+    assert.match(fs.readFileSync(path.join(__dirname, f), "utf8"), /rotate `?BLIND_INDEX_KEY_B64/i, f);
 });
