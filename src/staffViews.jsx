@@ -303,6 +303,7 @@ function staffWhen(r) {
 }
 
 function isRankable(r) {
+  if (r.status === "archived" || r.archived_at) return false;
   const rs = String(r.review_status || r.reviewStatus || "").toLowerCase();
   if (rs === "pending" || rs === "rejected") return false;
   return isInspectorPublicId(r.inspector_public_id) && typeof staffTrust(r) === "number";
