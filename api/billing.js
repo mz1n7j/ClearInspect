@@ -1,11 +1,10 @@
+const { safeLog } = require("../server/privacy/log");
+const { cors, sendError, noStore } = require("../server/http");
 const { billingEnabled, sendFreeBeta } = require("../server/billing");
-const { track } = require("../server/events");
 
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  noStore(res);
+  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
@@ -256,7 +255,10 @@ module.exports = async function handler(req, res) {
 
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
-    console.error("billing error:", err.message);
-    return res.status(500).json({ error: "Server error." });
+    safeLog("error", "billing error", { route: "/api/billing", code: "SERVER_ERROR" });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
+
+// KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
+const { track } = require("../server/events");

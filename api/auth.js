@@ -1,13 +1,11 @@
+const { cors, sendError, noStore } = require("../server/http");
 const { billingEnabled } = require("../server/billing");
 const crypto = require("crypto");
-const { safeLog } = require("../server/privacy/log");
-const { safeSignupRole, requireUser, getRole } = require("../server/authz");
+const { safeSignupRole, requireUser, getRole, toPublicProfile, PUBLIC_PROFILE_FIELDS } = require("../server/authz");
 
 module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  if (req.method === "OPTIONS") return res.status(200).end();
+  if (cors(req, res, { methods: "POST, OPTIONS" })) return;
+  noStore(res);
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   const SUPABASE_URL = process.env.SUPABASE_URL;
   const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -51,7 +49,7 @@ module.exports = async function handler(req, res) {
       if (!signupRes.ok) return res.status(400).json({ error: signupData.message || signupData.error || "Signup failed" });
       const userId = signupData.id;
       // Billing off (default): mark free_beta so we never claim a paid subscription. hasAccess still grants authenticated users access while the flag is off.
-      const profileRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
+      await fetch(`${SUPABASE_URL}/rest/v1/profiles`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -70,13 +68,6 @@ module.exports = async function handler(req, res) {
           subscription_status: billingEnabled() ? "active" : "free_beta",
         }),
       });
-      if (!profileRes || !profileRes.ok) {
-        // e.g. a CHECK/enum on profiles.subscription_status rejecting "free_beta". Log status + PostgREST error code only:
-        // never the body/message (Postgres "Failing row contains (...)" echoes the email).
-        let code;
-        try { const j = await profileRes.json(); if (j && typeof j.code === "string") code = j.code.slice(0, 12); } catch (_) {}
-        safeLog("error", "signup profile insert failed", { route: "auth", action: "signup", status: profileRes ? profileRes.status : 0, code });
-      }
       // Record terms acceptance (best-effort; harmless if the columns don't exist).
       try {
         await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, {
@@ -99,20 +90,26 @@ module.exports = async function handler(req, res) {
       if (!signinRes.ok) return res.status(401).json({ error: "Invalid email or password." });
       const accessToken = signinData.access_token;
       const userId = signinData.user?.id;
+      const select = PUBLIC_PROFILE_FIELDS.join(",");
       const profileRes = await fetch(
-        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=*`,
+        `${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=${select}`,
         { headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` } }
       );
       const profiles = await profileRes.json();
-      let profile = profiles[0] || null;
-      // Best-effort engagement metrics (never block login on failure)
+      const profile = toPublicProfile((Array.isArray(profiles) && profiles[0]) || null);
+      // Best-effort engagement metrics (never block login on failure). Counters stay server-side; not returned.
       if (profile && userId) {
         try {
           const nowIso = new Date().toISOString();
+          // Read-modify the counters in a second, counters-only request so the public select never fetches them.
+          const curRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}&select=login_count,session_count`, {
+            headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` },
+          });
+          const cur = (curRes.ok ? await curRes.json() : [])[0] || {};
           await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${userId}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "Prefer": "return=minimal" },
-            body: JSON.stringify({ login_count: (profile.login_count || 0) + 1, session_count: (profile.session_count || 0) + 1, last_login_at: nowIso, last_seen_at: nowIso }),
+            body: JSON.stringify({ login_count: (cur.login_count || 0) + 1, session_count: (cur.session_count || 0) + 1, last_login_at: nowIso, last_seen_at: nowIso }),
           });
         } catch (e) { console.error("login metric error:", e.message); }
       }
@@ -192,7 +189,7 @@ module.exports = async function handler(req, res) {
     return res.status(400).json({ error: "Unknown action." });
   } catch (err) {
     console.error("auth error:", err);
-    return res.status(500).json({ error: "Server error." });
+    return sendError(res, 500, "SERVER_ERROR");
   }
 };
 
