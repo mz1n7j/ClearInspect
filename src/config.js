@@ -65,3 +65,30 @@ export const DISPUTE_FILING_ENABLED = String(
 export const REVIEW_QUEUE_ANALYST_ENABLED = String(
   (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_REVIEW_QUEUE_ANALYST_ENABLED) || "false"
 ).toLowerCase() === "true";
+
+// ── Verified address lookup (VAL) and upload sharing consent ──────────
+// All three flags default to false. They are BUILD-TIME constants: each is a
+// direct `import.meta.env.VITE_* === "true"` comparison (no String(), no
+// toLowerCase()), which Vite replaces with a literal so the bundler can
+// dead-code-eliminate everything behind them. Do NOT rewrite these in the
+// String(...).toLowerCase() style used above: that form cannot be folded, and
+// a flag-gated lazy() import would still emit its chunk.
+// A test (test/val.test.js) builds with the flags off and fails if any VAL
+// chunk or VAL string reaches dist/.
+//
+// VAL_ENABLED: the "Verified properties" screens (src/valViews.jsx, lazy
+// chunk). Needs api/val.js on the backend, QA sign-off, the CSP change for
+// evidence uploads (connect-src for the Supabase storage host), and the
+// founder's go-ahead. Rebuild with VITE_VAL_ENABLED=true.
+export const VAL_ENABLED = import.meta.env.VITE_VAL_ENABLED === "true";
+
+// UPLOAD_SHARING_CONSENT_ENABLED: the optional, unchecked-by-default "share
+// with future verified owners and buyers" checkbox on the report upload forms
+// (src/SharingConsentField.jsx). Backend must accept and store
+// `sharingConsent` first. Rebuild with VITE_UPLOAD_SHARING_CONSENT_ENABLED=true.
+export const UPLOAD_SHARING_CONSENT_ENABLED = import.meta.env.VITE_UPLOAD_SHARING_CONSENT_ENABLED === "true";
+
+// VAL_PDF_ENABLED: the watermarked single-report PDF button inside the VAL
+// view (server-rendered, api/val.js val_pdf). Only meaningful with
+// VAL_ENABLED. Rebuild with VITE_VAL_PDF_ENABLED=true.
+export const VAL_PDF_ENABLED = import.meta.env.VITE_VAL_PDF_ENABLED === "true";
