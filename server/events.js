@@ -4,6 +4,7 @@
 
 const { safeLog } = require("./privacy/log");
 const { billingEnabled } = require("./billing");
+const { publicId } = require("./privacy/crypto");
 
 const EVENT_TYPES = new Set([
   "signup_completed",
@@ -23,7 +24,7 @@ const BILLING_EVENT_TYPES = new Set([
 ]);
 
 // Minimal non-PII props only. Anything else is dropped.
-const PROP_ALLOWLIST = new Set(["terms_version", "source", "saved", "plan", "interval"]);
+const PROP_ALLOWLIST = new Set(["terms_version", "source", "saved", "plan", "interval", "report_public_id"]);
 
 const FORBIDDEN_PROP_KEYS = new Set([
   "email", "name", "ip", "address", "phone", "firstname", "first_name", "lastname", "last_name",
@@ -34,7 +35,16 @@ const FORBIDDEN_PROP_KEYS = new Set([
   "photo", "face", "signature", "metadata", "hostname", "lat", "lon", "latitude", "longitude",
 ]);
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REPORT_PUBLIC_ID_RE = /^rpt_[A-Za-z0-9_-]{22}$/;
+const USER_REF_RE = /^usr_[A-Za-z0-9_-]{22}$/;
+// Enumerated prop values only, so free text (names, addresses, licenses) can never ride along in props.
+const PROP_ENUMS = {
+  source: new Set(["signup", "accept_terms", "analyze", "signup_checkout", "confirm_signup", "checkout", "cancel"]),
+  plan: new Set(["free_beta"]),
+  interval: new Set(["monthly", "yearly"]),
+};
+const TERMS_VERSION_RE = /^\d{1,2}(\.\d{1,2})?$/;
 const EMAIL_RE = /@/;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
@@ -49,16 +59,11 @@ function looksLikePiiKey(key) {
   return false;
 }
 
-function sanitizeValue(v) {
-  if (v == null) return undefined;
-  if (typeof v === "boolean") return v;
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  if (typeof v === "string") {
-    const s = v.slice(0, 64);
-    if (!s) return undefined;
-    if (EMAIL_RE.test(s) || IPV4_RE.test(s)) return undefined;
-    return s;
-  }
+function sanitizeProp(key, v) {
+  if (key === "report_public_id") return typeof v === "string" && REPORT_PUBLIC_ID_RE.test(v) ? v : undefined;
+  if (key === "saved") return typeof v === "boolean" ? v : undefined;
+  if (key === "terms_version") return typeof v === "string" && TERMS_VERSION_RE.test(v) ? v : undefined;
+  if (PROP_ENUMS[key]) return typeof v === "string" && PROP_ENUMS[key].has(v) ? v : undefined;
   return undefined;
 }
 
@@ -67,18 +72,27 @@ function sanitizeProps(props) {
   if (!props || typeof props !== "object" || Array.isArray(props)) return out;
   for (const [key, value] of Object.entries(props)) {
     if (!PROP_ALLOWLIST.has(key) || looksLikePiiKey(key)) continue;
-    const clean = sanitizeValue(value);
+    const clean = sanitizeProp(key, value);
     if (clean !== undefined) out[key] = clean;
   }
   return out;
 }
 
+// Only auth uuids are pseudonymized; anything else (emails, names, licenses) is dropped.
 function sanitizeUserId(userId) {
   if (typeof userId !== "string") return null;
   const id = userId.trim();
-  if (!id || EMAIL_RE.test(id) || IPV4_RE.test(id) || id.includes(" ")) return null;
-  // Column is uuid; drop anything that is not a UUID (including emails).
-  return UUID_RE.test(id) ? id : null;
+  return UUID_RE.test(id) ? id.toLowerCase() : null;
+}
+
+// HMAC pseudonym usr_<22>. Null when the id is not a uuid or the HMAC key is missing (never store the raw uuid).
+function userRef(userId) {
+  const id = sanitizeUserId(userId);
+  if (!id) return null;
+  try {
+    const ref = publicId("usr", id);
+    return USER_REF_RE.test(ref) ? ref : null;
+  } catch (_) { return null; }
 }
 
 function sanitizeRole(role) {
@@ -100,7 +114,7 @@ async function writeEvent(eventType, { userId, role, props } = {}) {
 
   const row = {
     event_type: eventType,
-    user_id: sanitizeUserId(userId),
+    user_ref: userRef(userId),
     role: sanitizeRole(role),
     props: sanitizeProps(props),
   };
@@ -140,6 +154,7 @@ module.exports = {
   flushEvents,
   sanitizeProps,
   sanitizeUserId,
+  userRef,
   EVENT_TYPES,
   BILLING_EVENT_TYPES,
   PROP_ALLOWLIST,

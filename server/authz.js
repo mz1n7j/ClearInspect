@@ -1,3 +1,4 @@
+const { noStore } = require("./http");
 // Server-side authn/authz + response allowlists for the P0 hotfix.
 // Works against the EXISTING schema only: auth users (Supabase GoTrue) + profiles.role.
 // The client's role claim (localStorage) is never trusted; role always comes from profiles.
@@ -22,6 +23,7 @@ async function verifyUser(SB, SK, token) {
 
 // Sends 401 JSON and returns null when the caller has no valid session.
 async function requireUser(req, res, { SB, SK }) {
+  noStore(res);
   const token = getBearer(req);
   if (!token) { res.status(401).json({ error: "Login required.", code: "AUTH_REQUIRED" }); return null; }
   const user = await verifyUser(SB, SK, token);
@@ -43,6 +45,7 @@ async function getRole(SB, SK, userId) {
 }
 
 const isAdminRole = (role) => role === "admin";
+const isStaffRole = (role) => role === "admin" || role === "dispute_analyst";
 
 // Roles a user may pick at public signup. admin / dispute_analyst are never self-assignable.
 const SELF_SIGNUP_ROLES = ["buyer", "seller", "realtor", "inspector"];
@@ -100,18 +103,31 @@ function stripStaffOnly(analysis) {
   return out;
 }
 
+// Fields the live App.jsx / DisputeComponents actually read off the sign-in profile.
+// Everything else on the profiles row (stripe_customer_id, login/session counters, last_seen, …) stays server-side.
+const PUBLIC_PROFILE_FIELDS = [
+  "id", "email", "name", "license_number",
+  "subscription_status", "trial_started_at", "inspection_count",
+  "terms_accepted_at", "terms_version",
+];
+function toPublicProfile(row) {
+  if (!row || typeof row !== "object") return null;
+  return pick(row, PUBLIC_PROFILE_FIELDS);
+}
+
 const FORBIDDEN_USER_REPORT_KEYS = [
   "inspector_name", "company_name", "license_no", "property_address", "buyer_email",
   "seller_email", "realtor_email", "report_text_excerpt", "report_photos",
-  "fraud_risk", "inspector_grade", "inspection_date",
+  "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc",
 ];
 
 const escHtml = (s) => String(s == null ? "" : s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 module.exports = {
-  getBearer, verifyUser, requireUser, getRole, isAdminRole,
+  getBearer, verifyUser, requireUser, getRole, isAdminRole, isStaffRole,
   SELF_SIGNUP_ROLES, safeSignupRole,
   toUserReport, toUserAnalysis, stripStaffOnly, stateFromAddress, escHtml,
   USER_REPORT_FIELDS, USER_ANALYSIS_FIELDS, STAFF_ONLY_ANALYSIS_KEYS, FORBIDDEN_USER_REPORT_KEYS,
+  PUBLIC_PROFILE_FIELDS, toPublicProfile,
 };
