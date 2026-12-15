@@ -39,3 +39,12 @@ gets 403. Idempotent if already archived.
 `scripts/null-legacy-plaintext.js` (dry-run default; do not run until reviewed) nulls legacy identity columns on
 `inspection_reports` and `disputes` only when the same value is already present in `pii_enc`. It never prints values.
 `report_text_excerpt` is not stored in `pii_enc` and is left alone.
+
+## Photo handling (QA hardening)
+
+- `upload_photo` rebuilds each JPEG/PNG/WebP from an allow-list of structural segments before encryption (no EXIF/GPS/XMP/ICC/comments, nothing after EOI/IEND/the RIFF size; WebP VP8X flags keep only alpha and animation). An image that cannot be parsed is refused and nothing is stored.
+- `get_photos` re-strips every photo it serves, so legacy objects (plaintext, or encrypted before stripping existed) never leak metadata; undecryptable or unstrippable objects are not served.
+- `scripts/encrypt-stored-uploads.js` (not run) strips images before encrypting them and re-strips already-encrypted images; `has_metadata` in its output counts images that would change.
+- Attaching a photo (analyze) accepts only a path under the caller's own prefix or the new report's id: no `./`, `../`, backslashes, `?`, `#`, empty segments, control or non-ASCII characters, over-encoding, more than 256 characters, or more than 100 photos. The canonical key is what is stored. `get_photos` only reads paths under the report owner's / report's prefix.
+- Retention compares references leniently (slashes, bucket prefix, URL encoding, `./`, `../`, backslashes, `?query`, `#fragment`, signed URLs) and deletes by the real object key.
+- 0008 drops both the default and the NOT NULL on `quarantine.report_ingest.purge_after`, so ingest inserts that omit it keep working; the column is otherwise ignored.

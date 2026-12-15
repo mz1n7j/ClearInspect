@@ -5,7 +5,7 @@ const { isArchived } = require("../server/privacy/views");
 const { isStaffRole } = require("../server/authz");
 const photoStore = require("../server/privacy/photoStore");
 const { stripImageMetadata } = require("../server/privacy/stripImageMeta");
-const { isAllowedPhotoPath } = require("../server/privacy/photoPath");
+const { isAllowedPhotoPath, allowedPhotoKey } = require("../server/privacy/photoPath");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
 //   get          -> returns the caller's saved template (or null)
@@ -129,7 +129,7 @@ module.exports = async function handler(req, res) {
         const rows = await r.json();
         return Array.isArray(rows) ? rows : [];
       };
-      const report = await findReport(sbGet, reportId, "id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc,status,archived_at");
+      const report = await findReport(sbGet, reportId, "id,public_id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
 
       let pii = {};
@@ -162,17 +162,19 @@ module.exports = async function handler(req, res) {
       for (let i = start; i < stored.length; i++) {
         const p = stored[i];
         if (!p?.path) continue;
+        // Only objects under this report's owner / report id prefix are ever read (P10 defence in depth for legacy rows).
+        const key = allowedPhotoKey(p.path, { userId: report.submitted_by, reportId: report.id, publicId: report.public_id, bucket: BUCKET });
+        if (!key) continue;
         const meta = { section: p.section || "", item: p.item || "", weight: p.weight || "", condition: p.condition || "" };
-        const obj = await photoStore.readPhoto(SB, SK, BUCKET, p.path);
-        if (!obj) continue;
-        if (obj.encrypted) {
-          if (signed.length && budget + obj.bytes.length > MAX_BYTES) { next = i; break; }
-          budget += obj.bytes.length;
-          signed.push({ url: `data:${obj.contentType};base64,${obj.bytes.toString("base64")}`, ...meta });
-        } else {
-          const url = await signStoragePath(SB, SK, BUCKET, p.path, 3600);
-          if (url) signed.push({ url, ...meta });
-        }
+        const obj = await photoStore.readPhoto(SB, SK, BUCKET, key);
+        if (!obj || !obj.bytes) continue; // undecryptable, or not downloadable: never exposed
+        // Legacy stripping: every photo served is re-stripped, so objects stored before metadata stripping existed
+        // (plaintext or encrypted) never leak EXIF/GPS. Anything that cannot be stripped is not served.
+        let clean;
+        try { clean = stripImageMetadata(obj.bytes, obj.contentType); } catch (_) { continue; }
+        if (signed.length && budget + clean.length > MAX_BYTES) { next = i; break; }
+        budget += clean.length;
+        signed.push({ url: `data:${obj.contentType};base64,${clean.toString("base64")}`, ...meta });
       }
       if (next !== null) return res.status(200).json({ photos: signed, truncated: true, next_offset: next });
       return res.status(200).json({ photos: signed });
@@ -184,19 +186,3 @@ module.exports = async function handler(req, res) {
     return sendError(res, 500, "SERVER_ERROR");
   }
 };
-
-// Generate a short-lived signed URL for a private-bucket object (or null).
-async function signStoragePath(SB, SK, bucket, path, expiresIn = 3600) {
-  try {
-    const r = await fetch(`${SB}/storage/v1/object/sign/${bucket}/${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", apikey: SK, Authorization: `Bearer ${SK}` },
-      body: JSON.stringify({ expiresIn }),
-    });
-    if (!r.ok) { console.error(`sign FAILED ${r.status}: ${await r.text()}`); return null; }
-    const data = await r.json();
-    const signed = data.signedURL || data.signedUrl;
-    if (!signed) return null;
-    return signed.startsWith("http") ? signed : `${SB}/storage/v1${signed}`;
-  } catch (e) { console.error("sign error:", e.message); return null; }
-}

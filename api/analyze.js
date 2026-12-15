@@ -20,7 +20,7 @@ const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELD
 const { fetchGroupIndex } = require("../server/privacy/kgate");
 const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
-const { isAllowedPhotoPath } = require("../server/privacy/photoPath");
+const { allowedPhotoKey, MAX_PHOTO_PATHS } = require("../server/privacy/photoPath");
 const { writeAudit } = require("../server/audit");
 const ANALYSIS_SYSTEM = require("../server/prompts/analysis-system");
 
@@ -243,14 +243,19 @@ module.exports = async function handler(req, res) {
       if (resolvedYear && resolvedAge == null) resolvedAge = now.getFullYear() - resolvedYear;
 
       // Photos may only be attached under the caller's user-id prefix (or this report's id). Reject the
-      // whole ingest if any path is outside that (P10) — do not silently drop it.
+      // whole ingest if any path is outside that, malformed, too long, or too many (P10) — never silently drop
+      // or truncate. The canonical (strict-normalised) key is what gets stored.
       const attachedPhotos = [];
-      for (const p of (Array.isArray(photos) ? photos : []).slice(0, 100)) {
-        if (!p || typeof p.path !== "string") continue;
-        if (!isAllowedPhotoPath(p.path, { userId, reportId: id, publicId: public_id })) {
-          return res.status(400).json({ error: "PHOTO_PATH_REJECTED", code: "PHOTO_PATH_REJECTED" });
-        }
-        attachedPhotos.push({ path: p.path, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) });
+      const photoList = Array.isArray(photos) ? photos : [];
+      const rejectPhotos = () => res.status(400).json({ error: "PHOTO_PATH_REJECTED", code: "PHOTO_PATH_REJECTED" });
+      if (photoList.length > MAX_PHOTO_PATHS) return rejectPhotos();
+      const photoBucket = process.env.INSPECTION_PHOTO_BUCKET || "inspection-photos";
+      for (const p of photoList) {
+        if (!p || typeof p !== "object") continue;
+        if (p.path == null) continue;
+        const key = allowedPhotoKey(p.path, { userId, reportId: id, publicId: public_id, bucket: photoBucket });
+        if (!key) return rejectPhotos();
+        attachedPhotos.push({ path: key, section: str(p.section).slice(0, 60), item: str(p.item).slice(0, 120), weight: str(p.weight).slice(0, 20), condition: str(p.condition).slice(0, 40) });
       }
 
       // Save the quarantined record FIRST. No plaintext identity, no excerpt; reports are retained (never auto-purged).

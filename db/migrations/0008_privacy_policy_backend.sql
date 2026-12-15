@@ -38,6 +38,10 @@ comment on column quarantine.report_ingest.legal_hold is 'When true, /api/retent
 -- ── 3. Quarantine cleanup only for ingests that never became a report, older than 90 days by created_at ONLY.
 -- purge_after (historically defaulted to created_at + 14 days) is ignored; the 14-day default is removed so a
 -- stale client cannot rely on it. Eligibility is created_at <= cutoff (the job passes now() - 90 days).
+-- purge_after is NOT NULL in 0001: dropping only the default would make every ingest insert that omits it fail,
+-- so the NOT NULL is dropped first (NULL = "no schedule"). The 0003 check (purge_after <= created_at + 90 days)
+-- still passes for NULL, and existing values are left untouched (nothing reads them).
+alter table quarantine.report_ingest alter column purge_after drop not null;
 alter table quarantine.report_ingest alter column purge_after drop default;
 drop function if exists public.retention_list_quarantine(timestamptz, int);  -- return type changes (adds status, legal_hold)
 create function public.retention_list_quarantine(cutoff timestamptz, max_rows int default 500)
