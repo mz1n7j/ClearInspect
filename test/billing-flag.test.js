@@ -11,7 +11,7 @@ async function call(mod, body, method = "POST", headers = {}) {
 test("billing endpoints are free-beta and make no network calls when flag is off", async () => {
   delete process.env.BILLING_ENABLED; process.env.STRIPE_SECRET_KEY = "sk_test_dummy";
   for (const [mod, action] of [["../api/billing", "signup_checkout"], ["../api/billing", "checkout"], ["../api/billing", "confirm_signup"], ["../api/billing", "cancel"],
-    ["../api/inspector", "register_checkout"], ["../api/correction", "checkout"], ["../api/correction", "webhook"]]) {
+    ["../api/correction", "checkout"], ["../api/correction", "webhook"]]) {
     process.env.SUPABASE_URL = "https://x.invalid"; process.env.SUPABASE_SERVICE_KEY = "k";
     const { res, fetched } = await call(mod, { action, role: "realtor", email: "t@example.test" });
     assert.strictEqual(res.code, 200, `${mod} ${action}`); assert.strictEqual(res.body.freeBeta, true); assert.strictEqual(fetched, 0);
@@ -33,4 +33,11 @@ test("flag must be exactly 'true'; hasAccess requires an authenticated user", ()
   process.env.BILLING_ENABLED = "true";
   assert.strictEqual(b.hasAccess({ user: { id: "u" }, paidOk: false }), false);
   delete process.env.BILLING_ENABLED;
+});
+
+test("inspector register_checkout requires auth before the free-beta answer", async () => {
+  delete process.env.BILLING_ENABLED; process.env.STRIPE_SECRET_KEY = "sk_test_dummy";
+  process.env.SUPABASE_URL = "https://x.invalid"; process.env.SUPABASE_SERVICE_KEY = "k";
+  const { res, fetched } = await call("../api/inspector", { action: "register_checkout", name: "n", licenseNo: "TEST-1" });
+  assert.strictEqual(res.code, 401); assert.ok(!res.body.freeBeta); assert.strictEqual(fetched, 0);
 });
