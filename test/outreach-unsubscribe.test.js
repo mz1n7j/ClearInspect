@@ -16,19 +16,25 @@ const outreach = require("../api/outreach");
 const unsubscribe = require("../api/unsubscribe");
 
 const ADDR = (n) => `person${n}@example.test`;
-let suppressions, sent, lookupFails, insertFails, rows;
+let suppressions, sent, lookupFails, insertFails, rows, sendRows, auditRows, sendLogMissing, sendLogWriteFails;
 
 function mkRes() {
   const r = { headers: {}, setHeader(k, v) { r.headers[k] = v; }, status(c) { r.code = c; return r; }, json(b) { r.body = b; return r; }, send(b) { r.body = b; return r; }, end() { return r; } };
   return r;
 }
 function install() {
-  suppressions = new Map(); sent = []; lookupFails = false; insertFails = false;
+  suppressions = new Map(); sent = []; lookupFails = false; insertFails = false; sendRows = []; auditRows = []; sendLogMissing = false; sendLogWriteFails = false;
   global.fetch = async (url, opts = {}) => {
     const u = String(url), method = opts.method || "GET";
     const ok = (b, status = 200) => ({ ok: status < 400, status, json: async () => b, text: async () => JSON.stringify(b) });
     if (u.includes("/auth/v1/user")) return ok({ id: "u-admin", email: "admin@example.test" });
-    if (u.includes("/rest/v1/profiles")) return ok([{ role: "admin" }]);
+    if (u.includes("/rest/v1/profiles") && u.includes("select=role")) return ok([{ role: "admin" }]);
+    if (u.includes("/rest/v1/outreach_sends")) {
+      if (sendLogMissing) return ok({ message: "relation does not exist" }, 404);
+      if (method === "POST") { if (!sendLogWriteFails) sendRows.push(...JSON.parse(opts.body)); return ok([], sendLogWriteFails ? 500 : 201); }
+      return ok([]);
+    }
+    if (u.includes("/rest/v1/audit_log")) { if (method === "POST") auditRows.push(JSON.parse(opts.body)); return ok([], 201); }
     if (u.includes("/rest/v1/email_suppressions")) {
       if (method === "POST") { if (insertFails) return ok({}, 500); const b = JSON.parse(opts.body); if (!suppressions.has(b.email_bidx)) suppressions.set(b.email_bidx, b); return ok([]); }
       if (method === "PATCH") { const b = JSON.parse(opts.body); const id = u.split("email_bidx=eq.")[1].split("&")[0]; const row = suppressions.get(id); if (row && (!u.includes("source=eq.") || row.source === u.split("source=eq.")[1])) Object.assign(row, b); return ok([]); }
@@ -364,7 +370,7 @@ test("LOW: unsubscribe base URL comes from PUBLIC_BASE_URL, else preview VERCEL_
   assert.strictEqual(U.publicBaseUrl({}), "https://www.inspectortrust.com");
   assert.strictEqual(U.publicBaseUrl({ VERCEL_URL: "x.vercel.app", VERCEL_ENV: "production" }), "https://www.inspectortrust.com");
   assert.strictEqual(U.publicBaseUrl({ VERCEL_URL: "clearinspect-abc.vercel.app", VERCEL_ENV: "preview" }), "https://clearinspect-abc.vercel.app");
-  assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "https://staging.example.test/", VERCEL_URL: "x.vercel.app", VERCEL_ENV: "preview" }), "https://staging.example.test");
+  assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "https://inspectortrust.com/", VERCEL_URL: "x.vercel.app", VERCEL_ENV: "preview" }), "https://inspectortrust.com");
   assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "   " }), "https://www.inspectortrust.com");
   install();
   process.env.VERCEL_ENV = "preview"; process.env.VERCEL_URL = "clearinspect-abc.vercel.app";
@@ -379,4 +385,94 @@ test("LOW: key-rotation warning is documented in code, migration and docs", () =
   const fs = require("fs"), path = require("path");
   for (const f of ["../server/unsubscribe.js", "../db/migrations/0011_email_suppressions.sql", "../docs/outreach-unsubscribe.md"])
     assert.match(fs.readFileSync(path.join(__dirname, f), "utf8"), /rotate `?BLIND_INDEX_KEY_B64/i, f);
+});
+
+const PROD = "https://www.inspectortrust.com";
+test("QA2 base URL: hostile PUBLIC_BASE_URL values fall back to the prod default and log no value", () => {
+  const hostile = [
+    "http://www.inspectortrust.com", "https://user:pw@www.inspectortrust.com", "https://evil.example",
+    'https://www.inspectortrust.com/"><script>', "https://www.inspectortrust.com/path", "https://www.inspectortrust.com/?x=1",
+    "https://www.inspectortrust.com/#h", "https://www.inspectortrust.com\r\nX-Injected: 1", "https://localhost", "https://localhost:3000",
+    "https://www.inspectortrust.com.evil.example", "javascript:alert(1)", "https://127.0.0.1", "//www.inspectortrust.com",
+    "https://www.inspectortrust.com:8443", "https://xn--inspectortrust.example", "www.inspectortrust.com",
+  ];
+  const lines = []; const o = console.log; console.log = (x) => lines.push(String(x));
+  try {
+    for (const v of hostile) assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: v, VERCEL_ENV: "preview", VERCEL_URL: "ok-abc.vercel.app" }), PROD, JSON.stringify(v));
+  } finally { console.log = o; }
+  assert.ok(lines.length >= hostile.length);
+  assert.ok(!lines.join("\n").includes("evil") && !lines.join("\n").includes("localhost"));
+  assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "https://inspectortrust.com/" }), "https://inspectortrust.com");
+  assert.strictEqual(U.publicBaseUrl({ PUBLIC_BASE_URL: "https://WWW.inspectortrust.com" }), PROD);
+});
+
+test("QA2 base URL: VERCEL_URL is used only when VERCEL_ENV is exactly preview, and must be *.vercel.app", () => {
+  assert.strictEqual(U.publicBaseUrl({ VERCEL_ENV: "preview", VERCEL_URL: "clearinspect-abc.vercel.app" }), "https://clearinspect-abc.vercel.app");
+  for (const e of ["development", "production", "Preview", "", undefined]) assert.strictEqual(U.publicBaseUrl({ VERCEL_ENV: e, VERCEL_URL: "clearinspect-abc.vercel.app" }), PROD, String(e));
+  for (const v of ["evil.example", "localhost", "x.vercel.app.evil.example", "a b.vercel.app", 'x".vercel.app', "x.vercel.app/path", "http://x.vercel.app", "vercel.app"])
+    assert.strictEqual(U.publicBaseUrl({ VERCEL_ENV: "preview", VERCEL_URL: v }), PROD, v);
+});
+
+test("QA2 postal: invisible-only addresses are treated as missing (503, nothing sent)", async () => {
+  const saved = process.env.OUTREACH_POSTAL_ADDRESS;
+  const invis = ["\u200B", "\u200B\u200C\u200D\u200E\u200F", "\uFEFF", "\u00AD", "\u2060\u2061\u2062\u2063\u2064", " \u200B \t\n", "\u2066\u2069", "\u180E", "---", "... ,,"];
+  try {
+    for (const v of invis) {
+      install(); process.env.OUTREACH_POSTAL_ADDRESS = v;
+      const res = await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "b" });
+      assert.strictEqual(res.code, 503, JSON.stringify(v)); assert.strictEqual(res.body.code, "POSTAL_ADDRESS_MISSING"); assert.strictEqual(sent.length, 0);
+    }
+    install(); process.env.OUTREACH_POSTAL_ADDRESS = "\u200B12 Oak St\uFEFF";
+    assert.strictEqual((await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "b" })).code, 200);
+    assert.strictEqual(sent.length, 1);
+  } finally { process.env.OUTREACH_POSTAL_ADDRESS = saved; }
+});
+
+test("QA2 send log: each attempt recorded with blind index only, plus one audit row per batch with counts", async () => {
+  install();
+  suppressions.set(U.emailBidx(ADDR(3)), { source: "link" });
+  const res = await callOutreach({ emails: [ADDR(1), "person2+x@example.test", ADDR(3)], subject: "s", bodyText: "b", campaignId: "invite-2026-12" });
+  assert.strictEqual(res.body.sent, 2);
+  assert.strictEqual(sendRows.length, 2);
+  for (const row of sendRows) {
+    assert.deepStrictEqual(Object.keys(row).sort(), ["batch_id", "campaign_id", "provider_message_id", "recipient_bidx", "sender_ref", "status"]);
+    assert.match(row.recipient_bidx, /^[0-9a-f]{64}$/);
+    assert.strictEqual(row.status, "sent"); assert.strictEqual(row.provider_message_id, "x"); assert.strictEqual(row.campaign_id, "invite-2026-12");
+  }
+  assert.ok(sendRows.some(r => r.recipient_bidx === U.emailBidx(ADDR(2))));
+  assert.strictEqual(new Set(sendRows.map(r => r.batch_id)).size, 1);
+  assert.ok(!JSON.stringify(sendRows).includes("example.test"));
+  assert.strictEqual(auditRows.length, 1);
+  const a = auditRows[0];
+  assert.strictEqual(a.action, "outreach_send_batch"); assert.strictEqual(a.actor, "u-admin"); assert.strictEqual(a.target_id, sendRows[0].batch_id);
+  assert.deepStrictEqual(a.meta, { sent: 2, failed: 0, skipped: 1 }); assert.strictEqual(a.item_count, 2);
+  assert.ok(!JSON.stringify(a).includes("example.test"));
+});
+
+test("QA2 send log: a failed provider send is recorded as failed; unsafe campaign ids are dropped", async () => {
+  install();
+  const orig = global.fetch;
+  global.fetch = async (url, opts) => { if (String(url).includes("api.resend.com") && JSON.parse(opts.body).to === ADDR(2)) return { ok: false, status: 500, json: async () => ({}), text: async () => "err" }; return orig(url, opts); };
+  const res = await callOutreach({ emails: [ADDR(1), ADDR(2)], subject: "s", bodyText: "b", audience: "person@example.test" });
+  assert.strictEqual(res.body.failed, 1);
+  assert.deepStrictEqual(sendRows.map(r => r.status).sort(), ["failed", "sent"]);
+  assert.ok(sendRows.every(r => r.campaign_id === null));
+  assert.deepStrictEqual(auditRows[0].meta, { sent: 1, failed: 1, skipped: 0 });
+});
+
+test("QA2 send log: missing outreach_sends table fails closed (503 SEND_LOG_UNAVAILABLE), nothing sent", async () => {
+  install(); sendLogMissing = true;
+  const res = await callOutreach({ emails: [ADDR(1)], subject: "s", bodyText: "b" });
+  assert.strictEqual(res.code, 503); assert.strictEqual(res.body.code, "SEND_LOG_UNAVAILABLE");
+  assert.strictEqual(sent.length, 0); assert.strictEqual(sendRows.length, 0); assert.strictEqual(auditRows.length, 0);
+});
+
+test("QA2 migration 0012 stores only the blind index, is RLS-locked, service-role only", () => {
+  const sql = require("fs").readFileSync(require("path").join(__dirname, "../db/migrations/0012_outreach_sends.sql"), "utf8");
+  assert.match(sql, /recipient_bidx\s+text not null/);
+  for (const c of ["campaign_id", "sender_ref", "sent_at", "provider_message_id", "status"]) assert.ok(sql.includes(c), c);
+  assert.match(sql, /enable row level security/);
+  assert.match(sql, /revoke all on public\.outreach_sends from anon, authenticated/);
+  assert.ok(!/create policy/i.test(sql));
+  assert.ok(!/\b(email|recipient_email|address)\s+text/i.test(sql));
 });
