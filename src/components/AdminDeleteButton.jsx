@@ -1,35 +1,27 @@
 // src/components/AdminDeleteButton.jsx
-// Drop this component onto any inspector card to show a delete button for admins only.
-// Usage: <AdminDeleteButton licenseNo={inspector.license_no} onDeleted={() => refetchList()} />
+// Delete button for an inspector card. Render it only when the server-verified
+// role (POST /api/auth {action:"me"}) is admin, and pass that result in as
+// `isAdmin`. The role is never read from localStorage. The request carries the
+// Bearer token; the server re-checks the admin role from it.
+// Usage: <AdminDeleteButton isAdmin={isAdmin} token={session.token} licenseNo={inspector.license_no} onDeleted={() => refetchList()} />
+// Not rendered anywhere today (the inspector directory is off).
 
 import { useState } from "react";
+import { deleteInspector } from "../inspectorApi.mjs";
 
-export default function AdminDeleteButton({ licenseNo, inspectorName, onDeleted }) {
+export default function AdminDeleteButton({ isAdmin, token, licenseNo, inspectorName, onDeleted }) {
   const [confirming, setConfirming] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  // Read the logged-in user from localStorage (adjust key to match your auth setup)
-  const user = JSON.parse(localStorage.getItem("user") || "null");
-  const isAdmin = user?.role === "admin";
-
-  if (!isAdmin) return null; // Hidden for non-admins
+  if (isAdmin !== true || !token) return null; // Hidden unless the server said admin
 
   async function handleDelete() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/inspector", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "delete_inspector",
-          licenseNo,
-          adminUserId: user.id,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Delete failed.");
+      const { ok, data } = await deleteInspector(token, licenseNo);
+      if (!ok) throw new Error(data.error || "Delete failed.");
       setConfirming(false);
       if (onDeleted) onDeleted(licenseNo);
     } catch (err) {
