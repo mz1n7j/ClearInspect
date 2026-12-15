@@ -154,8 +154,14 @@ async function callMetrics(body, headers = {}) {
         { email: "should-not-be-selected@example.test", name: "nope" },
       ]);
     }
+    if (u.includes("/rest/v1/profiles?select=id,")) {
+      return ok([
+        { id: ADMIN_ID, email: "admin.synthetic@example.test", name: "Synthetic Admin", role: "admin", created_at: "2026-11-01T00:00:00.000Z", subscription_status: "free_beta", login_count: 3, session_count: 2, active_seconds: 100 },
+        { id: BUYER_ID, email: "buyer.synthetic@example.test", name: "Synthetic Buyer", role: "buyer", created_at: "2026-11-27T12:00:00.000Z", subscription_status: "free_beta", login_count: 1, session_count: 1, active_seconds: 40 },
+      ]);
+    }
     if (u.includes("/rest/v1/profiles?select=id")) return ok([{ id: ADMIN_ID }], 200, { "content-range": "0-0/12" });
-    if (u.includes("/rest/v1/inspection_reports")) return ok([{ id: "r1" }], 200, { "content-range": "0-0/5" });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([{ submitted_by: BUYER_ID, id: "r1" }], 200, { "content-range": "0-0/5" });
     if (u.includes("/rest/v1/reports")) {
       throw new Error("must not query the mistyped reports table");
     }
@@ -172,39 +178,133 @@ async function callMetrics(body, headers = {}) {
 }
 
 test("kpis requires admin and returns aggregate counts only (no PII)", async () => {
+  // Kept name for history; behavior now follows the owner's Dec 14 decision: main's kpis response is
+  // returned unchanged (including its admin-only users list) and aggregates are added under `aggregates`.
   let { res } = await callMetrics({ action: "kpis" }, {});
   assert.strictEqual(res.code, 401);
+  assert.ok(!res.body || !("aggregates" in res.body));
 
   ({ res } = await callMetrics({ action: "kpis" }, { authorization: "Bearer buyer" }));
   assert.strictEqual(res.code, 403);
-  assert.ok(!res.body || !("total_users" in res.body));
+  assert.ok(!res.body || !("aggregates" in res.body));
+  assert.ok(!res.body || !("users" in res.body));
 
   const { res: ok, calls } = await callMetrics({ action: "kpis" }, { authorization: "Bearer admin" });
   assert.strictEqual(ok.code, 200);
-  assert.strictEqual(ok.body.total_users, 12);
-  assert.strictEqual(ok.body.reports_analyzed, 5);
-  assert.ok(Array.isArray(ok.body.signups_by_role_daily));
-  assert.ok(Array.isArray(ok.body.signups_by_role_weekly));
-  const dailyBuyer27 = ok.body.signups_by_role_daily.find((r) => r.date === "2026-11-27" && r.role === "buyer");
+  const agg = ok.body.aggregates;
+  assert.ok(agg, "aggregates key missing");
+  assert.strictEqual(agg.total_users, 12);
+  assert.strictEqual(agg.reports_analyzed, 5);
+  assert.ok(Array.isArray(agg.signups_by_role_daily));
+  assert.ok(Array.isArray(agg.signups_by_role_weekly));
+  const dailyBuyer27 = agg.signups_by_role_daily.find((r) => r.date === "2026-11-27" && r.role === "buyer");
   assert.ok(dailyBuyer27 && dailyBuyer27.count === 1);
-  const daily28 = ok.body.signups_by_role_daily.filter((r) => r.date === "2026-11-28");
+  const daily28 = agg.signups_by_role_daily.filter((r) => r.date === "2026-11-28");
   assert.strictEqual(daily28.length, 2);
 
-  const blob = JSON.stringify(ok.body);
-  for (const k of PII_KEYS) assert.ok(!new RegExp(`"${k}"`).test(blob), `metrics returned pii key: ${k}`);
+  // Aggregates themselves carry no PII.
+  const blob = JSON.stringify(agg);
+  for (const k of PII_KEYS) assert.ok(!new RegExp(`"${k}"`).test(blob), `aggregates returned pii key: ${k}`);
   assert.ok(!blob.includes("example.test"));
-  assert.ok(!("users" in ok.body), "per-user list must not be returned");
-  assert.deepStrictEqual(Object.keys(ok.body).sort(), [
+  assert.deepStrictEqual(Object.keys(agg).sort(), [
     "reports_analyzed", "signups_by_role_daily", "signups_by_role_weekly", "total_users",
   ]);
 
   assert.ok(calls.some((c) => c.url.includes("inspection_reports")), "must query inspection_reports");
   assert.ok(!calls.some((c) => /\/rest\/v1\/reports(\?|$)/.test(c.url)), "must not query mistyped reports table");
   assert.ok(calls.some((c) => c.url.includes("/rest/v1/events") && c.url.includes("signup_completed")));
-  // Event query must not request PII columns
   const ev = calls.find((c) => c.url.includes("/rest/v1/events"));
   assert.ok(ev.url.includes("select=role,created_at"));
   assert.ok(!ev.url.includes("email") && !ev.url.includes("user_ref") && !ev.url.includes("props"));
+});
+
+test("merged kpis response keeps every field main's Insights reads and adds aggregates; non-admins get main's 401/403 exactly", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { execFileSync } = require("node:child_process");
+  // Load main's original api/metrics.js (origin/main if fetched, else the copy committed on this branch's base).
+  const repo = path.join(__dirname, "..");
+  let mainSrc = null;
+  for (const ref of ["origin/main", "447e77b"]) {
+    try { mainSrc = execFileSync("git", ["show", `${ref}:api/metrics.js`], { cwd: repo, stdio: ["ignore", "pipe", "ignore"] }).toString(); break; } catch (_) {}
+  }
+  assert.ok(mainSrc, "could not read main's api/metrics.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kpi-main-metrics-"));
+  const mainFile = path.join(dir, "metrics.js");
+  // main's metrics requires ../server/http relative to api/, so place the copy under a temp api/ with a server link.
+  fs.mkdirSync(path.join(dir, "api"));
+  fs.symlinkSync(path.join(repo, "server"), path.join(dir, "server"));
+  const mainPath = path.join(dir, "api", "metrics.js");
+  fs.writeFileSync(mainPath, mainSrc);
+
+  async function runMain(body, headers) {
+    const orig = global.fetch;
+    const stub = [];
+    global.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      stub.push(u);
+      const ok = (j, s = 200, hdrs = {}) => ({ ok: s < 400, status: s, headers: { get: (k) => hdrs[String(k).toLowerCase()] || null }, json: async () => j, text: async () => JSON.stringify(j) });
+      const auth = (opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "";
+      const token = auth.replace(/^Bearer\s+/i, "");
+      if (u.includes("/auth/v1/user")) {
+        if (token === "admin") return ok({ id: ADMIN_ID });
+        if (token === "buyer") return ok({ id: BUYER_ID });
+        return ok({ message: "invalid JWT" }, 401);
+      }
+      if (u.includes("/rest/v1/profiles") && u.includes("select=role")) {
+        const m = u.match(/id=eq\.([^&]+)/);
+        const id = m && decodeURIComponent(m[1]);
+        if (id === ADMIN_ID) return ok([{ role: "admin" }]);
+        if (id === BUYER_ID) return ok([{ role: "buyer" }]);
+        return ok([]);
+      }
+      if (u.includes("/rest/v1/profiles?select=id,")) {
+        return ok([
+          { id: ADMIN_ID, email: "admin.synthetic@example.test", name: "Synthetic Admin", role: "admin", created_at: "2026-11-01T00:00:00.000Z", subscription_status: "free_beta", login_count: 3, session_count: 2, active_seconds: 100 },
+          { id: BUYER_ID, email: "buyer.synthetic@example.test", name: "Synthetic Buyer", role: "buyer", created_at: "2026-11-27T12:00:00.000Z", subscription_status: "free_beta", login_count: 1, session_count: 1, active_seconds: 40 },
+        ]);
+      }
+      if (u.includes("/rest/v1/inspection_reports")) return ok([{ submitted_by: BUYER_ID, id: "r1" }]);
+      return ok([]);
+    };
+    try {
+      delete require.cache[require.resolve(mainPath)];
+      const res = mkRes();
+      await require(mainPath)({ method: "POST", body, headers }, res);
+      return res;
+    } finally { global.fetch = orig; }
+  }
+
+  try {
+    const adminHeaders = { authorization: "Bearer admin" };
+    const mainRes = await runMain({ action: "kpis" }, adminHeaders);
+    const { res: merged, calls } = await callMetrics({ action: "kpis" }, adminHeaders);
+    assert.strictEqual(mainRes.code, 200);
+    assert.strictEqual(merged.code, 200);
+    assert.ok(Array.isArray(mainRes.body.users) && mainRes.body.users.length === 2);
+    // Every top-level field and every per-user field main returns is present and identical.
+    for (const k of Object.keys(mainRes.body)) assert.deepStrictEqual(merged.body[k], mainRes.body[k], `main field changed: ${k}`);
+    assert.deepStrictEqual(Object.keys(merged.body).sort(), [...Object.keys(mainRes.body), "aggregates"].sort());
+    const FRONTEND_USER_FIELDS = ["email", "name", "role", "created_at", "login_count", "avg_session_seconds", "active_seconds", "last_login_at", "last_seen_at", "outreach_sent", "outreach_batches", "reports_count"];
+    for (const u of merged.body.users) for (const f of FRONTEND_USER_FIELDS) assert.ok(f in u, `Insights field missing: ${f}`);
+    assert.ok(merged.body.aggregates && typeof merged.body.aggregates.total_users === "number");
+    assert.strictEqual(merged.headers["Cache-Control"], "no-store");
+    // main's handler ran: its per-user reports query happened.
+    assert.ok(calls.some((c) => c.url.includes("/rest/v1/inspection_reports?select=submitted_by")));
+
+    for (const [headers, expected] of [[{}, 401], [{ authorization: "Bearer buyer" }, 403], [{ authorization: "Bearer junk" }, 401]]) {
+      const m = await runMain({ action: "kpis" }, headers);
+      const { res: b, calls: bc } = await callMetrics({ action: "kpis" }, headers);
+      assert.strictEqual(m.code, expected);
+      assert.strictEqual(b.code, m.code);
+      assert.deepStrictEqual(b.body, m.body);
+      assert.ok(!("aggregates" in b.body), "non-200 must not include aggregates");
+      assert.ok(!bc.some((c) => c.url.includes("/rest/v1/events")), "no aggregate queries for rejected callers");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function callAuth(body, { eventsFail = false, eventsCalls } = {}) {

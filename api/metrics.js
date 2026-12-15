@@ -77,12 +77,12 @@ module.exports = async function handler(req, res) {
 };
 
 // KPI aggregates (privacy-safe). Declared at module end; only used at request time.
-// action "kpis" is answered here instead of by main's handler above, which builds a per-user list containing
-// emails and names. The aggregate path verifies the session, requires the admin role from profiles
-// (requireRole, fail closed), and returns counts only: signups by role per day/week, total users, and
-// reports analyzed (from inspection_reports). ping and every other action fall through to main's handler,
-// so main's no-store and auth behavior are unchanged.
-const { requireRole } = require("../server/auth");
+// action "kpis": main's handler above runs FIRST and decides auth. Its response is returned unchanged,
+// including the admin-only per-user `users` list the Insights page reads (admin-only and no-store as on main).
+// Only when main's handler answered 200 are aggregate counts added under a new `aggregates` key:
+// signups by role per day/week, total users, and reports analyzed. Any non-200 (401/403/...) is returned
+// exactly as main produced it, with no aggregates. No field main returns is renamed or removed.
+// ping and every other action go straight to main's handler.
 const { safeLog } = require("../server/privacy/log");
 const kpiInnerMetricsHandler = module.exports;
 
@@ -133,72 +133,76 @@ function bucketSignups(rows) {
   };
 }
 
-async function kpiAggregates(req, res) {
+// Aggregate counts only. Called only after main's handler has already authorized an admin for kpis.
+async function kpiAggregateCounts() {
   const SB = process.env.SUPABASE_URL;
   const SK = process.env.SUPABASE_SERVICE_KEY;
-  const m = String((req.headers && (req.headers.authorization || req.headers.Authorization)) || "").match(/^Bearer\s+(\S+)\s*$/i);
-  if (!m) return res.status(401).json({ error: "Login required." });
+  const headers = { apikey: SK, Authorization: `Bearer ${SK}` };
+  const countHeaders = { ...headers, Prefer: "count=exact", Range: "0-0" };
 
-  let userId;
+  let signups = [];
   try {
-    const u = await fetch(`${SB}/auth/v1/user`, { headers: { apikey: SK, Authorization: `Bearer ${m[1]}` } });
-    const ud = u.ok ? await u.json() : null;
-    if (!ud?.id) return res.status(401).json({ error: "Session expired. Please sign back in." });
-    userId = ud.id;
-  } catch (_) { return res.status(401).json({ error: "Could not verify session." }); }
+    const ev = await fetch(
+      `${SB}/rest/v1/events?event_type=eq.signup_completed&select=role,created_at&order=created_at.asc&limit=10000`,
+      { headers }
+    );
+    const body = ev.ok ? await ev.json() : [];
+    signups = Array.isArray(body) ? body : [];
+  } catch (_) { safeLog("error", "kpis events query failed", { route: "/api/metrics", action: "kpis" }); }
 
-  const role = await requireRole({ id: userId }, ["admin"], { SB, SK });
-  if (role !== "admin") return res.status(403).json({ error: "Admin access required." });
-
+  let total_users = 0;
   try {
-    const headers = { apikey: SK, Authorization: `Bearer ${SK}` };
-    const countHeaders = { ...headers, Prefer: "count=exact", Range: "0-0" };
+    const ur = await fetch(`${SB}/rest/v1/profiles?select=id`, { headers: countHeaders });
+    const ub = await ur.json().catch(() => []);
+    total_users = readExactCount(ur, ub);
+  } catch (_) { safeLog("error", "kpis users query failed", { route: "/api/metrics", action: "kpis" }); }
 
-    let signups = [];
-    try {
-      const ev = await fetch(
-        `${SB}/rest/v1/events?event_type=eq.signup_completed&select=role,created_at&order=created_at.asc&limit=10000`,
-        { headers }
-      );
-      const body = ev.ok ? await ev.json() : [];
-      signups = Array.isArray(body) ? body : [];
-    } catch (_) { safeLog("error", "kpis events query failed", { route: "/api/metrics", action: "kpis" }); }
+  // Count completed rows in inspection_reports; only ids are read and nothing row-level is returned.
+  let reports_analyzed = 0;
+  try {
+    const rr = await fetch(`${SB}/rest/v1/inspection_reports?status=eq.complete&select=id`, { headers: countHeaders });
+    const rb = await rr.json().catch(() => []);
+    reports_analyzed = readExactCount(rr, rb);
+  } catch (_) { safeLog("error", "kpis reports query failed", { route: "/api/metrics", action: "kpis" }); }
 
-    let total_users = 0;
-    try {
-      const ur = await fetch(`${SB}/rest/v1/profiles?select=id`, { headers: countHeaders });
-      const ub = await ur.json().catch(() => []);
-      total_users = readExactCount(ur, ub);
-    } catch (_) { safeLog("error", "kpis users query failed", { route: "/api/metrics", action: "kpis" }); }
-
-    // Count completed rows in inspection_reports; only ids are read and nothing row-level is returned.
-    let reports_analyzed = 0;
-    try {
-      const rr = await fetch(`${SB}/rest/v1/inspection_reports?status=eq.complete&select=id`, { headers: countHeaders });
-      const rb = await rr.json().catch(() => []);
-      reports_analyzed = readExactCount(rr, rb);
-    } catch (_) { safeLog("error", "kpis reports query failed", { route: "/api/metrics", action: "kpis" }); }
-
-    const buckets = bucketSignups(signups);
-    return res.status(200).json({
-      signups_by_role_daily: buckets.signups_by_role_daily,
-      signups_by_role_weekly: buckets.signups_by_role_weekly,
-      total_users,
-      reports_analyzed,
-    });
-  } catch (_) {
-    safeLog("error", "kpis failed", { route: "/api/metrics", action: "kpis" });
-    return res.status(500).json({ error: "Could not load metrics." });
-  }
+  const buckets = bucketSignups(signups);
+  return {
+    signups_by_role_daily: buckets.signups_by_role_daily,
+    signups_by_role_weekly: buckets.signups_by_role_weekly,
+    total_users,
+    reports_analyzed,
+  };
 }
 
 module.exports = async function handler(req, res) {
   const action = req && req.body && req.body.action;
-  const SB = process.env.SUPABASE_URL;
-  const SK = process.env.SUPABASE_SERVICE_KEY;
-  if (req.method === "POST" && action === "kpis" && SB && SK) {
-    require("../server/http").noStore(res);
-    return kpiAggregates(req, res);
+  if (req.method !== "POST" || action !== "kpis" || typeof res.json !== "function" || typeof res.status !== "function") {
+    return kpiInnerMetricsHandler(req, res);
   }
-  return kpiInnerMetricsHandler(req, res);
+
+  // Capture main's response instead of sending it, so aggregates can be attached only to a 200.
+  const origStatus = res.status;
+  const origJson = res.json;
+  let code = 200;
+  let captured = false;
+  let payload;
+  res.status = function (c) { code = c; return this; };
+  res.json = function (body) { captured = true; payload = body; return this; };
+  try {
+    await kpiInnerMetricsHandler(req, res);
+  } finally {
+    res.status = origStatus;
+    res.json = origJson;
+  }
+  if (!captured) return undefined;
+
+  if (code !== 200 || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return res.status(code).json(payload);
+  }
+  let aggregates = null;
+  try { aggregates = await kpiAggregateCounts(); }
+  catch (_) { safeLog("error", "kpis aggregates failed", { route: "/api/metrics", action: "kpis" }); }
+  // main's fields first, unchanged; aggregates added only when computed and the key is free.
+  const out = aggregates && !Object.prototype.hasOwnProperty.call(payload, "aggregates") ? { ...payload, aggregates } : payload;
+  return res.status(code).json(out);
 };
