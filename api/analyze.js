@@ -111,9 +111,9 @@ module.exports = async function handler(req, res) {
   }
   async function sbPatch(path, rowBody) {
     if (!SB || !SK) { log("error", "sbPatch skipped: db not configured"); return false; }
-    // analysis_archive_enc (legacy raw-data archive, written only by scripts/migrate-legacy-analysis.js) is never
-    // overwritten or nulled by any API path.
-    if (rowBody && Object.prototype.hasOwnProperty.call(rowBody, "analysis_archive_enc")) { log("error", "sbPatch refused: protected column"); return false; }
+    // analysis_archive_enc (legacy raw-data archive, written only by scripts/migrate-legacy-analysis.js) and its
+    // timestamps analysis_archived_at / analysis_archive_handled_at are never overwritten or nulled by any API path.
+    if (rowBody && ["analysis_archive_enc", "analysis_archived_at", "analysis_archive_handled_at"].some((k) => Object.prototype.hasOwnProperty.call(rowBody, k))) { log("error", "sbPatch refused: protected column"); return false; }
     try {
       const r = await fetch(`${SB}/rest/v1/${path}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...sbHeaders, "Prefer": "return=representation" }, body: JSON.stringify(rowBody) });
       const text = await r.text();

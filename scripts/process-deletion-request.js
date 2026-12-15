@@ -6,9 +6,10 @@
 // state / zip3 / year built). Reports are never deleted. Records under a legal hold are refused (skipped).
 //
 // Usage (dry-run is the default; it only prints counts):
-//   node scripts/process-deletion-request.js --email requester@example.test
-//   node scripts/process-deletion-request.js --user-id <uuid>
-//   node scripts/process-deletion-request.js --email ... --request-ref DSR-2026-0007 --execute
+//   node scripts/process-deletion-request.js --email requester@example.test --operator <label>
+//   node scripts/process-deletion-request.js --user-id <uuid> --operator <label>
+//   node scripts/process-deletion-request.js --email ... --request-ref DSR-2026-0007 --execute --operator <label>
+//   --operator <label> is REQUIRED on every run (archive decrypts are audited with it).
 //
 // Flags:
 //   --email <addr> | --user-id <uuid>   who the request is for (one required; both allowed)
@@ -76,7 +77,8 @@ function parseArgs(argv) {
   if (o.email && (!EMAIL_RX.test(o.email))) throw new CliError("INVALID_EMAIL");
   if (o.userId && !UUID_RX.test(o.userId)) throw new CliError("INVALID_USER_ID");
   if (o.scope !== "requester" && o.scope !== "all-identity") throw new CliError("INVALID_SCOPE");
-  if (o.operator !== null && !/^[A-Za-z0-9._-]{1,64}$/.test(o.operator)) throw new CliError("OPERATOR_INVALID"); // no "@": email-shaped labels are rejected
+  if (o.operator === null) throw new CliError("OPERATOR_REQUIRED"); // --operator <label> is required on every run (archive decrypts are audited with it)
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(o.operator)) throw new CliError("OPERATOR_INVALID"); // no "@": email-shaped labels are rejected
   if (o.requestRef && !REF_RX.test(o.requestRef)) throw new CliError("INVALID_REQUEST_REF");
   if (o.execute && !o.requestRef) throw new CliError("REQUEST_REF_REQUIRED_FOR_EXECUTE");
   return o;
@@ -180,7 +182,19 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
   // Raw audit writer (returns ok). Used for archive decrypt audits, which are written in dry runs too (a decrypt is an access).
   const auditWrite = (entry) => writeAudit({ SB, SK }, { ...entry, request_id: runId });
   // Record that archive handling was deferred for a report (execute only). Best effort: a failed audit is counted.
+  // Written ONCE per report: if a deferral row for the report already exists, nothing is added (the overdue clock
+  // starts at the first deferral anyway). If the lookup fails, the row is written (never lose a deferral).
+  let deferredSeen = null;
   const deferArchive = async (row, why) => {
+    const target = row.public_id || row.id;
+    if (deferredSeen === null) {
+      try {
+        const prev = await db.get("audit_log?action=eq.deletion_request_archive_deferred&select=target_id&limit=5000");
+        deferredSeen = new Set((Array.isArray(prev) ? prev : []).map((d) => d.target_id));
+      } catch (_) { deferredSeen = false; }
+    }
+    if (deferredSeen && (deferredSeen.has(target) || deferredSeen.has(row.id) || (row.public_id && deferredSeen.has(row.public_id)))) return;
+    if (deferredSeen) deferredSeen.add(target);
     const ok = await auditWrite({ actor: null, action: "deletion_request_archive_deferred", target_type: "report", target_id: row.public_id || row.id, item_count: 1,
       meta: { kind: "consumer_deletion_request", reason_code: why, operator: opts.operator || "unknown", run_id: runId } });
     if (!ok) S.audit_failures++;

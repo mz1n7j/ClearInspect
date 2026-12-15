@@ -83,7 +83,7 @@ keeps the previous ciphertext (`old_pii_enc`) and other vault keys survive the r
 2. Apply db/migrations/0013_analysis_archive_enc.sql BEFORE any migrate run, including the dry run (the migrate step reads
    analysis_archive_enc). 0012 belongs to the outreach branch and is independent.
 3. node scripts/backfill-disputes-pii.js (dry run), then --confirm.
-4. node scripts/migrate-legacy-analysis.js --env-file /workspace/secure-keys/vercel-prod-keys.env (dry run). Expect failures: 0,
+4. node scripts/migrate-legacy-analysis.js --operator <label> --reason <code> --env-file /workspace/secure-keys/vercel-prod-keys.env (dry run). Expect failures: 0,
    would_migrate = number of legacy rows.
 5. Same with --confirm. Expect migrated = would_migrate, migrated_pending = 5, failures: 0. All 5 stay pending.
 6. QA re-verifies (read-only).
@@ -135,3 +135,11 @@ restricting and rotating those secrets is the real access control.
 **Planned follow-up (Legal items 1 and 2, out of scope here):** a purge job that deletes `analysis_archive_enc` (and its timestamps)
 2 years after `analysis_archived_at`; an open dispute, takedown, correction or legal hold pauses the purge until 90 days after it
 closes.
+
+**Audit rows from dry runs; required flags.** Dry runs write audit rows: every decrypt of a stored archive in a dry run of migrate,
+approve or the deletion script writes an analysis_archive_decrypt row (a decrypt is an access). Every migrate run, including dry
+runs, requires --operator <label> and --reason <code>; the same applies to --approve. scripts/process-deletion-request.js
+requires --operator <label> on every run (dry run and --execute); without it the CLI stops with OPERATOR_REQUIRED.
+The deletion script writes a deletion_request_archive_deferred row once per report (later runs that skip the same report add
+nothing). api/analyze.js sbPatch refuses any body containing analysis_archive_enc, analysis_archived_at or
+analysis_archive_handled_at.
