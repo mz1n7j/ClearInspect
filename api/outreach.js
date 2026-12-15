@@ -8,6 +8,8 @@ const { noStore } = require("../server/http");
 // Sends are refused with 503 POSTAL_ADDRESS_MISSING unless OUTREACH_POSTAL_ADDRESS is set (non-blank). Suppression matching uses the
 // normalized address (lowercase, trimmed, +tag stripped); see server/unsubscribe.js. Removal of anything but an admin entry needs confirmResubscribe.
 const { getBearer, getRole, isAdminRole } = require("../server/authz");
+const { newBatchId, cleanCampaignId, assertSendLogAvailable, recordSends, auditBatch } = require("../server/outreachSends");
+const { userRef } = require("../server/events");
 const { UNSUB_TAG, makeToken, unsubscribeUrl, emailBidx, addSuppression, findSuppressed, getSuppressionSource, removeSuppression } = require("../server/unsubscribe");
 
 module.exports = async function handler(req, res) {
@@ -80,7 +82,10 @@ module.exports = async function handler(req, res) {
   // CAN-SPAM requires a physical postal address in every commercial email. Without one, send NOTHING (checked before the
   // suppression lookup and before any send). Whitespace-only counts as missing.
   const POSTAL = String(process.env.OUTREACH_POSTAL_ADDRESS || "").trim();
-  if (!POSTAL) return res.status(503).json({ error: "Outreach is not configured with a postal address, so nothing was sent.", code: "POSTAL_ADDRESS_MISSING" });
+  // Must contain real content: drop whitespace and invisible/format characters (zero-width, BOM, soft hyphen, bidi marks,
+  // word joiners, \p{Cf}), then require at least one letter or digit. Otherwise nothing is sent.
+  const postalVisible = POSTAL.replace(/[\s\u00AD\u200B-\u200F\u2060-\u2064\uFEFF]|\p{Cf}/gu, "");
+  if (!/[\p{L}\p{N}]/u.test(postalVisible)) return res.status(503).json({ error: "Outreach is not configured with a postal address, so nothing was sent.", code: "POSTAL_ADDRESS_MISSING" });
 
   // CAN-SPAM suppression check (fail closed): any error here means NOTHING is sent.
   let recipients, skipped;
@@ -91,6 +96,14 @@ module.exports = async function handler(req, res) {
     skipped = clean.length - recipients.length;
   } catch (e) { console.error("outreach suppression check failed"); return res.status(503).json({ error: "Could not verify the unsubscribe list, so nothing was sent. Try again shortly.", code: "SUPPRESSION_CHECK_FAILED" }); }
   if (!recipients.length) return res.status(200).json({ sent: 0, failed: 0, skipped, total: clean.length });
+
+  // Per-send record (migration 0012) must be writable, otherwise fail closed BEFORE any send, like the suppression check.
+  try { await assertSendLogAvailable(SB, SK); }
+  catch (e) { console.error("outreach send log unavailable"); return res.status(503).json({ error: "Could not verify the outreach send log, so nothing was sent. Try again shortly.", code: "SEND_LOG_UNAVAILABLE" }); }
+  const batchId = newBatchId();
+  const rb = req.body || {};
+  const campaignId = cleanCampaignId(rb.campaignId ?? rb.templateId ?? rb.campaign ?? rb.template ?? rb.audience);
+  const senderRef = userRef(userId);
 
   const safe = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const paras = String(bodyText).split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
@@ -117,9 +130,10 @@ module.exports = async function handler(req, res) {
   // One email per recipient, each with its own unsubscribe link (the address itself never appears in the URL).
   const sendOne = async ({ email: to, bidx }) => {
     const url = unsubscribeUrl(makeToken(bidx));
-    const fill = (tpl, asHtml) => tpl.split(UNSUB_TAG).join(asHtml ? `<a href="${url}">${url}</a>` : url);
+    const htmlUrl = safe(url); // HTML-escaped everywhere the URL is interpolated into HTML (defense in depth; base URL is allow-listed)
+    const fill = (tpl, asHtml) => tpl.split(UNSUB_TAG).join(asHtml ? `<a href="${htmlUrl}">${htmlUrl}</a>` : url);
     // The footer's own <a href="{{tag}}"> is filled first; any other tag occurrence in the (escaped) body is linkified.
-    const html = fill(htmlTpl.split(`href="${UNSUB_TAG}"`).join(`href="${url}"`), true);
+    const html = fill(htmlTpl.split(`href="${UNSUB_TAG}"`).join(`href="${htmlUrl}"`), true);
     const text = fill(textTpl, false);
     const subj = String(subject).split(UNSUB_TAG).join(url);
     const r = await fetch("https://api.resend.com/emails", {
@@ -131,17 +145,27 @@ module.exports = async function handler(req, res) {
       }),
     });
     if (!r.ok) { const t = await r.text(); throw new Error(`${r.status} ${t.slice(0, 140)}`); }
-    return to;
+    let providerId = null;
+    try { const j = await r.json(); if (j && typeof j.id === "string") providerId = j.id; } catch (_) {}
+    return { to, providerId };
   };
 
   // Send in small concurrent chunks with a short gap to stay friendly with rate limits.
   const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
-  const sent = [], failed = [];
+  const sent = [], failed = [], sendRows = [];
   for (const group of chunk(recipients, 5)) {
     const rs = await Promise.allSettled(group.map(sendOne));
-    rs.forEach((r, i) => { if (r.status === "fulfilled") sent.push(group[i].email); else failed.push(`${group[i].email}: ${r.reason?.message || "failed"}`); });
+    rs.forEach((r, i) => {
+      if (r.status === "fulfilled") { sent.push(group[i].email); sendRows.push({ recipient_bidx: group[i].bidx, status: "sent", provider_message_id: r.value && r.value.providerId }); }
+      else { failed.push(group[i].email + ": " + ((r.reason && r.reason.message) || "failed")); sendRows.push({ recipient_bidx: group[i].bidx, status: "failed" }); }
+    });
     await new Promise(r => setTimeout(r, 300));
   }
+
+  // Record each attempt (blind index only) and one audit row for the batch. Best-effort after sending: the emails are
+  // already out, so a write failure is logged (counts only) but does not change the response.
+  if (!(await recordSends(SB, SK, batchId, sendRows, { campaignId, senderRef }))) console.error("outreach send log write failed:", sendRows.length);
+  if (!(await auditBatch(SB, SK, { actor: userId, batchId, sent: sent.length, failed: failed.length, skipped }))) console.error("outreach audit write failed");
 
   // Best-effort: record outreach activity for the Insights page.
   try {

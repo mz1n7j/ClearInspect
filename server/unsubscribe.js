@@ -12,14 +12,43 @@ const { blindIndex } = require("./privacy/crypto");
 
 const DEFAULT_PUBLIC_BASE_URL = "https://www.inspectortrust.com";
 
-// Public base URL for unsubscribe links. Order: PUBLIC_BASE_URL, then (preview/development deploys only) the deploy's own
-// VERCEL_URL, then the production site. Read per call so env changes/tests take effect. Always https, no trailing slash.
+// Public base URL for unsubscribe links. Order: PUBLIC_BASE_URL if set and valid; otherwise, on preview deploys only
+// (VERCEL_ENV === "preview"), the deploy's own VERCEL_URL if it is a valid *.vercel.app host; otherwise the production
+// site. An invalid PUBLIC_BASE_URL falls back to the production site (never to VERCEL_URL) and logs a non-PII warning.
+// Valid means: parses with new URL(), https, no username/password, no query, no hash, no port, path empty or "/",
+// no CR/LF, quotes, backticks, backslashes or whitespace, and an allow-listed host (www.inspectortrust.com or
+// inspectortrust.com; VERCEL_URL must be a *.vercel.app host). Read per call so env changes/tests take effect.
+const ALLOWED_BASE_HOSTS = new Set(["www.inspectortrust.com", "inspectortrust.com"]);
+const BAD_BASE_CHARS = /[\s\u0000-\u001f\u007f"'\x60\\<>]/;
+function validateBaseUrl(raw, hostOk) {
+  const v = String(raw == null ? "" : raw).trim();
+  if (!v || BAD_BASE_CHARS.test(v)) return null;
+  let u;
+  try { u = new URL(v); } catch (_) { return null; }
+  if (u.protocol !== "https:") return null;
+  if (u.username || u.password) return null;
+  if (u.search || u.hash || u.port) return null;
+  if (u.pathname !== "/" && u.pathname !== "") return null;
+  if (!hostOk(u.hostname.toLowerCase())) return null;
+  return "https://" + u.hostname.toLowerCase();
+}
 function publicBaseUrl(env = process.env) {
-  const clean = (v) => String(v || "").trim().replace(/\/+$/, "");
-  const explicit = clean(env.PUBLIC_BASE_URL);
-  if (explicit) return /^https?:\/\//i.test(explicit) ? explicit : `https://${explicit}`;
-  const vercel = clean(env.VERCEL_URL);
-  if (vercel && env.VERCEL_ENV && env.VERCEL_ENV !== "production") return /^https?:\/\//i.test(vercel) ? vercel : `https://${vercel}`;
+  const explicit = String(env.PUBLIC_BASE_URL == null ? "" : env.PUBLIC_BASE_URL).trim();
+  if (explicit) {
+    const ok = validateBaseUrl(explicit, (h) => ALLOWED_BASE_HOSTS.has(h));
+    if (ok) return ok;
+    try { require("./privacy/log").safeLog("warn", "PUBLIC_BASE_URL invalid; using default", { route: "unsubscribe", code: "BASE_URL_INVALID" }); }
+    catch (_) { console.warn("PUBLIC_BASE_URL invalid; using default"); }
+    return DEFAULT_PUBLIC_BASE_URL;
+  }
+  if (env.VERCEL_ENV === "preview") {
+    const vercel = String(env.VERCEL_URL == null ? "" : env.VERCEL_URL).trim();
+    if (vercel) {
+      const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(vercel) ? vercel : "https://" + vercel;
+      const ok = validateBaseUrl(withScheme, (h) => /^[a-z0-9-]+(\.[a-z0-9-]+)*\.vercel\.app$/.test(h));
+      if (ok) return ok;
+    }
+  }
   return DEFAULT_PUBLIC_BASE_URL;
 }
 const unsubscribeBase = () => `${publicBaseUrl()}/api/unsubscribe`;
