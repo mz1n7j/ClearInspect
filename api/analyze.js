@@ -416,7 +416,10 @@ ${clean}`, 3000, true);
       const { search, filterYear, filterRisk } = body;
       const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,created_at,completed_at,published_at,status,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
       // P0 hotfix rule kept: non-staff queries never read fraud_risk / inspector_grade (staff-only).
-      const cols = v.staff ? REPORT_COLS : REPORT_COLS.split(",").filter((c) => c !== "fraud_risk" && c !== "inspector_grade" && c !== "license_hash").join(",");
+      // Legal ruling: the 0-100 sub-score columns are staff-only too, so non-staff queries never read them.
+      const NON_STAFF_HIDDEN_COLS = new Set(["fraud_risk", "inspector_grade", "license_hash",
+        "trust_score", "balance_score", "completeness_score", "technical_score", "objectivity_score"]);
+      const cols = v.staff ? REPORT_COLS : REPORT_COLS.split(",").filter((c) => !NON_STAFF_HIDDEN_COLS.has(c)).join(",");
       let query = `inspection_reports?select=${cols}&order=created_at.desc&limit=100`;
       if (/^\d{4}$/.test(String(filterYear || ""))) query += `&report_year=eq.${filterYear}`;
       if (v.staff && /^(Low|Moderate|High)$/.test(String(filterRisk || ""))) query += `&fraud_risk=eq.${filterRisk}`; // staff-only filter
@@ -532,7 +535,7 @@ const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</
 const safeUrl = (u, fallback) => (/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:[/?#][^\s"'<>]*)?$/.test(String(u || "")) ? String(u) : fallback);
 
 // Party summary email for an APPROVED report. No inspector name, no address, no grade or fraud label
-// (Document 4: staff-only), every interpolated value HTML-escaped.
+// (Document 4: staff-only; the 0-100 sub-scores are staff-only too, so the email shows none), every interpolated value HTML-escaped.
 async function sendPartyEmail({ to, role, body, analysis, reportUrl }) {
   const RESEND_API_KEY = process.env.RESEND_API_KEY;
   const EMAIL_FROM = process.env.EMAIL_FROM;
@@ -542,7 +545,6 @@ async function sendPartyEmail({ to, role, body, analysis, reportUrl }) {
   const ctaUrl = safeUrl(reportUrl, SITE_URL);
   const nl2br = (s) => esc(s).replace(/\n/g, "<br>");
   const roleLabel = { buyer: "Buyer", seller: "Seller", realtor: "Realtor" }[role] || "Recipient";
-  const val = (x) => (x === undefined || x === null || x === "" ? "—" : x);
   const strengths = Array.isArray(a.strengths) ? a.strengths.filter(Boolean) : [];
   const concerns = Array.isArray(a.concerns) ? a.concerns.filter(Boolean) : [];
   const list = (items) => `<ul style="margin:6px 0 0;padding-left:20px;color:#222;font-size:14px;line-height:1.6;">${items.map((i) => `<li style="margin-bottom:4px;">${esc(i)}</li>`).join("")}</ul>`;
@@ -555,7 +557,6 @@ async function sendPartyEmail({ to, role, body, analysis, reportUrl }) {
         html: `<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1a1a1a;">
           <h2 style="margin:0 0 4px;">Inspection Analysis Summary</h2>
           <p style="color:#666;font-size:13px;margin:0 0 18px;">Prepared for the ${esc(roleLabel)}</p>
-          <p style="font-size:14px;">Report completeness: <strong>${esc(val(a.completenessScore))}</strong> &middot; Balance: <strong>${esc(val(a.balanceScore))}</strong></p>
           <div style="font-size:15px;line-height:1.7;color:#222;margin:0 0 20px;">${nl2br(body || "Please review the inspection analysis.")}</div>
           ${strengths.length ? `<h3 style="font-size:13px;margin:0 0 2px;">Strengths</h3>${list(strengths)}` : ""}
           ${concerns.length ? `<h3 style="font-size:13px;margin:18px 0 2px;">Concerns</h3>${list(concerns)}` : ""}

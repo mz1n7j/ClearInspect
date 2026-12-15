@@ -1,7 +1,7 @@
 // Route-level report views. Combines: allowlist serializer, staff-only fields (Document 4), k-gate
 // (Document 1 §6), mandatory human review of model output (ops rule), redaction (defense in depth),
 // and pseudonymous public_id. Every non-staff response about a report goes through toReportView.
-const { toLegacyReportView, completenessFlags, toPublicAnalysis } = require("./allowlist");
+const { toLegacyReportView, completenessFlags, toPublicAnalysis, stripScoreFields } = require("./allowlist");
 const { gateRecord } = require("./kgate");
 const { redactDeep } = require("./redact");
 const { isInternalUuid } = require("./reportRef");
@@ -111,7 +111,10 @@ function toReportView(row, ctx = {}) {
     delete out.completeness_flags;
     if (gate) out.completeness_flags = completenessFlags(toPublicAnalysis(row.analysis_data || {}));
   }
-  return attachContractFields(assignViewId(redactDeep(out, known), row, public_id, false), row, ctx);
+  const view = attachContractFields(assignViewId(redactDeep(out, known), row, public_id, false), row, ctx);
+  // Legal ruling: per-report 0-100 sub-scores are staff-only. Strip at any depth for every non-staff view
+  // (owner get_reports, invited share open, party-email response). Fail closed.
+  return stripScoreFields(view);
 }
 
 function pickState(row) {
