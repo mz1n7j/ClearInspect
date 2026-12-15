@@ -18,7 +18,7 @@ const { prepareForLLM } = require("../server/privacy/llm");
 const { redactDeep, scrubKnown, assertPublishable, scanDeep } = require("../server/privacy/redact");
 const { parseCoarseLocation, decadeLabel, toPublicAnalysis, STAFF_ANALYSIS_FIELDS } = require("../server/privacy/allowlist");
 const { fetchGroupIndex } = require("../server/privacy/kgate");
-const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived } = require("../server/privacy/views");
+const { toReportView, reportPublicId, knownIdentity, isApproved, isArchived, gateApprovedAnalysis } = require("../server/privacy/views");
 const { findReport: resolveReport } = require("../server/privacy/reportRef");
 const { allowedPhotoKey, MAX_PHOTO_PATHS } = require("../server/privacy/photoPath");
 const { writeAudit } = require("../server/audit");
@@ -411,10 +411,20 @@ ${clean}`, 3000, true);
       if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (!isApproved(report)) return res.status(409).json({ error: "REPORT_PENDING_REVIEW" });
+      // Legacy approved rows can hold raw model output in analysis_data. Email content is built ONLY from the
+      // gated copy: toPublicAnalysis(non-staff) -> redactDeep(vault identity) -> assertPublishable, with the
+      // party drafts gated alongside. Any failure, or a vault that cannot be decrypted: send nothing.
+      const pub = gateApprovedAnalysis(report, { partyDrafts: true });
+      if (!pub.ok) {
+        if (pub.reason === "vault") { log("error", "party emails blocked: identity vault unavailable"); return res.status(503).json({ error: "PARTY_EMAIL_VAULT_UNAVAILABLE", code: "PARTY_EMAIL_VAULT_UNAVAILABLE" }); }
+        log("warn", "party emails blocked: publish gate");
+        return res.status(422).json({ error: "PARTY_EMAIL_NOT_PUBLISHABLE", code: "PARTY_EMAIL_NOT_PUBLISHABLE" });
+      }
       const idn = identityOf(report);
-      const a = report.analysis_data || {};
+      const a = pub.analysis;
+      const d = pub.drafts;
       const notified = [];
-      for (const p of [{ type: "buyer", to: idn.buyerEmail, body: a.emailBuyer }, { type: "seller", to: idn.sellerEmail, body: a.emailSeller }, { type: "realtor", to: idn.realtorEmail, body: a.emailRealtor }]) {
+      for (const p of [{ type: "buyer", to: idn.buyerEmail, body: d.emailBuyer }, { type: "seller", to: idn.sellerEmail, body: d.emailSeller }, { type: "realtor", to: idn.realtorEmail, body: d.emailRealtor }]) {
         const to = String(p.to || "").trim();
         if (!to) continue;
         const shareToken = await createShareToken(SB, SK, report.id, to);

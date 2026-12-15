@@ -16,7 +16,7 @@ const ROW = {
   review_status: "approved", created_at: "2026-03-04T05:06:07Z", inspection_date: "2026-03-01",
   inspector_name: "Zed Fictitious", company_name: "Fictional Co", license_no: "ZZ-00000",
   property_address: "1 Nowhere Ln, Testville, TX 00000", buyer_email: "b@example.test",
-  seller_email: "s@example.test", pii_enc: { v: 1, ct: "should-never-appear" },
+  seller_email: "s@example.test", pii_enc: null, // no vault: legacy plaintext identity columns supply the known values
   report_year: 2026, year_built: 1994, property_type: "Single family", trust_score: 70,
   inspector_grade: "F", fraud_risk: "High",
   analysis_data: {
