@@ -1,13 +1,19 @@
 const { safeLog } = require("../server/privacy/log");
 const { sendError, noStore } = require("../server/http");
 const { findReport } = require("../server/privacy/reportRef");
+const { isArchived } = require("../server/privacy/views");
+const { isStaffRole } = require("../server/authz");
+const photoStore = require("../server/privacy/photoStore");
+const { stripImageMetadata } = require("../server/privacy/stripImageMeta");
+const { isAllowedPhotoPath, allowedPhotoKey } = require("../server/privacy/photoPath");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
 //   get          -> returns the caller's saved template (or null)
 //   save         -> upserts the caller's template { sections, identity }
-//   upload_photo -> stores a (downscaled) data-URL image in Supabase Storage,
-//                   returns a public URL. Uploaded with the service key, so no
-//                   storage RLS policies are required — just a public bucket.
+//   upload_photo -> envelope-encrypts a (downscaled) data-URL image and stores the ciphertext in the PRIVATE
+//                   Supabase bucket (service key; no storage RLS policies needed). Returns {path, url} where url
+//                   is a data URL preview (the stored object is ciphertext and has no usable signed URL).
+//   get_photos   -> access-controlled; decrypts server-side. Paged by byte budget: {photos, truncated?, next_offset?}
 const ALLOWED_PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 module.exports = async function handler(req, res) {
@@ -82,20 +88,26 @@ module.exports = async function handler(req, res) {
       if (bytes.length > 10 * 1024 * 1024) return res.status(413).json({ error: "Image too large (max 10MB)." });
       const ext = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
       const path = `${userId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      if (!isAllowedPhotoPath(path, { userId, bucket: BUCKET })) return res.status(400).json({ error: "PHOTO_PATH_REJECTED", code: "PHOTO_PATH_REJECTED" });
+      // Client-supplied paths are ignored; only the server-generated key (under the caller's prefix) is used.
 
-      const up = await fetch(`${SB}/storage/v1/object/${BUCKET}/${path}`, {
-        method: "POST",
-        headers: { "Content-Type": contentType, apikey: SK, Authorization: `Bearer ${SK}`, "x-upsert": "true" },
-        body: bytes,
-      });
-      if (!up.ok) {
-        const t = await up.text();
-        console.error(`photo upload FAILED ${up.status}: ${t}`);
-        return res.status(500).json({ error: up.status === 404 ? `Storage bucket "${BUCKET}" not found — create it first.` : "Photo upload failed." });
+      let clean;
+      try { clean = stripImageMetadata(bytes, contentType); }
+      catch (_) { return res.status(400).json({ error: "Image metadata could not be removed.", code: "IMAGE_METADATA_STRIP_FAILED" }); }
+
+      // Envelope-encrypt before storage (application-level, in addition to Supabase disk encryption). Fail closed:
+      // if the key is not configured nothing is stored and there is no plaintext fallback.
+      try { photoStore.assertEncryptionReady(); }
+      catch (_) { safeLog("error", "photo encryption key missing", { route: "/api/template", code: "PRIVACY_KEYS_MISSING" }); return sendError(res, 503, "PRIVACY_KEYS_MISSING"); }
+      let stored = false;
+      try { stored = await photoStore.putEncrypted(SB, SK, BUCKET, path, clean); } catch (_) { stored = false; }
+      if (!stored) {
+        safeLog("error", "photo upload failed", { route: "/api/template", code: "UPLOAD_FAILED" });
+        return res.status(500).json({ error: "Photo upload failed." });
       }
-      // Bucket is private — return a short-lived signed URL for immediate preview.
-      const signedUrl = await signStoragePath(SB, SK, BUCKET, path, 3600);
-      return res.status(200).json({ url: signedUrl, path });
+      // The stored object is ciphertext, so there is no signed URL to preview: echo the stripped
+      // (already downscaled) image back as a data URL for the uploader's own preview. Never return the pre-strip bytes.
+      return res.status(200).json({ url: `data:${contentType};base64,${clean.toString("base64")}`, path });
     }
 
     // ── GET PHOTOS for a report (access-controlled, signed URLs) ─
@@ -117,7 +129,7 @@ module.exports = async function handler(req, res) {
         const rows = await r.json();
         return Array.isArray(rows) ? rows : [];
       };
-      const report = await findReport(sbGet, reportId, "id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc");
+      const report = await findReport(sbGet, reportId, "id,public_id,submitted_by,buyer_email,seller_email,realtor_email,report_photos,pii_enc,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
 
       let pii = {};
@@ -136,14 +148,35 @@ module.exports = async function handler(req, res) {
         matches(report.seller_email) || matches(pii.sellerEmail) ||
         matches(report.realtor_email) || matches(pii.realtorEmail);
       if (!authorized) return res.status(403).json({ error: "Photos are restricted to the agent and the buyer/seller on this report.", restricted: true });
+      if (isArchived(report) && !isStaffRole(role)) return res.status(404).json({ error: "Report not found." });
+      try { photoStore.assertEncryptionReady(); }
+      catch (_) { safeLog("error", "photo encryption key missing", { route: "/api/template", code: "PRIVACY_KEYS_MISSING" }); return sendError(res, 503, "PRIVACY_KEYS_MISSING"); }
 
       const stored = Array.isArray(report.report_photos) ? report.report_photos : [];
+      // Encrypted objects are decrypted here and returned as data URLs (bounded per response; the client pages with
+      // next_offset when truncated). Legacy plaintext objects (pre-encryption) still use short-lived signed URLs.
+      const MAX_BYTES = 2.5 * 1024 * 1024;
+      const start = Math.max(0, Number.parseInt(req.body.offset, 10) || 0);
       const signed = [];
-      for (const p of stored) {
+      let budget = 0, next = null;
+      for (let i = start; i < stored.length; i++) {
+        const p = stored[i];
         if (!p?.path) continue;
-        const url = await signStoragePath(SB, SK, BUCKET, p.path, 3600);
-        if (url) signed.push({ url, section: p.section || "", item: p.item || "", weight: p.weight || "", condition: p.condition || "" });
+        // Only objects under this report's owner / report id prefix are ever read (P10 defence in depth for legacy rows).
+        const key = allowedPhotoKey(p.path, { userId: report.submitted_by, reportId: report.id, publicId: report.public_id, bucket: BUCKET });
+        if (!key) continue;
+        const meta = { section: p.section || "", item: p.item || "", weight: p.weight || "", condition: p.condition || "" };
+        const obj = await photoStore.readPhoto(SB, SK, BUCKET, key);
+        if (!obj || !obj.bytes) continue; // undecryptable, or not downloadable: never exposed
+        // Legacy stripping: every photo served is re-stripped, so objects stored before metadata stripping existed
+        // (plaintext or encrypted) never leak EXIF/GPS. Anything that cannot be stripped is not served.
+        let clean;
+        try { clean = stripImageMetadata(obj.bytes, obj.contentType); } catch (_) { continue; }
+        if (signed.length && budget + clean.length > MAX_BYTES) { next = i; break; }
+        budget += clean.length;
+        signed.push({ url: `data:${obj.contentType};base64,${clean.toString("base64")}`, ...meta });
       }
+      if (next !== null) return res.status(200).json({ photos: signed, truncated: true, next_offset: next });
       return res.status(200).json({ photos: signed });
     }
 
@@ -153,19 +186,3 @@ module.exports = async function handler(req, res) {
     return sendError(res, 500, "SERVER_ERROR");
   }
 };
-
-// Generate a short-lived signed URL for a private-bucket object (or null).
-async function signStoragePath(SB, SK, bucket, path, expiresIn = 3600) {
-  try {
-    const r = await fetch(`${SB}/storage/v1/object/sign/${bucket}/${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", apikey: SK, Authorization: `Bearer ${SK}` },
-      body: JSON.stringify({ expiresIn }),
-    });
-    if (!r.ok) { console.error(`sign FAILED ${r.status}: ${await r.text()}`); return null; }
-    const data = await r.json();
-    const signed = data.signedURL || data.signedUrl;
-    if (!signed) return null;
-    return signed.startsWith("http") ? signed : `${SB}/storage/v1${signed}`;
-  } catch (e) { console.error("sign error:", e.message); return null; }
-}
