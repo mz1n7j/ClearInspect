@@ -78,12 +78,15 @@ function attachContractFields(out, row, ctx = {}) {
   return out;
 }
 
-const isApproved = (row) => !!row && row.review_status === "approved";
+const isArchived = (row) => !!row && (row.status === "archived" || row.archived_at != null);
+const isApproved = (row) => !!row && row.review_status === "approved" && !isArchived(row);
 
 // ctx: { staff, isOwner, index (from kgate.buildGroupIndex/fetchGroupIndex), invited, lookupPopulation }
 // Returns null when the viewer must not see the record at all.
 function toReportView(row, ctx = {}) {
   if (!row) return null;
+  // Archived reports are unpublished: hidden from every non-staff view (owner, invited share, k-gate).
+  if (isArchived(row) && !ctx.staff) return null;
   const known = knownIdentity(row);
   const public_id = reportPublicId(row);
 
@@ -120,4 +123,4 @@ function pickState(row) {
   return s.length === 2 ? { state: s } : {};
 }
 
-module.exports = { toReportView, reportPublicId, inspectorPublicId, knownIdentity, decryptRowIdentity, isApproved, MODEL_OUTPUT_KEYS };
+module.exports = { toReportView, reportPublicId, inspectorPublicId, knownIdentity, decryptRowIdentity, isApproved, isArchived, MODEL_OUTPUT_KEYS };
