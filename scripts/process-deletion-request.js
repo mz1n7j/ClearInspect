@@ -6,9 +6,10 @@
 // state / zip3 / year built). Reports are never deleted. Records under a legal hold are refused (skipped).
 //
 // Usage (dry-run is the default; it only prints counts):
-//   node scripts/process-deletion-request.js --email requester@example.test
-//   node scripts/process-deletion-request.js --user-id <uuid>
-//   node scripts/process-deletion-request.js --email ... --request-ref DSR-2026-0007 --execute
+//   node scripts/process-deletion-request.js --email requester@example.test --operator <label>
+//   node scripts/process-deletion-request.js --user-id <uuid> --operator <label>
+//   node scripts/process-deletion-request.js --email ... --request-ref DSR-2026-0007 --execute --operator <label>
+//   --operator <label> is REQUIRED on every run (archive decrypts are audited with it).
 //
 // Flags:
 //   --email <addr> | --user-id <uuid>   who the request is for (one required; both allowed)
@@ -24,7 +25,7 @@
 //
 // What it changes (only rows that are NOT legal_hold):
 //   inspection_reports: pii_enc (re-encrypted without the removed fields, or null), legacy plaintext columns,
-//     report_text_excerpt, city/county/metro, analysis_data + analysis_enc (re-redacted with the removed values),
+//     report_text_excerpt, city/county/metro, analysis_data + analysis_enc + analysis_archive_enc (re-redacted with the removed values),
 //     report_photos objects (optional).
 //   disputes: filed_by_email/filed_by_name/property_address (+ pii_enc), reason + resolution_note re-redacted.
 //   report_shares: shares addressed to the requester are closed (recipient replaced, expired).
@@ -39,6 +40,7 @@ const fs = require("fs");
 const { encryptField, decryptField } = require("../server/privacy/crypto");
 const { redactDeep } = require("../server/privacy/redact");
 const { writeAudit } = require("../server/audit");
+const { decryptArchiveAudited } = require("../server/privacy/archiveAccess");
 const { photoPaths } = require("../server/retention");
 
 const PAGE = 200;
@@ -49,13 +51,14 @@ const EMAIL_RX = /^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$/
 const REF_RX = /^[A-Za-z0-9_-]{3,40}$/;
 const PARTY_KEYS = ["buyerEmail", "sellerEmail", "realtorEmail"];
 const reportAad = (id) => `inspection_reports:${id}:pii`;
+const analysisArchiveAad = (id) => 'inspection_reports:' + id + ':analysis_archive';
 const analysisAad = (id) => `inspection_reports:${id}:analysis`;
 const disputeAad = (id) => `disputes:${id}:pii`;
 
 class CliError extends Error { constructor(code, exit = 1) { super(code); this.code = code; this.exit = exit; } }
 
 function parseArgs(argv) {
-  const o = { scope: "requester", execute: false, deletePhotos: false, unlinkUser: false };
+  const o = { scope: "requester", execute: false, deletePhotos: false, unlinkUser: false, operator: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => { const v = argv[++i]; if (v === undefined || v.startsWith("--")) throw new CliError("MISSING_VALUE_FOR_" + a.slice(2).toUpperCase().replace(/-/g, "_")); return v; };
@@ -67,12 +70,15 @@ function parseArgs(argv) {
     else if (a === "--execute") o.execute = true;
     else if (a === "--delete-photos") o.deletePhotos = true;
     else if (a === "--unlink-user") o.unlinkUser = true;
+    else if (a === "--operator") o.operator = val();
     else throw new CliError("UNKNOWN_ARGUMENT");
   }
   if (!o.email && !o.userId) throw new CliError("REQUESTER_REQUIRED");
   if (o.email && (!EMAIL_RX.test(o.email))) throw new CliError("INVALID_EMAIL");
   if (o.userId && !UUID_RX.test(o.userId)) throw new CliError("INVALID_USER_ID");
   if (o.scope !== "requester" && o.scope !== "all-identity") throw new CliError("INVALID_SCOPE");
+  if (o.operator === null) throw new CliError("OPERATOR_REQUIRED"); // --operator <label> is required on every run (archive decrypts are audited with it)
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(o.operator)) throw new CliError("OPERATOR_INVALID"); // no "@": email-shaped labels are rejected
   if (o.requestRef && !REF_RX.test(o.requestRef)) throw new CliError("INVALID_REQUEST_REF");
   if (o.execute && !o.requestRef) throw new CliError("REQUEST_REF_REQUIRED_FOR_EXECUTE");
   return o;
@@ -95,6 +101,7 @@ function makeDb(SB, SK) {
       const body = await jsonOf(r);
       if (!r.ok) {
         const msg = JSON.stringify(body || "");
+        if (/analysis_archive_enc/.test(msg) && !/legal_hold/.test(msg)) throw new CliError("ARCHIVE_COLUMN_MISSING", 2); // migration 0013 not applied
         if (/legal_hold/.test(msg) || (body && body.code === "42703" && /legal_hold/.test(pathAndQuery))) throw new CliError("LEGAL_HOLD_COLUMN_MISSING_APPLY_MIGRATION_0008", 2);
         throw new CliError("DB_READ_FAILED_" + r.status, 2);
       }
@@ -145,7 +152,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
   const runId = `dsr-${now.getTime().toString(36)}`;
   const S = {
     mode: dry ? "dry-run" : "execute", scope: opts.scope, requester_profile_found: false,
-    reports_scanned: 0, reports_matched: 0, reports_skipped_legal_hold: 0, reports_skipped_undecryptable: 0, vaults_unreadable: 0, reports_deidentified: 0,
+    reports_scanned: 0, reports_matched: 0, reports_skipped_legal_hold: 0, reports_skipped_undecryptable: 0, vaults_unreadable: 0, reports_skipped_unreadable_archive: 0, archives_handled: 0, archives_deferred_legal_hold: 0, archives_deferred_unreadable: 0, archive_audit_failures: 0, archives_overdue: 0, reports_deidentified: 0,
     disputes_matched: 0, disputes_skipped_legal_hold: 0, disputes_deidentified: 0,
     shares_closed: 0, email_sends_scrubbed: 0, correction_requests_scrubbed: 0, photo_objects_deleted: 0,
     failures: 0, audit_failures: 0,
@@ -170,6 +177,29 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     if (profiles[0].name) names.add(String(profiles[0].name));
   } else if (profiles.length > 1) throw new CliError("AMBIGUOUS_REQUESTER", 2);
 
+  const archiveHandledRows = new Set();
+  const skippedArchiveIds = [];
+  // Raw audit writer (returns ok). Used for archive decrypt audits, which are written in dry runs too (a decrypt is an access).
+  const auditWrite = (entry) => writeAudit({ SB, SK }, { ...entry, request_id: runId });
+  // Record that archive handling was deferred for a report (execute only). Best effort: a failed audit is counted.
+  // Written ONCE per report: if a deferral row for the report already exists, nothing is added (the overdue clock
+  // starts at the first deferral anyway). If the lookup fails, the row is written (never lose a deferral).
+  let deferredSeen = null;
+  const deferArchive = async (row, why) => {
+    const target = row.public_id || row.id;
+    if (deferredSeen === null) {
+      try {
+        const prev = await db.get("audit_log?action=eq.deletion_request_archive_deferred&select=target_id&limit=5000");
+        deferredSeen = new Set((Array.isArray(prev) ? prev : []).map((d) => d.target_id));
+      } catch (_) { deferredSeen = false; }
+    }
+    if (deferredSeen && (deferredSeen.has(target) || deferredSeen.has(row.id) || (row.public_id && deferredSeen.has(row.public_id)))) return;
+    if (deferredSeen) deferredSeen.add(target);
+    const ok = await auditWrite({ actor: null, action: "deletion_request_archive_deferred", target_type: "report", target_id: row.public_id || row.id, item_count: 1,
+      meta: { kind: "consumer_deletion_request", reason_code: why, operator: opts.operator || "unknown", run_id: runId } });
+    if (!ok) S.audit_failures++;
+  };
+
   const audit = async (action, target_type, target_id, item_count) => {
     if (dry) return;
     const ok = await writeAudit({ SB, SK }, { actor: null, action, target_type, target_id, request_id: runId, item_count, meta: { kind: "consumer_deletion_request", reason_code: opts.requestRef, level: opts.scope, run_id: runId } });
@@ -178,7 +208,10 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
 
   // ── Reports ──
   const REPORT_COLS = "id,public_id,submitted_by,pii_enc,buyer_email,seller_email,realtor_email,inspector_name,company_name,license_no,property_address,inspection_date,report_text_excerpt,analysis_data,analysis_enc,report_photos,city,county,metro,license_hash,legal_hold";
-  const reports = await db.all("inspection_reports", REPORT_COLS);
+  // analysis_archive_enc exists only after migration 0013; without the column no archive can exist, so fall back.
+  let reports;
+  try { reports = await db.all("inspection_reports", REPORT_COLS + ",analysis_archive_enc,analysis_archived_at,analysis_archive_handled_at"); }
+  catch (e) { if (e instanceof CliError && e.code === "ARCHIVE_COLUMN_MISSING") reports = await db.all("inspection_reports", REPORT_COLS); else throw e; }
   S.reports_scanned = reports.length;
   const heldIds = new Set();            // report ids (uuid + public_id) that must not be touched
   const processedIds = new Set();       // report ids de-identified (or that would be)
@@ -196,8 +229,16 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     const matched = isSubmitter || Object.values(parties).some(Boolean);
     if (!matched) continue;
     S.reports_matched++;
-    if (row.legal_hold !== false) { S.reports_skipped_legal_hold++; continue; }
-    if (!pv.ok) { S.reports_skipped_undecryptable++; continue; } // fail closed: cannot safely rewrite an unreadable vault
+    if (row.legal_hold !== false) {
+      S.reports_skipped_legal_hold++;
+      // Legal item 3: a hold defers the archive handling. Record the deferral (once per report) so the 45-day clock is visible.
+      if (row.analysis_archive_enc) {
+        S.archives_deferred_legal_hold++;
+        if (!dry) await deferArchive(row, "legal_hold");
+      }
+      continue;
+    }
+    if (!pv.ok) { S.reports_skipped_undecryptable++; if (row.analysis_archive_enc) { S.archives_deferred_unreadable++; if (!dry) await deferArchive(row, "vault_unreadable"); } continue; } // fail closed: cannot safely rewrite an unreadable vault
     processedIds.add(row.id); if (row.public_id) processedIds.add(row.public_id);
 
     // Values being removed (kept in memory only) feed the re-redaction of the findings text.
@@ -222,13 +263,29 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     if (row.analysis_data) { const red = redactDeep(row.analysis_data, known); if (JSON.stringify(red) !== JSON.stringify(row.analysis_data)) patch.analysis_data = red; }
     if (row.analysis_enc) {
       const a = parseVault(row.analysis_enc, analysisAad(row.id));
-      if (!a.ok) { S.reports_skipped_undecryptable++; processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
+      if (!a.ok) { S.reports_skipped_undecryptable++; if (row.analysis_archive_enc) { S.archives_deferred_unreadable++; if (!dry) await deferArchive(row, "analysis_unreadable"); } processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
       patch.analysis_enc = encryptField(JSON.stringify(redactDeep(a.vault, known)), analysisAad(row.id));
+    }
+    // Legacy raw-data archive (migrate-legacy-analysis.js): same treatment as analysis_enc. Unreadable => skip the report
+    // (counted apart, and the process exits non-zero so the skip cannot go unnoticed).
+    if (row.analysis_archive_enc) {
+      // Legal item 4: audited decrypt (operator + reason = ticket code). Audit failure => skip the report, nothing written.
+      let arc;
+      try { arc = { ok: true, vault: await decryptArchiveAudited({ enc: row.analysis_archive_enc, id: row.id, target: row.public_id || row.id, caller: { kind: "script", operator: opts.operator }, reason: opts.requestRef || "dry_run", audit: auditWrite }) }; }
+      catch (e) { arc = { ok: false, access: !!e && typeof e.code === "string" && e.code.startsWith("ARCHIVE_") }; }
+      if (!arc.ok) {
+        if (arc.access) { S.archive_audit_failures++; S.failures++; }
+        else { S.reports_skipped_unreadable_archive++; skippedArchiveIds.push(row.public_id || null); if (!dry) await deferArchive(row, "archive_unreadable"); }
+        processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue;
+      }
+      patch.analysis_archive_enc = encryptField(JSON.stringify(redactDeep(arc.vault, known)), analysisArchiveAad(row.id));
+      patch.analysis_archive_handled_at = now.toISOString(); // Legal item 3: record when the archive was handled
+      archiveHandledRows.add(row.id);
     }
     if (opts.unlinkUser && isSubmitter) patch.submitted_by = null;
     const photos = opts.deletePhotos ? photoPaths(row.report_photos, BUCKET) : [];
 
-    if (dry) { S.reports_deidentified++; S.photo_objects_deleted += photos.length; continue; }
+    if (dry) { S.reports_deidentified++; if (archiveHandledRows.has(row.id)) S.archives_handled++; S.photo_objects_deleted += photos.length; continue; }
     if (photos.length) {
       const n = await db.removeObjects(BUCKET, photos);
       if (n < 0) { S.failures++; continue; }
@@ -238,6 +295,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     if (n < 0 && patch.submitted_by === null) { delete patch.submitted_by; n = await db.patch(`inspection_reports?id=eq.${encodeURIComponent(row.id)}&legal_hold=eq.false`, patch); } // NOT NULL on submitted_by: retry without unlink
     if (n !== 1) { S.failures++; continue; }
     S.reports_deidentified++;
+    if (archiveHandledRows.has(row.id)) S.archives_handled++;
     await audit("deletion_request_deidentify_report", "report", row.public_id || row.id, Object.keys(patch).length);
   }
 
@@ -260,7 +318,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     if (d.property_address) known.push(d.property_address);
     take("propertyAddress");
     if (filer) {
-      take("filedByEmail"); patch.filed_by_email = null; patch.filed_by_name = null;
+      take("filedByEmail"); take("filedByName"); patch.filed_by_email = null; patch.filed_by_name = null;
       if (d.filed_by_email) known.push(d.filed_by_email);
       if (d.filed_by_name) known.push(d.filed_by_name);
       if (opts.unlinkUser && d.filed_by === userId) patch.filed_by = null;
@@ -306,14 +364,28 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
   await closeSet("correction_requests", "submitter_email", "id,report_id,submitter_email,reason",
     (r) => ({ submitter_email: REMOVED_EMAIL, reason: r.reason ? redactDeep(r.reason, [...emails, ...names]) : r.reason }), "correction_requests_scrubbed", "deletion_request_scrub_correction");
 
+  // Legal item 3: archives whose handling was deferred (legal hold, unreadable) and is still not done after 45 days.
+  try {
+    const deferred = await db.get("audit_log?action=eq.deletion_request_archive_deferred&select=target_id,at&order=at.asc&limit=5000");
+    const first = new Map();
+    for (const d of Array.isArray(deferred) ? deferred : []) if (!first.has(d.target_id)) first.set(d.target_id, Date.parse(d.at));
+    const cutoff = now.getTime() - 45 * 864e5;
+    for (const row of reports) {
+      const t = first.has(row.public_id) ? first.get(row.public_id) : first.get(row.id);
+      if (t === undefined || !row.analysis_archive_enc || row.analysis_archive_handled_at || archiveHandledRows.has(row.id)) continue;
+      if (t < cutoff) S.archives_overdue++;
+    }
+  } catch (_) { S.archives_overdue = -1; } // could not check: surfaced as non-zero exit
+
   if (!dry) await audit("deletion_request_executed", "job", "consumer-deletion-request", S.reports_deidentified + S.disputes_deidentified + S.shares_closed + S.email_sends_scrubbed + S.correction_requests_scrubbed);
+  S.skipped_unreadable_archive_report_ids = skippedArchiveIds.filter(Boolean); // pseudonymous rpt_ ids only
   log(JSON.stringify(S));
   return S;
 }
 
 async function main(argv = process.argv.slice(2)) {
   let opts;
-  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.failures ? 4 : S.audit_failures ? 3 : 0; }
+  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.reports_skipped_unreadable_archive ? 5 : S.failures ? 4 : S.audit_failures ? 3 : (S.archives_overdue !== 0 ? 6 : 0); } // exit 5 (unreadable archive) takes precedence
   catch (e) {
     const code = e instanceof CliError ? e.code : "UNEXPECTED_ERROR"; // never echo upstream/error text (could contain PII)
     process.stderr.write(JSON.stringify({ error: code }) + "\n");
