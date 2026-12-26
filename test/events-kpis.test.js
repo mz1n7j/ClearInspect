@@ -199,7 +199,8 @@ test("kpis requires admin and returns aggregate counts only (no PII)", async () 
   assert.ok(Array.isArray(agg.signups_by_role_daily));
   assert.ok(Array.isArray(agg.signups_by_role_weekly));
   const dailyBuyer27 = agg.signups_by_role_daily.find((r) => r.date === "2026-11-27" && r.role === "buyer");
-  assert.ok(dailyBuyer27 && dailyBuyer27.count === 1);
+  // k >= 10: a cell with 1 signup is suppressed.
+  assert.ok(dailyBuyer27 && dailyBuyer27.count === "<10");
   const daily28 = agg.signups_by_role_daily.filter((r) => r.date === "2026-11-28");
   assert.strictEqual(daily28.length, 2);
 
@@ -208,8 +209,9 @@ test("kpis requires admin and returns aggregate counts only (no PII)", async () 
   for (const k of PII_KEYS) assert.ok(!new RegExp(`"${k}"`).test(blob), `aggregates returned pii key: ${k}`);
   assert.ok(!blob.includes("example.test"));
   assert.deepStrictEqual(Object.keys(agg).sort(), [
-    "reports_analyzed", "signups_by_role_daily", "signups_by_role_weekly", "total_users",
+    "k", "reports_analyzed", "signups_by_role_daily", "signups_by_role_weekly", "total_users", "truncated",
   ]);
+  assert.strictEqual(agg.truncated, false);
 
   assert.ok(calls.some((c) => c.url.includes("inspection_reports")), "must query inspection_reports");
   assert.ok(!calls.some((c) => /\/rest\/v1\/reports(\?|$)/.test(c.url)), "must not query mistyped reports table");
@@ -227,7 +229,9 @@ test("merged kpis response keeps every field main's Insights reads and adds aggr
   // Load main's original api/metrics.js (origin/main if fetched, else the copy committed on this branch's base).
   const repo = path.join(__dirname, "..");
   let mainSrc = null;
-  for (const ref of ["origin/main", "447e77b"]) {
+  // Always the PRE-KPI main (447e77b). Never origin/main: since PR #2 merged, origin/main's metrics.js
+  // already contains the KPI wrapper, so comparing against it compares the handler with itself.
+  for (const ref of ["447e77b"]) {
     try { mainSrc = execFileSync("git", ["show", `${ref}:api/metrics.js`], { cwd: repo, stdio: ["ignore", "pipe", "ignore"] }).toString(); break; } catch (_) {}
   }
   if (!mainSrc) {
@@ -491,4 +495,303 @@ test("kpis aggregate path keeps no-store and main's ping path unchanged", async 
   const ping = await callMetrics({ action: "ping" }, { authorization: "Bearer buyer" });
   assert.strictEqual(ping.res.code, 200);
   assert.strictEqual(ping.res.headers["Cache-Control"], "no-store");
+});
+
+test("0002_events migration is rerunnable (IF NOT EXISTS on table and both indexes)", () => {
+  const fs = require("node:fs");
+  const sql = fs.readFileSync(require("node:path").join(__dirname, "../db/migrations/0002_events.sql"), "utf8");
+  assert.match(sql, /create table if not exists public\.events/);
+  const idx = sql.match(/create index[^;]*;/g) || [];
+  assert.strictEqual(idx.length, 2);
+  for (const s of idx) assert.match(s, /create index if not exists/);
+});
+
+test("kpis aggregates suppress cells below k=10 with complementary suppression across day and week", async () => {
+  const metricsPath = require.resolve("../api/metrics");
+  // Build signup rows: use the suppression through the endpoint with a stub.
+  const rows = [];
+  const add = (role, day, n) => { for (let i = 0; i < n; i++) rows.push({ role, created_at: `${day}T10:00:00.000Z` }); };
+  // Week of Mon 2026-11-23 .. Sun 2026-11-29
+  add("buyer", "2026-11-24", 12);
+  add("realtor", "2026-11-24", 3);   // small -> suppressed, complementary hides buyer's 12 that day
+  add("buyer", "2026-11-25", 15);
+  add("inspector", "2026-11-25", 11);
+  // Next week: single role with 20 -> shown
+  add("seller", "2026-12-01", 20);
+
+  const orig = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const ok = (j, s = 200, hdrs = {}) => ({ ok: s < 400, status: s, headers: { get: (k) => hdrs[String(k).toLowerCase()] || null }, json: async () => j, text: async () => JSON.stringify(j) });
+    const auth = (opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "";
+    if (u.includes("/auth/v1/user")) return auth.includes("admin") ? ok({ id: ADMIN_ID }) : ok({}, 401);
+    if (u.includes("/rest/v1/profiles") && u.includes("select=role")) return ok([{ role: "admin" }]);
+    if (u.includes("/rest/v1/profiles?select=id,")) return ok([]);
+    if (u.includes("/rest/v1/events")) {
+      const off = Number((u.match(/offset=(\d+)/) || [])[1] || 0);
+      const lim = Number((u.match(/limit=(\d+)/) || [])[1] || 1000);
+      return ok(rows.slice(off, off + lim), 200, { "content-range": `${off}-${off}/${rows.length}` });
+    }
+    if (u.includes("/rest/v1/profiles?select=id")) return ok([], 200, { "content-range": "*/40" });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([], 200, { "content-range": "*/7" });
+    return ok([]);
+  };
+  try {
+    delete require.cache[metricsPath];
+    const res = mkRes();
+    await require("../api/metrics")({ method: "POST", body: { action: "kpis" }, headers: { authorization: "Bearer admin" } }, res);
+    assert.strictEqual(res.code, 200);
+    const agg = res.body.aggregates;
+    const day = (d, r) => agg.signups_by_role_daily.find((c) => c.date === d && c.role === r);
+    const wk = (w, r) => agg.signups_by_role_weekly.find((c) => c.week === w && c.role === r);
+    assert.strictEqual(day("2026-11-24", "realtor").count, "<10");
+    assert.strictEqual(day("2026-11-24", "buyer").count, "<10", "complementary suppression within the day");
+    assert.strictEqual(day("2026-12-01", "seller").count, 20, "a lone large cell in its own week stays visible");
+    const buyerWeek = agg.signups_by_role_weekly.find((c) => c.role === "buyer");
+    assert.strictEqual(buyerWeek.count, "<10", "weekly cell hidden when one of its days is hidden");
+    const realtorWeek = agg.signups_by_role_weekly.find((c) => c.role === "realtor");
+    assert.strictEqual(realtorWeek.count, "<10");
+    // Invariant: a hidden weekly role cell hides all of that role's daily cells in that week, so the
+    // hidden weekly value cannot be rebuilt by summing shown days.
+    const weekOfDate = (d) => { const x = new Date(`${d}T00:00:00Z`); const day = x.getUTCDay() || 7; x.setUTCDate(x.getUTCDate() + 4 - day); const ys = new Date(Date.UTC(x.getUTCFullYear(), 0, 1)); return `${x.getUTCFullYear()}-W${String(Math.ceil((((x - ys) / 86400000) + 1) / 7)).padStart(2, "0")}`; };
+    for (const w of agg.signups_by_role_weekly.filter((c) => c.count === "<10")) {
+      for (const d of agg.signups_by_role_daily.filter((c) => c.role === w.role && weekOfDate(c.date) === w.week)) assert.strictEqual(d.count, "<10");
+    }
+    // Invariant: no day or week has exactly one suppressed cell (complementary suppression).
+    for (const key of ["date", "week"]) {
+      const list = key === "date" ? agg.signups_by_role_daily : agg.signups_by_role_weekly;
+      const groups = new Map();
+      for (const c of list) groups.set(c[key], [...(groups.get(c[key]) || []), c]);
+      for (const g of groups.values()) assert.notStrictEqual(g.filter((c) => c.count === "<10").length, 1);
+    }
+    for (const c of [...agg.signups_by_role_daily, ...agg.signups_by_role_weekly]) assert.ok(c.count === "<10" || c.count === 0 || c.count >= 10);
+    assert.strictEqual(agg.total_users, 40);
+    assert.strictEqual(agg.reports_analyzed, 7);
+    assert.ok(Array.isArray(res.body.users));
+  } finally { global.fetch = orig; }
+});
+
+test("kpis pages past the 1000-row page size and reports aggregate query failures explicitly", async () => {
+  const rows = Array.from({ length: 2300 }, (_, i) => ({ role: "buyer", created_at: `2026-10-${String((i % 27) + 1).padStart(2, "0")}T10:00:00.000Z` }));
+  let failEvents = false;
+  let eventPages = 0;
+  const orig = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const ok = (j, s = 200, hdrs = {}) => ({ ok: s < 400, status: s, headers: { get: (k) => hdrs[String(k).toLowerCase()] || null }, json: async () => j, text: async () => JSON.stringify(j) });
+    const auth = (opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "";
+    if (u.includes("/auth/v1/user")) return auth.includes("admin") ? ok({ id: ADMIN_ID }) : ok({}, 401);
+    if (u.includes("/rest/v1/profiles") && u.includes("select=role")) return ok([{ role: "admin" }]);
+    if (u.includes("/rest/v1/profiles?select=id,")) return ok([{ id: BUYER_ID, email: "buyer.synthetic@example.test", name: "Synthetic Buyer", role: "buyer" }]);
+    if (u.includes("/rest/v1/events")) {
+      eventPages++;
+      if (failEvents) return ok({ message: "boom" }, 500);
+      const off = Number((u.match(/offset=(\d+)/) || [])[1] || 0);
+      const lim = Number((u.match(/limit=(\d+)/) || [])[1] || 1000);
+      return ok(rows.slice(off, off + lim));
+    }
+    if (u.includes("/rest/v1/profiles?select=id")) return ok([], 200, { "content-range": "*/40" });
+    if (u.includes("/rest/v1/inspection_reports?status")) return ok([], 200, { "content-range": "*/7" });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([]);
+    return ok([]);
+  };
+  try {
+    delete require.cache[require.resolve("../api/metrics")];
+    let res = mkRes();
+    await require("../api/metrics")({ method: "POST", body: { action: "kpis" }, headers: { authorization: "Bearer admin" } }, res);
+    assert.strictEqual(res.code, 200);
+    assert.ok(eventPages >= 3, `expected paging, got ${eventPages} requests`);
+    const total = res.body.aggregates.signups_by_role_weekly.reduce((s, c) => s + (typeof c.count === "number" ? c.count : 0), 0);
+    assert.strictEqual(total, 2300, "all pages counted");
+    assert.strictEqual(res.body.aggregates.truncated, false);
+
+    failEvents = true;
+    res = mkRes();
+    await require("../api/metrics")({ method: "POST", body: { action: "kpis" }, headers: { authorization: "Bearer admin" } }, res);
+    assert.strictEqual(res.code, 200);
+    assert.strictEqual(res.body.aggregates, null);
+    assert.strictEqual(res.body.aggregatesError, "EVENTS_QUERY_FAILED");
+    assert.strictEqual(res.body.users.length, 1, "main's users list unchanged on aggregate failure");
+  } finally { global.fetch = orig; }
+});
+
+test("track waits for the write (bounded) and never rejects; deletion helper only accepts usr_ refs", async () => {
+  const orig = global.fetch;
+  let resolveWrite;
+  global.fetch = async () => new Promise((r) => { resolveWrite = () => r({ ok: true, status: 201, json: async () => [], text: async () => "" }); });
+  const prev = process.env.EVENTS_TRACK_TIMEOUT_MS;
+  process.env.EVENTS_TRACK_TIMEOUT_MS = "50";
+  try {
+    const t0 = Date.now();
+    await assert.doesNotReject(() => track("signup_completed", { userId: BUYER_ID, role: "buyer" }));
+    assert.ok(Date.now() - t0 < 1000, "timeout bounds the wait");
+    if (resolveWrite) resolveWrite();
+    await flushEvents();
+  } finally {
+    global.fetch = orig;
+    if (prev === undefined) delete process.env.EVENTS_TRACK_TIMEOUT_MS; else process.env.EVENTS_TRACK_TIMEOUT_MS = prev;
+  }
+
+  const { deleteEventsForUserRef, countEventsForUserRef, purgeEventsOlderThanMaxAge, userRef } = require("../server/events");
+  const calls = [];
+  global.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), method: opts.method || "GET" });
+    return { ok: true, status: 200, headers: { get: () => "0-0/2" }, json: async () => [{ id: 1 }, { id: 2 }], text: async () => "" };
+  };
+  try {
+    const bad = await deleteEventsForUserRef(BUYER_ID);
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual(calls.length, 0, "raw uuid must be rejected before any request");
+    const ref = userRef(BUYER_ID);
+    const del = await deleteEventsForUserRef(ref);
+    assert.deepStrictEqual(del, { ok: true, deleted: 2 });
+    assert.ok(calls[0].method === "DELETE" && calls[0].url.includes(`user_ref=eq.${ref}`));
+    const cnt = await countEventsForUserRef(ref);
+    assert.strictEqual(cnt.count, 2);
+    delete process.env.EVENTS_RETENTION_PURGE_ENABLED;
+    delete process.env.EVENTS_MAX_AGE_DAYS;
+    const off = await purgeEventsOlderThanMaxAge({ dryRun: false });
+    assert.strictEqual(off.enabled, false);
+    assert.ok(!calls.some((c, i) => i > 1 && c.method === "DELETE"), "purge disabled by default");
+  } finally { global.fetch = orig; }
+});
+
+// ── QA hold on 97cdd90: bounded, isolated KPI background work ──
+const VERCEL_CTX_SYM = Symbol.for("@vercel/request-context");
+function withVercelContext(fn) {
+  const held = [];
+  const prev = globalThis[VERCEL_CTX_SYM];
+  globalThis[VERCEL_CTX_SYM] = { get: () => ({ waitUntil: (p) => held.push(p) }) };
+  return Promise.resolve().then(() => fn(held)).finally(() => {
+    if (prev === undefined) delete globalThis[VERCEL_CTX_SYM]; else globalThis[VERCEL_CTX_SYM] = prev;
+  });
+}
+function analyzeFetchMock({ hangLookupFor = null, events = [] } = {}) {
+  const ok = (j, s = 200) => ({ ok: s < 400, status: s, headers: { get: () => null }, json: async () => j, text: async () => JSON.stringify(j) });
+  const authCalls = new Map();
+  return async (url, opts = {}) => {
+    const u = String(url); const m = opts.method || "GET";
+    const auth = String((opts.headers && (opts.headers.authorization || opts.headers.Authorization)) || "").replace(/^Bearer\s+/i, "");
+    if (u.includes("/auth/v1/user")) {
+      const n = (authCalls.get(auth) || 0) + 1; authCalls.set(auth, n);
+      // The inner handler's own auth check succeeds; the KPI lookup (a later call for the same token) may hang.
+      if (hangLookupFor && hangLookupFor.has(auth) && n > 1) return new Promise(() => {});
+      return ok({ id: BUYER_ID, email: "buyer.person@example.test" });
+    }
+    if (u.includes("/rest/v1/profiles") && m === "GET") return ok([{ id: BUYER_ID, role: "buyer", subscription_status: "free_beta", inspection_count: 0 }]);
+    if (u.includes("api.anthropic.com")) return ok({ content: [{ type: "text", text: JSON.stringify({ trustScore: 80, summary: "Roof shows normal wear." }) }] });
+    if (u.includes("/rest/v1/inspection_reports")) return ok([{}], m === "POST" ? 201 : 200);
+    if (u.includes("/rest/v1/events")) { events.push({ at: Date.now(), body: opts.body && String(opts.body) }); return ok([], 201); }
+    return ok([]);
+  };
+}
+const analyzeReq = (token) => ({ method: "POST", headers: { authorization: `Bearer ${token}` }, body: {
+  mode: "analyze", reportText: "Roof shows wear and the water heater is aged. GFCI missing in the kitchen area.",
+} });
+async function withAnalyzeEnv(fn) {
+  const saved = { ...process.env };
+  Object.assign(process.env, { SUPABASE_URL: "http://sb.local", SUPABASE_SERVICE_KEY: "svc", ANTHROPIC_API_KEY: "x", AI_ANALYSIS_ENABLED: "true", EVENTS_TRACK_TIMEOUT_MS: "300" });
+  const orig = global.fetch;
+  try { return await fn(); } finally {
+    global.fetch = orig;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+}
+const loadAnalyze = () => { delete require.cache[require.resolve("../api/analyze")]; return require("../api/analyze"); };
+
+test("analyze: a hanging user lookup cannot hold the handler beyond the bound (fallback, no waitUntil)", () => withAnalyzeEnv(async () => {
+  delete globalThis[VERCEL_CTX_SYM];
+  const events = [];
+  global.fetch = analyzeFetchMock({ hangLookupFor: new Set(["hang"]), events });
+  const analyze = loadAnalyze();
+  let sentAt = 0;
+  const res = mkRes();
+  const oj = res.json; res.json = function (b) { sentAt = Date.now(); return oj.call(this, b); };
+  const t0 = Date.now();
+  await analyze(analyzeReq("hang"), res);
+  const elapsed = Date.now() - t0;
+  assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+  assert.ok(sentAt && sentAt - t0 < 1000, "response is sent");
+  assert.ok(elapsed < 1500, `handler held ${elapsed}ms; bound is lookup 300ms + write 300ms`);
+  // After the lookup bound the event is still recorded, without a user ref.
+  for (let i = 0; i < 50 && !events.length; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(JSON.parse(events[0].body).user_ref, null);
+}));
+
+test("analyze: on Vercel the lookup+track chain goes to waitUntil and the handler returns right after responding", () => withAnalyzeEnv(async () => {
+  const events = [];
+  global.fetch = analyzeFetchMock({ hangLookupFor: new Set(["hang"]), events });
+  await withVercelContext(async (held) => {
+    const analyze = loadAnalyze();
+    const res = mkRes();
+    const t0 = Date.now();
+    await analyze(analyzeReq("hang"), res);
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+    assert.ok(elapsed < 250, `handler waited ${elapsed}ms although waitUntil was available`);
+    assert.strictEqual(held.length, 1, "chain registered with waitUntil");
+    // The registered chain itself is bounded: it settles after the lookup timeout and still writes the event.
+    const r = await Promise.race([Promise.allSettled(held).then(() => "settled"), new Promise((r) => setTimeout(() => r("hung"), 1500))]);
+    assert.strictEqual(r, "settled");
+    assert.strictEqual(events.length, 1);
+  });
+}));
+
+test("analyze: KPI background work is per-request; a hung lookup in one request does not delay another", () => withAnalyzeEnv(async () => {
+  delete globalThis[VERCEL_CTX_SYM];
+  global.fetch = analyzeFetchMock({ hangLookupFor: new Set(["hang"]) });
+  const analyze = loadAnalyze();
+  const resA = mkRes();
+  const a = analyze(analyzeReq("hang"), resA);
+  await new Promise((r) => setTimeout(r, 50)); // A is now stuck in its post-response lookup
+  const resB = mkRes();
+  const t0 = Date.now();
+  await analyze(analyzeReq("fast"), resB);
+  const bMs = Date.now() - t0;
+  assert.strictEqual(resB.code, 200, JSON.stringify(resB.body));
+  assert.ok(bMs < 250, `request B waited ${bMs}ms on request A's hung lookup`);
+  const ta = Date.now();
+  await a;
+  assert.ok(Date.now() - ta < 1500);
+  assert.strictEqual(resA.code, 200);
+}));
+
+test("signup: the two KPI events are written in parallel under one bounded wait", async () => {
+  const saved = process.env.EVENTS_TRACK_TIMEOUT_MS;
+  process.env.EVENTS_TRACK_TIMEOUT_MS = "300";
+  delete globalThis[VERCEL_CTX_SYM];
+  const orig = global.fetch;
+  const starts = [];
+  const ok = (j, s = 200) => ({ ok: s < 400, status: s, headers: { get: () => null }, json: async () => j, text: async () => JSON.stringify(j) });
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url); const m = opts.method || "GET";
+    if (u.includes("/rest/v1/events")) { starts.push(Date.now()); return new Promise(() => {}); } // events table hangs
+    if (u.includes("/auth/v1/admin/users") && m === "POST") return ok({ id: NEW_USER_ID });
+    if (u.includes("/rest/v1/profiles")) return ok([], m === "POST" ? 201 : 204);
+    return ok([]);
+  };
+  try {
+    delete require.cache[require.resolve("../api/auth")];
+    const res = mkRes();
+    const t0 = Date.now();
+    await require("../api/auth")({ method: "POST", headers: {}, body: { action: "signup", email: "person@example.test", password: "secret", name: "Jane Q Example", role: "buyer" } }, res);
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(res.code, 200, JSON.stringify(res.body));
+    assert.deepStrictEqual(res.body, { success: true });
+    assert.strictEqual(starts.length, 2, "both events started");
+    assert.ok(Math.abs(starts[1] - starts[0]) < 150, "writes start together (parallel)");
+    assert.ok(elapsed < 550, `signup took ${elapsed}ms with hanging events; one 300ms bound expected`);
+  } finally {
+    global.fetch = orig;
+    if (saved === undefined) delete process.env.EVENTS_TRACK_TIMEOUT_MS; else process.env.EVENTS_TRACK_TIMEOUT_MS = saved;
+  }
+});
+
+test("waitUntil is used only inside a Vercel request context; elsewhere track falls back to the bounded wait", async () => {
+  const { loadWaitUntil } = require("../server/events");
+  delete globalThis[VERCEL_CTX_SYM];
+  assert.strictEqual(loadWaitUntil(), null, "package installed but no Vercel context: no waitUntil");
+  await withVercelContext(async () => { assert.strictEqual(typeof loadWaitUntil(), "function"); });
 });
