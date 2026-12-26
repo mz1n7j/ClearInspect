@@ -144,6 +144,7 @@ export default function StaffReviewQueue({session,showToast,onChanged}) {
         <div>
           <h2 style={{fontSize:24,fontWeight:800,letterSpacing:"-0.02em",marginBottom:4}}>Review Queue</h2>
           <p style={{color:C.dim,fontSize:14,maxWidth:620,lineHeight:1.6}}>New submissions wait here. The submitter sees no analysis until you approve it. Approving runs the server PII check; anything it flags cannot be published.</p>
+          <p style={{color:C.dim,fontSize:14,maxWidth:620,lineHeight:1.6}}>Before approving, check the free text (summary, concerns, recommendation, findings and the party email drafts) for numeric scores (for example "82/100") or letter results (A/B/C/F). These are staff-only; reject or correct any analysis that states them in text.</p>
         </div>
         <button onClick={load} style={bGhost}>↻ Refresh</button>
       </div>
