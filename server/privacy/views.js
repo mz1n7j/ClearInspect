@@ -1,7 +1,7 @@
 // Route-level report views. Combines: allowlist serializer, staff-only fields (Document 4), k-gate
 // (Document 1 §6), mandatory human review of model output (ops rule), redaction (defense in depth),
 // and pseudonymous public_id. Every non-staff response about a report goes through toReportView.
-const { toLegacyReportView, completenessFlags, toPublicAnalysis } = require("./allowlist");
+const { toLegacyReportView, completenessFlags, toPublicAnalysis, stripScoreFields } = require("./allowlist");
 const { gateRecord } = require("./kgate");
 const { redactDeep } = require("./redact");
 const { isInternalUuid } = require("./reportRef");
@@ -41,6 +41,52 @@ function knownIdentity(row = {}, extra = {}) {
     extra.inspectorName, extra.companyName, extra.licenseNo, extra.buyerEmail, extra.sellerEmail, extra.realtorEmail,
     licenseDigits && licenseDigits.length >= 3 ? licenseDigits : "",
   ].filter((v) => v && String(v).trim().length >= 3 && !/^unknown$/i.test(String(v).trim()));
+}
+
+// Party-email draft paragraphs are model text too. They are stored with analysis_data at approval but are
+// never part of a view; the party email itself sends them, so they go through the same gate.
+const PARTY_DRAFT_KEYS = ["emailBuyer", "emailSeller", "emailRealtor"];
+
+// Tri-state vault read: { ok: false } when pii_enc is present but cannot be decrypted / parsed (e.g. wrong
+// KEK), unlike decryptRowIdentity which silently returns {}. Publish gates must fail closed in that case.
+function vaultIdentityStrict(row) {
+  if (!row || row.pii_enc == null || row.pii_enc === "") return { ok: true, pii: {}, present: false };
+  try {
+    const { decryptField } = require("./crypto");
+    const enc = typeof row.pii_enc === "string" ? JSON.parse(row.pii_enc) : row.pii_enc;
+    const pii = JSON.parse(decryptField(enc, "inspection_reports:" + row.id + ":pii"));
+    if (!pii || typeof pii !== "object" || Array.isArray(pii)) return { ok: false };
+    return { ok: true, pii, present: true };
+  } catch (_) { return { ok: false }; }
+}
+
+// Party names are not collected, but email local parts often contain them ("dana.doe@...").
+function clientNameTokens(row, pii = {}) {
+  return [pii.buyerEmail, pii.sellerEmail, pii.realtorEmail, row && row.buyer_email, row && row.seller_email, row && row.realtor_email]
+    .filter(Boolean).flatMap((e) => String(e).split("@")[0].split(/[._+-]/)).filter((p) => p.length >= 4);
+}
+
+// Publish gate for APPROVED model output that leaves the system toward non-staff (party emails, approved
+// non-staff report views): toPublicAnalysis(non-staff) -> redactDeep(vault identity values) -> assertPublishable.
+// Party drafts are gated alongside when opts.partyDrafts is set. Returns
+//   { ok: true, analysis, drafts }  or  { ok: false, reason: "vault" | "gate" }.
+// Never throws and never returns the offending text.
+function gateApprovedAnalysis(row, opts = {}) {
+  try {
+    const vault = vaultIdentityStrict(row);
+    if (!vault.ok) return { ok: false, reason: "vault" };
+    let src = row && (row.analysis_data != null ? row.analysis_data : row.analysis);
+    if (typeof src === "string") { try { src = JSON.parse(src); } catch (_) { return { ok: false, reason: "gate" }; } }
+    if (src == null) src = {};
+    if (typeof src !== "object" || Array.isArray(src)) return { ok: false, reason: "gate" };
+    const known = knownIdentity(row, vault.pii).concat(clientNameTokens(row, vault.pii));
+    const drafts = {};
+    if (opts.partyDrafts) for (const k of PARTY_DRAFT_KEYS) if (typeof src[k] === "string") drafts[k] = src[k].slice(0, 2000);
+    const { assertPublishable } = require("./redact");
+    const gated = redactDeep({ analysis: toPublicAnalysis(src, { staff: false }), drafts }, known);
+    assertPublishable(gated, known);
+    return { ok: true, analysis: gated.analysis, drafts: gated.drafts };
+  } catch (_) { return { ok: false, reason: "gate" }; }
 }
 
 function assignViewId(out, row, public_id, staff) {
@@ -106,15 +152,42 @@ function toReportView(row, ctx = {}) {
   Object.assign(out, gate ? gate.location : pickState(row));
   if (gate && gate.generalized) { delete out.year_built_decade; delete out.property_type; }
 
-  if (!approved) {
+  let withholdModelOutput = !approved;
+  if (approved) {
+    delete out.completeness_flags;
+    // Approved legacy rows can still hold raw, unredacted model output in analysis_data. Rebuild the model
+    // fields from the gated copy (toPublicAnalysis -> redactDeep(vault values) -> assertPublishable); if the
+    // gate fails or the vault cannot be decrypted, withhold all model output (safe minimal view). Fail closed.
+    const g = gateApprovedAnalysis(row);
+    if (!g.ok) withholdModelOutput = true;
+    else {
+      const a = g.analysis;
+      const findings = [];
+      for (const k of ["dealBreakers", "notableIssues", "minorObservations"]) if (Array.isArray(a[k])) findings.push(...a[k]);
+      delete out.summary; delete out.findings;
+      if (a.summary) out.summary = a.summary;
+      if (findings.length) out.findings = findings;
+      if (Object.keys(a).length) { out.analysis = a; out.analysis_data = a; } else { delete out.analysis; delete out.analysis_data; }
+      if (gate && Object.keys(a).length) out.completeness_flags = completenessFlags(a);
+    }
+  }
+  if (withholdModelOutput) {
     for (const k of MODEL_OUTPUT_KEYS) delete out[k];
     delete out.published_at;
-    out.review_status = "pending";
-  } else {
-    delete out.completeness_flags;
-    if (gate) out.completeness_flags = completenessFlags(toPublicAnalysis(row.analysis_data || {}));
+    if (!approved) out.review_status = "pending";
   }
-  return attachContractFields(assignViewId(redactDeep(out, known), row, public_id, false), row, ctx);
+  const view = attachContractFields(assignViewId(redactDeep(out, known), row, public_id, false), row, ctx);
+  if (approved && !withholdModelOutput) {
+    // Final check on the assembled view (covers a row-level summary and anything redactDeep left behind).
+    try { require("./redact").assertPublishable(view, known.concat(clientNameTokens(row, vaultIdentityStrict(row).pii || {}))); }
+    catch (_) {
+      for (const k of MODEL_OUTPUT_KEYS) delete view[k];
+      delete view.published_at;
+    }
+  }
+  // Legal ruling: per-report 0-100 sub-scores are staff-only. Strip at any depth for every non-staff view
+  // (owner get_reports, invited share open, party-email response). Fail closed.
+  return stripScoreFields(view);
 }
 
 function pickState(row) {
@@ -123,4 +196,4 @@ function pickState(row) {
   return s.length === 2 ? { state: s } : {};
 }
 
-module.exports = { toReportView, reportPublicId, inspectorPublicId, knownIdentity, decryptRowIdentity, isApproved, isArchived, MODEL_OUTPUT_KEYS };
+module.exports = { toReportView, reportPublicId, inspectorPublicId, knownIdentity, decryptRowIdentity, isApproved, isArchived, MODEL_OUTPUT_KEYS, gateApprovedAnalysis, vaultIdentityStrict };

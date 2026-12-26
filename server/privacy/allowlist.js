@@ -64,32 +64,54 @@ function decadeLabel(year) {
 // callers must not use this serializer for unauthenticated responses.
 const SUBSCRIBER_REPORT_FIELDS = [
   "public_id", "state", "metro", "county", "city", "zip3", "inspection_year",
-  "year_built_decade", "property_type", "sqft_band", "trust_score", "balance_score",
-  "completeness_score", "technical_score", "objectivity_score",
+  "year_built_decade", "property_type", "sqft_band",
   "summary", "findings", "completeness_flags", "published_at", "methodology_version",
 ];
 // Legal ruling: fraud_risk, inspector_grade and any fraud-related field, inspector-level score,
 // grade or ranking are STAFF ONLY. They are never part of a subscriber, public, teaser or export view.
+// Legal ruling (late Nov, reaffirmed by InspectLegal Dec 14): the per-report 0-100 sub-scores (trust, balance,
+// completeness, technical, objectivity) are STAFF ONLY too, in snake_case and camelCase, including when nested
+// inside analysis_data / analysis.
+const STAFF_ONLY_SCORE_FIELDS = [
+  "trust_score", "balance_score", "completeness_score", "technical_score", "objectivity_score",
+  "trustScore", "balanceScore", "completenessScore", "technicalScore", "objectivityScore",
+  "overall_score", "overallScore", "score", "scores", "sub_scores", "subScores", "subscores",
+];
+// Any key that names a score (e.g. avg_trust_score, reportScore) is staff-only, so unknown score fields fail closed.
+const SCORE_KEY_RX = /score/i;
+const isScoreKey = (k) => STAFF_ONLY_SCORE_FIELDS.includes(k) || SCORE_KEY_RX.test(String(k));
+// Deep, in-place removal of every score key at any depth (objects and arrays). Returns the same value.
+function stripScoreFields(value, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 20) return value;
+  if (Array.isArray(value)) { for (const v of value) stripScoreFields(v, depth + 1); return value; }
+  for (const k of Object.keys(value)) {
+    if (isScoreKey(k)) delete value[k];
+    else stripScoreFields(value[k], depth + 1);
+  }
+  return value;
+}
 const STAFF_ONLY_KEYS = [
   "fraud_risk", "inspector_grade", "fraudRisk", "inspectorGrade", "redFlags",
   "avg_grade", "ranking", "percentile",
+  ...STAFF_ONLY_SCORE_FIELDS,
 ];
 // InspectLegal ruling (Document 4): fraud_risk and inspector_grade are STAFF ONLY. They are never in any
 // non-staff serializer (subscriber views, get_reports, share open, teaser, exports).
-const STAFF_ONLY_REPORT_FIELDS = ["inspector_grade", "fraud_risk"];
+const STAFF_ONLY_REPORT_FIELDS = ["inspector_grade", "fraud_risk",
+  "trust_score", "balance_score", "completeness_score", "technical_score", "objectivity_score"];
 const STAFF_REPORT_FIELDS = [...SUBSCRIBER_REPORT_FIELDS, ...STAFF_ONLY_REPORT_FIELDS];
 // inspector_public_id and exact year_built are intentionally absent (identity + quasi-identifier).
 
 const PUBLIC_REPORT_FIELDS = SUBSCRIBER_REPORT_FIELDS; // location rules are the same; public still must not list rows
 
 const ANALYSIS_FIELDS = [
-  "trustScore", "balanceScore", "completenessScore",
-  "technicalScore", "objectivityScore", "homeAgeContext", "summary", "dealBreakers",
+  "homeAgeContext", "summary", "dealBreakers",
   "notableIssues", "minorObservations", "strengths", "concerns", "biasIndicators",
   "recommendation",
 ]; // emailBuyer/emailSeller/emailRealtor deliberately excluded.
 // Staff-only analysis keys (Document 4): grade, fraud risk and fraud "red flags".
-const STAFF_ONLY_ANALYSIS_FIELDS = ["inspectorGrade", "fraudRisk", "redFlags"];
+const STAFF_ONLY_ANALYSIS_FIELDS = ["inspectorGrade", "fraudRisk", "redFlags",
+  "trustScore", "balanceScore", "completenessScore", "technicalScore", "objectivityScore"];
 const STAFF_ANALYSIS_FIELDS = [...ANALYSIS_FIELDS, ...STAFF_ONLY_ANALYSIS_FIELDS];
 
 const FINDING_FIELDS = ["item", "severity", "recommendation", "isCosmeticOverreach", "ageAppropriate"];
@@ -157,6 +179,8 @@ function toPublicAnalysis(a, opts = {}) {
       for (const f of out[listK]) if (f && typeof f.recommendation === "string") f.recommendation = stripEmailDrafts(f.recommendation);
     }
   }
+  // Defense in depth: no score key survives at any depth for non-staff (fail closed).
+  if (!opts.staff) stripScoreFields(out);
   return out;
 }
 
@@ -279,6 +303,7 @@ module.exports = {
   LEGACY_REPORT_FORBIDDEN_KEYS, INSPECTOR_FORBIDDEN_KEYS,
   TEASER_FIELDS, PUBLIC_REPORT_FIELDS, SUBSCRIBER_REPORT_FIELDS,
   PUBLIC_INSPECTOR_FIELDS, ANALYSIS_FIELDS, STAFF_ONLY_KEYS, FINDING_FIELDS, sanitizeFinding,
+  STAFF_ONLY_SCORE_FIELDS, isScoreKey, stripScoreFields,
 };
 // Back-compat alias used by older tests / comments
 module.exports.coarseLocation = parseCoarseLocation;
