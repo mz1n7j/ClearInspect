@@ -58,7 +58,9 @@ test("findings: nested keys are allowlisted and typed; junk items, nested object
   assert.deepStrictEqual(a.notableIssues, [{ item: "GFCI", ageAppropriate: true }]);
   assert.deepStrictEqual(a.minorObservations, []);
   assert.deepStrictEqual(a.strengths, ["ok"]);
-  assert.strictEqual(a.trustScore, 77);
+  // Legal ruling: 0-100 sub-scores are staff-only, so the non-staff analysis drops them (staff keeps the clamped value).
+  assert.ok(!("trustScore" in a));
+  assert.strictEqual(toPublicAnalysis({ trustScore: "77" }, { staff: true }).trustScore, 77);
   assert.ok(!("completenessScore" in a) && !("summary" in a));
   assert.ok(!/inspectorName|meta|example\.test|nested/.test(JSON.stringify(a)));
 });
