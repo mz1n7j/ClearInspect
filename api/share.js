@@ -103,7 +103,7 @@ module.exports = async function handler(req, res) {
       }
       await fetch(`${SUPABASE_URL}/rest/v1/report_shares?token=eq.${encodeURIComponent(token)}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...SB_HEADERS }, body: JSON.stringify({ accessed: true }) });
 
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,analysis_data,review_status,completed_at,published_at,status,archived_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,analysis_data,review_status,reviewed_at,completed_at,published_at,status,archived_at,year_built,property_type,inspector_name,company_name,license_no,buyer_email,seller_email,realtor_email,pii_enc";
       const report = (await sbGet(`inspection_reports?id=eq.${encodeURIComponent(share.report_id)}&select=${REPORT_COLS}`))[0] || null;
       if (!report || isArchived(report)) return res.status(404).json({ error: "Report not found." });
       // Invited subscriber view: never staff fields; model output only once approved; location + flags k-gated.
