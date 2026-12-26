@@ -117,11 +117,17 @@ test("email redaction is linear-time on long adversarial input (B4)", () => {
     "aaaa@" + "a.".repeat(20000),
     "user@example.test " + "a".repeat(90000),
   ];
+  // Wall-clock limits are flaky on a loaded machine, so: (1) take the fastest of 3 runs, (2) use a generous
+  // absolute ceiling, and (3) check scaling: quadratic behaviour makes 4x the input take ~16x the time, while
+  // linear takes ~4x. The scaling check is machine-speed independent.
+  const timeIt = (fn) => { let best = Infinity; for (let i = 0; i < 3; i++) { const t0 = process.hrtime.bigint(); fn(); best = Math.min(best, Number(process.hrtime.bigint() - t0) / 1e6); } return best; };
   for (const s of inputs) {
-    const t0 = process.hrtime.bigint();
-    redact(s); scan(s);
-    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-    assert.ok(ms < 250, `adversarial input took ${ms.toFixed(1)}ms (limit 250)`);
+    const ms = timeIt(() => { redact(s); scan(s); });
+    assert.ok(ms < 2000, `adversarial input took ${ms.toFixed(1)}ms (limit 2000)`);
+    const half = s.slice(0, Math.floor(s.length / 4));
+    const small = Math.max(timeIt(() => { redact(half); scan(half); }), 2); // floor avoids noise on sub-ms runs
+    const ratio = ms / small;
+    assert.ok(ratio < 10, `4x input took ${ratio.toFixed(1)}x the time (limit 10x; linear ~4x, quadratic ~16x)`);
   }
   assert.ok(redact("contact jane@example.test today").includes("[EMAIL REMOVED]"));
 });
