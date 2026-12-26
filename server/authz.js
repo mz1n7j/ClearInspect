@@ -55,10 +55,12 @@ const safeSignupRole = (role) => (SELF_SIGNUP_ROLES.includes(role) ? role : "buy
 // Legal ruling: fraud_risk, inspector_grade and any fraud-related field, inspector-level
 // score, grade or ranking are STAFF ONLY. Also never: inspector identity, addresses,
 // party emails, license numbers, raw text, photos.
-const STAFF_ONLY_ANALYSIS_KEYS = ["fraudRisk", "inspectorGrade", "redFlags", "grade", "fraud", "ranking", "percentile"];
+// Per-report 0-100 sub-scores are staff-only too (legal ruling): snake_case and camelCase.
+const { STAFF_ONLY_SCORE_FIELDS, stripScoreFields } = require("./privacy/allowlist");
+const STAFF_ONLY_ANALYSIS_KEYS = ["fraudRisk", "inspectorGrade", "redFlags", "grade", "fraud", "ranking", "percentile",
+  ...STAFF_ONLY_SCORE_FIELDS];
 
 const USER_ANALYSIS_FIELDS = [
-  "trustScore", "balanceScore", "completenessScore", "technicalScore", "objectivityScore",
   "homeAgeContext", "summary", "dealBreakers", "notableIssues", "minorObservations",
   "strengths", "concerns", "biasIndicators", "recommendation",
 ];
@@ -66,8 +68,7 @@ const USER_ANALYSIS_FIELDS = [
 // Column names kept as the live frontend expects them (raw DB names).
 const USER_REPORT_FIELDS = [
   "id", "submitted_by", "status", "created_at", "completed_at", "report_year",
-  "impacted_sale", "trust_score", "balance_score", "completeness_score",
-  "technical_score", "objectivity_score", "property_type",
+  "impacted_sale", "property_type",
 ];
 
 const pick = (obj, keys) => {
@@ -92,7 +93,7 @@ function toUserReport(row) {
   const st = row.state || stateFromAddress(row.property_address);
   if (st) out.state = st;
   out.analysis_data = toUserAnalysis(row.analysis_data);
-  return out;
+  return stripScoreFields(out);
 }
 
 // Removes staff-only keys but keeps the rest of the object (used for the analyze response the
@@ -100,7 +101,7 @@ function toUserReport(row) {
 function stripStaffOnly(analysis) {
   const out = { ...(analysis || {}) };
   for (const k of STAFF_ONLY_ANALYSIS_KEYS) delete out[k];
-  return out;
+  return stripScoreFields(out);
 }
 
 // Fields the live App.jsx / DisputeComponents actually read off the sign-in profile.
@@ -119,6 +120,7 @@ const FORBIDDEN_USER_REPORT_KEYS = [
   "inspector_name", "company_name", "license_no", "property_address", "buyer_email",
   "seller_email", "realtor_email", "report_text_excerpt", "report_photos",
   "fraud_risk", "inspector_grade", "inspection_date", "pii_enc", "analysis_enc",
+  ...STAFF_ONLY_SCORE_FIELDS,
 ];
 
 const escHtml = (s) => String(s == null ? "" : s)
