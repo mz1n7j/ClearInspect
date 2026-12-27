@@ -37,7 +37,9 @@
 // Requires migration 0008 (legal_hold). If the legal_hold column is missing it REFUSES to run.
 
 const fs = require("fs");
-const { encryptField, decryptField } = require("../server/privacy/crypto");
+const { encryptField, decryptField, blindIndex } = require("../server/privacy/crypto");
+const { assertPublishable } = require("../server/privacy/redact");
+const atRest = require("../server/privacy/atRest");
 const { redactDeep } = require("../server/privacy/redact");
 const { writeAudit } = require("../server/audit");
 const { decryptArchiveAudited } = require("../server/privacy/archiveAccess");
@@ -208,10 +210,23 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
 
   // ── Reports ──
   const REPORT_COLS = "id,public_id,submitted_by,pii_enc,buyer_email,seller_email,realtor_email,inspector_name,company_name,license_no,property_address,inspection_date,report_text_excerpt,analysis_data,analysis_enc,report_photos,city,county,metro,license_hash,legal_hold";
+  // analysis_data_enc / report_text_excerpt_enc exist only after migration 0006; without them no such ciphertext exists.
+  const AT_REST_COLS = ",analysis_data_enc,report_text_excerpt_enc";
   // analysis_archive_enc exists only after migration 0013; without the column no archive can exist, so fall back.
   let reports;
-  try { reports = await db.all("inspection_reports", REPORT_COLS + ",analysis_archive_enc,analysis_archived_at,analysis_archive_handled_at"); }
-  catch (e) { if (e instanceof CliError && e.code === "ARCHIVE_COLUMN_MISSING") reports = await db.all("inspection_reports", REPORT_COLS); else throw e; }
+  const ARCHIVE_COLS = ",analysis_archive_enc,analysis_archived_at,analysis_archive_handled_at";
+  const tryAll = async (cols) => {
+    try { return { rows: await db.all("inspection_reports", cols) }; }
+    catch (e) {
+      if (e instanceof CliError && (e.code === "ARCHIVE_COLUMN_MISSING" || e.code === "DB_READ_FAILED_400")) return { missing: true };
+      throw e;
+    }
+  };
+  let got = await tryAll(REPORT_COLS + ARCHIVE_COLS + AT_REST_COLS);
+  if (got.missing) got = await tryAll(REPORT_COLS + ARCHIVE_COLS);
+  if (got.missing) got = await tryAll(REPORT_COLS + AT_REST_COLS);
+  if (got.missing) got = { rows: await db.all("inspection_reports", REPORT_COLS) };
+  reports = got.rows;
   S.reports_scanned = reports.length;
   const heldIds = new Set();            // report ids (uuid + public_id) that must not be touched
   const processedIds = new Set();       // report ids de-identified (or that would be)
@@ -246,6 +261,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     const v = { ...pv.vault };
     const removeKey = (k) => { if (v[k]) known.push(String(v[k])); delete v[k]; };
     const patch = { report_text_excerpt: null, city: null, county: null, metro: null, property_address: null, inspection_date: null };
+    if ("report_text_excerpt_enc" in row) patch.report_text_excerpt_enc = null; // at-rest copy of the excerpt goes too
     if (row.property_address) known.push(row.property_address);
     ["propertyAddress", "inspectionDate"].forEach(removeKey);
     const legacy = { buyerEmail: "buyer_email", sellerEmail: "seller_email", realtorEmail: "realtor_email" };
@@ -261,6 +277,23 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
     patch.pii_enc = nonEmpty(v) ? encryptField(JSON.stringify(v), reportAad(row.id)) : null;
 
     if (row.analysis_data) { const red = redactDeep(row.analysis_data, known); if (JSON.stringify(red) !== JSON.stringify(row.analysis_data)) patch.analysis_data = red; }
+    // At-rest copy of the published analysis (migration 0006). hydrateReportSecrets prefers it over analysis_data, so it
+    // must be re-redacted with the same rules and re-encrypted, or the deleted PII would resurface on read.
+    // Unreadable ciphertext, or redacted output that still fails the publish gate: skip the report (fail closed).
+    if (row.analysis_data_enc) {
+      let plain;
+      try {
+        const enc = typeof row.analysis_data_enc === "string" ? JSON.parse(row.analysis_data_enc) : row.analysis_data_enc;
+        plain = JSON.parse(decryptField(enc, atRest.analysisAad(row.id)));
+      } catch (_) { plain = undefined; }
+      let red;
+      if (plain !== undefined) { try { red = redactDeep(plain, known); assertPublishable(red, known); } catch (_) { red = undefined; } }
+      if (plain === undefined || red === undefined) {
+        S.reports_skipped_undecryptable++;
+        processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue;
+      }
+      patch.analysis_data_enc = encryptField(JSON.stringify(red), atRest.analysisAad(row.id));
+    }
     if (row.analysis_enc) {
       const a = parseVault(row.analysis_enc, analysisAad(row.id));
       if (!a.ok) { S.reports_skipped_undecryptable++; if (row.analysis_archive_enc) { S.archives_deferred_unreadable++; if (!dry) await deferArchive(row, "analysis_unreadable"); } processedIds.delete(row.id); if (row.public_id) processedIds.delete(row.public_id); continue; }
@@ -357,8 +390,41 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
       }
     }
   };
-  await closeSet("report_shares", "recipient_email", "id,report_id,recipient_email",
-    () => ({ recipient_email: REMOVED_EMAIL, expires_at: nowIso }), "shares_closed", "deletion_request_close_share");
+  // Shares addressed to the requester. Three ways a share can carry the address:
+  //   a) legacy plaintext recipient_email,
+  //   b) recipient_email_hash (blind index written with new encrypted shares),
+  //   c) recipient_email_enc only (no plaintext, no hash): scan + decrypt.
+  // Every matched share is closed the same way, and every copy of the address is cleared.
+  {
+    const SHARE_BASE = "id,report_id,recipient_email";
+    let shares = null; let encCols = true;
+    try { shares = await db.all("report_shares", SHARE_BASE + ",recipient_email_enc,recipient_email_hash"); }
+    catch (e) { if (e instanceof CliError && e.code === "DB_READ_FAILED_400") encCols = false; else throw e; }
+    if (shares === null) shares = await db.all("report_shares", SHARE_BASE);
+    const hashes = new Set();
+    if (encCols) { try { for (const e of emails) hashes.add(blindIndex(e)); } catch (_) { /* no blind-index key: fall back to decrypt scan */ } }
+    const seen = new Set();
+    for (const r of shares) {
+      if (seen.has(r.id)) continue;
+      let match = emails.has(lc(r.recipient_email));
+      if (!match && r.recipient_email_hash && hashes.has(String(r.recipient_email_hash))) match = true;
+      if (!match && !r.recipient_email && (!r.recipient_email_hash || hashes.size === 0) && r.recipient_email_enc) {
+        const addr = atRest.readRecipientEmail({ id: r.id, recipient_email_enc: r.recipient_email_enc, recipient_email: null }, "share");
+        if (!addr) { S.failures++; continue; } // unreadable ciphertext: cannot rule it out, surface as failure
+        match = emails.has(lc(addr));
+      }
+      if (!match) continue;
+      seen.add(r.id);
+      if (held(r.report_id)) continue; // linked report is under legal hold
+      if (dry) { S.shares_closed++; continue; }
+      const patch = { recipient_email: REMOVED_EMAIL, expires_at: nowIso };
+      if (encCols) { patch.recipient_email_enc = null; patch.recipient_email_hash = null; }
+      const n = await db.patch("report_shares?id=eq." + encodeURIComponent(r.id), patch);
+      if (n !== 1) { S.failures++; continue; }
+      S.shares_closed++;
+      await audit("deletion_request_close_share", "report_shares", r.id, 1);
+    }
+  }
   await closeSet("email_sends", "recipient_email", "id,report_id,recipient_email,subject",
     () => ({ recipient_email: REMOVED_EMAIL, subject: "[removed]" }), "email_sends_scrubbed", "deletion_request_scrub_email_log");
   await closeSet("correction_requests", "submitter_email", "id,report_id,submitter_email,reason",

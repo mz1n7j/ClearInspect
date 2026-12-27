@@ -66,8 +66,9 @@ function writeShareToken(token) {
 function writeRecipientEmail(id, email, kind = "share") {
   const aad = kind === "send" ? sendEmailAad(id) : shareEmailAad(id);
   const v = email ? String(email).toLowerCase() : "";
-  if (!v) return { recipient_email_enc: null, recipient_email: null };
-  return { recipient_email_enc: encryptJson(v, aad), recipient_email: null };
+  // recipient_email_hash: blind index (HMAC) so deletion requests can find encrypted shares by address.
+  if (!v) return { recipient_email_enc: null, recipient_email: null, recipient_email_hash: null };
+  return { recipient_email_enc: encryptJson(v, aad), recipient_email: null, recipient_email_hash: cryptoMod().blindIndex(v) };
 }
 
 function readRecipientEmail(row, kind = "share") {
