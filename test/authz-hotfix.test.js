@@ -4,6 +4,7 @@ const assert = require("node:assert");
 
 process.env.SUPABASE_URL = "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = "svc-test";
+process.env.PII_KEK_B64 = require("crypto").randomBytes(32).toString("base64"); // random per run; never a real key
 process.env.ANTHROPIC_API_KEY = "anthropic-test";
 process.env.RESEND_API_KEY = "re_test";
 process.env.EMAIL_FROM = "noreply@example.test";
@@ -15,10 +16,10 @@ delete process.env.AI_ANALYSIS_ENABLED;
 const { FORBIDDEN_USER_REPORT_KEYS, getBearer, safeSignupRole } = require("../server/authz");
 
 const USERS = {
-  owner: { id: "u-owner", email: "owner@example.test" },
-  other: { id: "u-other", email: "other@example.test" },
-  invited: { id: "u-invited", email: "invited@example.test" },
-  admin: { id: "u-admin", email: "admin@example.test" },
+  owner: { id: "u-owner", email: "owner@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
+  other: { id: "u-other", email: "other@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
+  invited: { id: "u-invited", email: "invited@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
+  admin: { id: "u-admin", email: "admin@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
 };
 const ROLES = { "u-owner": "realtor", "u-other": "buyer", "u-invited": "buyer", "u-admin": "admin" };
 const mkReport = (id, submitted_by) => ({

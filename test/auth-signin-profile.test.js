@@ -61,7 +61,7 @@ test("signin selects only the allowlist, never select=*, and returns the trimmed
     calls.push({ u, m: opts.method || "GET", body: opts.body ? String(opts.body) : "" });
     const ok = (j, s = 200) => ({ ok: s < 400, status: s, json: async () => j, text: async () => JSON.stringify(j) });
     if (u.includes("/auth/v1/token")) {
-      return ok({ access_token: "tok-buyer", user: { id: "u-buyer", email: "buyer@example.test" } });
+      return ok({ access_token: "tok-buyer", user: { id: "u-buyer", email: "buyer@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" } });
     }
     if (u.includes("/rest/v1/profiles?id=eq.u-buyer") && (opts.method || "GET") === "GET") {
       if (u.includes("select=login_count,session_count")) return ok([{ login_count: 4, session_count: 4 }]);
