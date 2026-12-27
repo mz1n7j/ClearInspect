@@ -1,7 +1,8 @@
 const { cors, sendError, noStore } = require("../server/http");
 const { billingEnabled } = require("../server/billing");
 const crypto = require("crypto");
-const { safeSignupRole, requireUser, getRole, toPublicProfile, PUBLIC_PROFILE_FIELDS } = require("../server/authz");
+const { safeSignupRole, requireUser, getRole, toPublicProfile, PUBLIC_PROFILE_FIELDS, isEmailConfirmed } = require("../server/authz");
+const { rateLimit, clientKey } = require("../server/rateLimit");
 
 module.exports = async function handler(req, res) {
   if (cors(req, res, { methods: "POST, OPTIONS" })) return;
@@ -26,6 +27,8 @@ module.exports = async function handler(req, res) {
       return res.status(200).json({ role: userRole, public_user_id: publicUserId, email: user.email || null });
     }
     if (action === "signup") {
+      const rl = await rateLimit({ SB: SUPABASE_URL, SK: SUPABASE_KEY, bucket: "auth", key: clientKey(req, String(email || "").toLowerCase()), limit: 10, windowMs: 15 * 60_000 });
+      if (!rl.ok) return res.status(429).json({ error: "RATE_LIMITED" });
       // CR-04: privileged roles (admin, dispute_analyst, ...) are never self-assignable; they fall back to buyer.
       const safeRole = safeSignupRole(role);
       // Realtors and inspectors are licensed professionals — require a license number.
@@ -41,7 +44,7 @@ module.exports = async function handler(req, res) {
         },
         body: JSON.stringify({
           email, password,
-          email_confirm: true,
+          email_confirm: false,
           user_metadata: { name, role: safeRole, licenseNumber: licenseNumber || null },
         }),
       });
@@ -83,9 +86,17 @@ module.exports = async function handler(req, res) {
         ["signup_completed", { userId, role: safeRole }],
         ["terms_accepted", { userId, role: safeRole, props: { terms_version: "1.1", source: "signup" } }],
       ]);
-      return res.status(200).json({ success: true });
+      await sendSignupConfirmation({ email, SUPABASE_URL, SUPABASE_KEY });
+      // Free beta: account is created, but the client must wait for email confirmation (no session is issued).
+      return res.status(200).json({
+        success: true,
+        needsEmailConfirmation: true,
+        message: "Check your email to confirm your account before signing in.",
+      });
     }
     if (action === "signin") {
+      const rl = await rateLimit({ SB: SUPABASE_URL, SK: SUPABASE_KEY, bucket: "auth", key: clientKey(req, String(email || "").toLowerCase()), limit: 10, windowMs: 15 * 60_000 });
+      if (!rl.ok) return res.status(429).json({ error: "RATE_LIMITED" });
       const signinRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY },
@@ -93,6 +104,9 @@ module.exports = async function handler(req, res) {
       });
       const signinData = await signinRes.json();
       if (!signinRes.ok) return res.status(401).json({ error: "Invalid email or password." });
+      if (!isEmailConfirmed(signinData.user)) {
+        return res.status(403).json({ error: "EMAIL_UNCONFIRMED", code: "EMAIL_UNCONFIRMED", message: "Check your email to confirm your account before signing in." });
+      }
       const accessToken = signinData.access_token;
       const userId = signinData.user?.id;
       const select = PUBLIC_PROFILE_FIELDS.join(",");
@@ -200,3 +214,42 @@ module.exports = async function handler(req, res) {
 
 // KPI events (fire-and-forget, privacy-safe). Declared at module end; only used at request time.
 const { track, trackMany } = require("../server/events");
+
+async function sendSignupConfirmation({ email, SUPABASE_URL, SUPABASE_KEY }) {
+  const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://inspectortrust.com";
+  const RESEND_API_KEY = process.env.RESEND_API_KEY;
+  const EMAIL_FROM = process.env.EMAIL_FROM;
+  const FEEDBACK_EMAIL = process.env.FEEDBACK_EMAIL || "inspectortrustfeedback@gmail.com";
+  try {
+    const genRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/generate_link`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` },
+      body: JSON.stringify({ type: "signup", email, redirect_to: SITE_URL }),
+    });
+    const gen = await genRes.json();
+    const link = gen.action_link || (gen.properties && gen.properties.action_link);
+    if (genRes.ok && link && RESEND_API_KEY && EMAIL_FROM) {
+      await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${RESEND_API_KEY}` },
+        body: JSON.stringify({
+          from: EMAIL_FROM, to: email, reply_to: FEEDBACK_EMAIL,
+          subject: "Confirm your InspectorTrust account",
+          html: `<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#1a1a1a;">
+            <h2 style="margin:0 0 8px;">Confirm your email</h2>
+            <p style="color:#444;font-size:14px;line-height:1.6;">Welcome to InspectorTrust. Please confirm your email to finish creating your account and sign in.</p>
+            <div style="text-align:center;margin:24px 0;">
+              <a href="${link}" style="display:inline-block;background:#C8A84B;color:#0e0e0e;text-decoration:none;font-weight:700;font-size:15px;padding:12px 28px;border-radius:8px;">Confirm email &rarr;</a>
+            </div>
+          </div>`,
+        }),
+      });
+      return;
+    }
+    await fetch(`${SUPABASE_URL}/auth/v1/resend`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY },
+      body: JSON.stringify({ type: "signup", email }),
+    });
+  } catch (e) { console.error("sendSignupConfirmation error:", e.message); }
+}

@@ -6,6 +6,7 @@ const { isStaffRole } = require("../server/authz");
 const photoStore = require("../server/privacy/photoStore");
 const { stripImageMetadata } = require("../server/privacy/stripImageMeta");
 const { isAllowedPhotoPath, allowedPhotoKey } = require("../server/privacy/photoPath");
+const { requireConfirmedEmail } = require("../server/authz");
 // /api/template — personal inspection templates + photo uploads.
 // Actions (all require a logged-in user via Authorization: Bearer <token>):
 //   get          -> returns the caller's saved template (or null)
@@ -31,7 +32,7 @@ module.exports = async function handler(req, res) {
   if (!token) return res.status(401).json({ error: "Login required." });
 
   // Validate the session and resolve the user id + email.
-  let userId, userEmail;
+  let userId, userEmail, emailConfirmedAt;
   try {
     const userRes = await fetch(`${SB}/auth/v1/user`, {
       headers: { apikey: SK, Authorization: `Bearer ${token}` },
@@ -40,6 +41,7 @@ module.exports = async function handler(req, res) {
     if (!userRes.ok || !userData?.id) return res.status(401).json({ error: "Session expired. Please sign back in." });
     userId = userData.id;
     userEmail = (userData.email || "").toLowerCase();
+    emailConfirmedAt = userData.email_confirmed_at || null;
   } catch (e) {
     console.error("template auth error:", e.message);
     return res.status(401).json({ error: "Could not verify session." });
@@ -116,6 +118,7 @@ module.exports = async function handler(req, res) {
     if (action === "get_photos") {
       const { reportId } = req.body;
       if (!reportId) return res.status(400).json({ error: "Report ID required." });
+      if (!requireConfirmedEmail({ email_confirmed_at: emailConfirmedAt }, res)) return;
 
       let role = null;
       try {
