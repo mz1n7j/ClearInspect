@@ -27,7 +27,7 @@ global.fetch = async (url, opts = {}) => {
   const u = decodeURIComponent(String(url)); const m = opts.method || "GET"; const body = opts.body ? JSON.parse(opts.body) : undefined;
   db.calls.push({ u, m, body: opts.body ? String(opts.body) : "" });
   const hdr = opts.headers || {};
-  if (u.includes("/auth/v1/user")) { const t = String(hdr.Authorization || "").replace("Bearer ", ""); const r = ROLES[t]; return r ? ok({ id: r[0], email: r[1] }) : ok({ msg: "bad" }, 401); }
+  if (u.includes("/auth/v1/user")) { const t = String(hdr.Authorization || "").replace("Bearer ", ""); const r = ROLES[t]; return r ? ok({ id: r[0], email: r[1], email_confirmed_at: "2026-01-01T00:00:00Z" }) : ok({ msg: "bad" }, 401); }
   let mm = u.match(/profiles\?id=eq\.([^&]+)/);
   if (mm && m === "GET") { const r = Object.values(ROLES).find((x) => x[0] === mm[1]); return ok(r ? [{ id: r[0], role: r[2], subscription_status: "free_beta", inspection_count: 0 }] : []); }
   if (u.includes("/rest/v1/profiles") && m === "PATCH") return ok([{}]);
