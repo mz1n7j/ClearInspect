@@ -13,6 +13,8 @@ const { requireUser, requireRole } = require("../server/auth");
 const { isStaffRole } = require("../server/authz");
 const { cors, sendError, newRequestId, noStore } = require("../server/http");
 const { aiAnalysisEnabled } = require("../server/flags");
+const { rateLimit, clientKey, addAiSpend } = require("../server/rateLimit");
+const { writeAnalysisData, hydrateReportSecrets, writeShareToken, writeRecipientEmail } = require("../server/privacy/atRest");
 const { safeLog } = require("../server/privacy/log");
 const { prepareForLLM } = require("../server/privacy/llm");
 const { redactDeep, scrubKnown, assertPublishable, scanDeep, stripEmailDrafts } = require("../server/privacy/redact");
@@ -219,8 +221,12 @@ module.exports = async function handler(req, res) {
     if (mode === "analyze") {
       const user = await requireUser(req, res, { SB, SK });
       if (!user) return;
-      // Flag off => no model call at all, and nothing is stored.
+      const rl = await rateLimit({ SB, SK, bucket: "ingest", key: clientKey(req, user.id), limit: 20, windowMs: 3600_000 });
+      if (!rl.ok) return res.status(429).json({ error: "RATE_LIMITED", requestId });
+      // Flag off (or missing spend cap) => no model call at all, and nothing is stored.
       if (!aiAnalysisEnabled()) return res.status(503).json({ ...AI_DISABLED_BODY, requestId });
+      const spend = await addAiSpend({ SB, SK, usd: 0.08 });
+      if (!spend.ok) return res.status(429).json({ error: "AI_SPEND_CAP", requestId });
       const userId = user.id;
       const { reportText, inspectorName, companyName, licenseNo, propertyAddress, inspectionDate, yearBuilt, homeAge, propertyType, sqft, buyerEmail, sellerEmail, realtorEmail, photos } = body;
       if (!reportText || String(reportText).trim().length < 10) return res.status(400).json({ error: "Report text too short." });
@@ -407,7 +413,9 @@ ${clean}`, 3000, true);
       if (!audited) return sendError(res, 500, "AUDIT_WRITE_FAILED", requestId);
       const ok = await sbPatch(`inspection_reports?id=eq.${encodeURIComponent(row.id)}`, {
         review_status: "approved", reviewed_by: v.user.id, reviewed_at: reviewedAt, published_at: reviewedAt,
-        analysis_data: publishable, analysis_enc: null,
+        // At-rest copy in analysis_data_enc; analysis_data keeps the published, gated copy that main's
+        // readers (share open, inspector/yearly aggregates, VAL view, deletion + legacy-migration scripts) rely on.
+        ...writeAnalysisData(row.id, publishable), analysis_data: publishable, analysis_enc: null,
         trust_score: num(publishable.trustScore), balance_score: num(publishable.balanceScore), completeness_score: num(publishable.completenessScore),
         technical_score: num(publishable.technicalScore), objectivity_score: num(publishable.objectivityScore),
         inspector_grade: publishable.inspectorGrade || null, fraud_risk: publishable.fraudRisk || null, // staff-only columns
@@ -437,11 +445,14 @@ ${clean}`, 3000, true);
     if (mode === "send_party_emails") {
       const v = await viewer();
       if (!v) return;
-      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,reviewed_at,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,created_at,status,archived_at");
+      const report = await findReport(body.reportId, "id,public_id,submitted_by,review_status,reviewed_at,pii_enc,buyer_email,seller_email,realtor_email,analysis_data,analysis_data_enc,created_at,status,archived_at");
       if (!report) return res.status(404).json({ error: "Report not found." });
       if (isArchived(report)) return res.status(409).json({ error: "REPORT_ARCHIVED", code: "REPORT_ARCHIVED" });
       if (!v.staff && report.submitted_by !== v.user.id) return res.status(403).json({ error: "FORBIDDEN" });
       if (!isApproved(report)) return res.status(409).json({ error: "REPORT_PENDING_REVIEW" });
+      Object.assign(report, hydrateReportSecrets(report));
+      const emailRl = await rateLimit({ SB, SK, bucket: "email", key: clientKey(req, v.user.id), limit: 20, windowMs: 3600_000 });
+      if (!emailRl.ok) return res.status(429).json({ error: "RATE_LIMITED", requestId });
       // Legacy approved rows can hold raw model output in analysis_data. Email content is built ONLY from the
       // gated copy: toPublicAnalysis(non-staff) -> redactDeep(vault identity) -> assertPublishable, with the
       // party drafts gated alongside. Any failure, or a vault that cannot be decrypted: send nothing.
@@ -471,7 +482,7 @@ ${clean}`, 3000, true);
       const v = await viewer();
       if (!v) return;
       const { search, filterYear, filterRisk } = body;
-      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,review_status,reviewed_at,created_at,completed_at,published_at,status,archived_at,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
+      const REPORT_COLS = "id,public_id,property_address,state,city,zip3,county,metro,report_year,inspection_date,trust_score,balance_score,completeness_score,technical_score,objectivity_score,inspector_grade,fraud_risk,analysis_data,analysis_data_enc,review_status,reviewed_at,created_at,completed_at,published_at,status,archived_at,submitted_by,year_built,property_type,inspector_name,company_name,license_no,license_hash,buyer_email,seller_email,realtor_email,pii_enc,impacted_sale";
       // P0 hotfix rule kept: non-staff queries never read fraud_risk / inspector_grade (staff-only).
       // Legal ruling: the 0-100 sub-score columns are staff-only too, so non-staff queries never read them.
       const NON_STAFF_HIDDEN_COLS = new Set(["fraud_risk", "inspector_grade", "license_hash",
@@ -490,7 +501,7 @@ ${clean}`, 3000, true);
         const isOwner = r.submitted_by === v.user.id;
         if (!v.staff && !isOwner) continue; // defense in depth: own reports only
         if (!v.staff && isArchived(r)) continue; // unpublished: hidden from every non-staff view
-        const out = toReportView(r, { staff: v.staff, isOwner, index });
+        const out = toReportView(hydrateReportSecrets(r), { staff: v.staff, isOwner, index });
         if (!out) continue;
         out.can_flag = isOwner; // impacted_sale is owner-writable only
         reports.push(out);
@@ -582,11 +593,15 @@ function localCoarseExtract(text) {
 async function createShareToken(SB, SK, reportId, recipientEmail) {
   if (!reportId || !SB || !SK) return null;
   const token = crypto.randomBytes(32).toString("hex");
+  const id = crypto.randomUUID();
   try {
     const r = await fetch(`${SB}/rest/v1/report_shares`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: SK, Authorization: `Bearer ${SK}`, Prefer: "return=minimal" },
-      body: JSON.stringify({ report_id: reportId, recipient_email: recipientEmail || null, token, expires_at: new Date(Date.now() + 30 * 864e5).toISOString(), accessed: false, created_at: new Date().toISOString() }),
+      body: JSON.stringify({
+        id, report_id: reportId, expires_at: new Date(Date.now() + 30 * 864e5).toISOString(), accessed: false, created_at: new Date().toISOString(),
+        ...writeShareToken(token), ...writeRecipientEmail(id, recipientEmail, "share"),
+      }),
     });
     if (!r.ok) { safeLog("error", "report_shares insert failed", { route: ROUTE, status: r.status }); return null; }
     return token;
