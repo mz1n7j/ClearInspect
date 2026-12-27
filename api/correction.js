@@ -1,6 +1,7 @@
 const { safeLog } = require("../server/privacy/log");
 const { cors, sendError, noStore } = require("../server/http");
 const { billingEnabled, sendFreeBeta } = require("../server/billing");
+const { requireUser } = require("../server/auth");
 
 module.exports = async function handler(req, res) {
   noStore(res);
@@ -20,6 +21,8 @@ module.exports = async function handler(req, res) {
   try {
     // ── CREATE CORRECTION CHECKOUT ───────────────────────────────
     if (action === "checkout") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
       const { reportId, inspectorName, companyName, correctedInspectorName, correctedCompanyName, reason, email } = req.body;
 
       if (!reportId || (!correctedInspectorName && !correctedCompanyName)) {
@@ -44,6 +47,7 @@ module.exports = async function handler(req, res) {
         "metadata[correctedCompanyName]": correctedCompanyName || "",
         "metadata[reason]": (reason || "").slice(0, 500),
         "metadata[email]": email || "",
+        "metadata[userId]": user.id,
         success_url: `${SITE_URL}?correction=success&reportId=${reportId}`,
         cancel_url: `${SITE_URL}?correction=cancelled`,
       });
@@ -65,9 +69,11 @@ module.exports = async function handler(req, res) {
 
     // ── STRIPE WEBHOOK: correction payment confirmed ──────────────
     if (action === "webhook") {
+      const user = await requireUser(req, res, { SB: SUPABASE_URL, SK: SUPABASE_KEY });
+      if (!user) return;
       const { sessionId } = req.body;
-      // CR-09: never trust a client-supplied session. Strict id format, and Stripe must report it PAID and
-      // complete for a correction checkout; then record it once (stripe_session_id is the idempotency key).
+      // H3 / CR-09: never trust a client-supplied session. Verify paid status, $20 amount, and metadata user
+      // server-side against Stripe; then record once (stripe_session_id is the idempotency key).
       if (!/^cs_(?:test_|live_)?[A-Za-z0-9]{10,200}$/.test(String(sessionId || ""))) return res.status(400).json({ error: "INVALID_SESSION" });
 
       const sessionRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
@@ -75,9 +81,11 @@ module.exports = async function handler(req, res) {
       });
       const session = await sessionRes.json();
       if (!sessionRes.ok) return res.status(400).json({ error: "Could not retrieve session" });
-      if (session.payment_status !== "paid" || session.status !== "complete" || !session.metadata || session.metadata.kind !== "correction") {
-        return res.status(402).json({ error: "PAYMENT_NOT_CONFIRMED" });
-      }
+      const amount = Number(session.amount_total);
+      const paidOk = session.payment_status === "paid" && session.status === "complete";
+      const metaOk = session.metadata && session.metadata.kind === "correction" && session.metadata.userId === user.id;
+      const amountOk = amount === 2000 && String(session.currency || "").toLowerCase() === "usd";
+      if (!paidOk || !metaOk || !amountOk) return res.status(402).json({ error: "PAYMENT_NOT_CONFIRMED" });
       const dup = await fetch(`${SUPABASE_URL}/rest/v1/correction_requests?stripe_session_id=eq.${encodeURIComponent(sessionId)}&select=id`, { headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` } });
       if (dup.ok && (await dup.json()).length) return res.status(200).json({ success: true, duplicate: true });
 
