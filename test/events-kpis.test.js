@@ -358,7 +358,8 @@ test("signup emits signup_completed and terms_accepted without PII; track failur
     action: "signup", email: "person@example.test", password: "secret", name: "Jane Q Example", role: "buyer",
   });
   assert.strictEqual(res.code, 200);
-  assert.deepStrictEqual(res.body, { success: true });
+  assert.strictEqual(res.body.success, true);
+  assert.strictEqual(res.body.needsEmailConfirmation, true);
   const eventPosts = calls.filter((c) => c.url.includes("/rest/v1/events") && c.method === "POST");
   assert.strictEqual(eventPosts.length, 2);
   const types = eventPosts.map((c) => JSON.parse(c.body).event_type).sort();
@@ -379,7 +380,8 @@ test("signup emits signup_completed and terms_accepted without PII; track failur
     action: "signup", email: "person@example.test", password: "secret", name: "Jane Q Example", role: "buyer",
   }, { eventsFail: true });
   assert.strictEqual(failed.res.code, 200);
-  assert.deepStrictEqual(failed.res.body, { success: true });
+  assert.strictEqual(failed.res.body.success, true);
+  assert.strictEqual(failed.res.body.needsEmailConfirmation, true);
 
   const terms = await callAuth({ action: "accept_terms", token: "valid" });
   assert.strictEqual(terms.res.code, 200);
@@ -779,7 +781,8 @@ test("signup: the two KPI events are written in parallel under one bounded wait"
     await require("../api/auth")({ method: "POST", headers: {}, body: { action: "signup", email: "person@example.test", password: "secret", name: "Jane Q Example", role: "buyer" } }, res);
     const elapsed = Date.now() - t0;
     assert.strictEqual(res.code, 200, JSON.stringify(res.body));
-    assert.deepStrictEqual(res.body, { success: true });
+    assert.strictEqual(res.body.success, true);
+  assert.strictEqual(res.body.needsEmailConfirmation, true);
     assert.strictEqual(starts.length, 2, "both events started");
     assert.ok(Math.abs(starts[1] - starts[0]) < 150, "writes start together (parallel)");
     assert.ok(elapsed < 550, `signup took ${elapsed}ms with hanging events; one 300ms bound expected`);

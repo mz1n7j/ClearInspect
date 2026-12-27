@@ -6,6 +6,7 @@ const { flushEvents } = require("../server/events");
 
 process.env.SUPABASE_URL = process.env.SUPABASE_URL || "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "svc";
+if (!process.env.PII_KEK_B64) process.env.PII_KEK_B64 = require("crypto").randomBytes(32).toString("base64"); // random per run; never a real key
 process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "x";
 process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || "sk_test_x";
 process.env.RESEND_API_KEY = process.env.RESEND_API_KEY || "re_test_x";
@@ -15,10 +16,10 @@ delete process.env.ADMIN_SECRET_KEY;
 delete process.env.CRON_SECRET;
 
 const USERS = {
-  valid: { id: "user-realtor", email: "realtor.test@example.test" },
-  other: { id: "user-other", email: "other.test@example.test" },
-  invited: { id: "user-invited", email: "invited.test@example.test" },
-  admin: { id: "user-admin", email: "admin.test@example.test" },
+  valid: { id: "user-realtor", email: "realtor.test@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
+  other: { id: "user-other", email: "other.test@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
+  invited: { id: "user-invited", email: "invited.test@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
+  admin: { id: "user-admin", email: "admin.test@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" },
 };
 const PROFILES = {
   "user-realtor": { role: "realtor" },
@@ -107,7 +108,8 @@ function assertNoForbidden(obj, keys) {
 test("CR-04 signup rejects admin role and writes free_beta, not active", async () => {
   const res = await call("../api/auth", { action: "signup", email: "a@example.test", password: "x", name: "t", role: "admin" });
   assert.strictEqual(res.code, 200);
-  assert.deepStrictEqual(res.body, { success: true });
+  assert.strictEqual(res.body.success, true);
+  assert.strictEqual(res.body.needsEmailConfirmation, true);
   const post = calls.find((c) => c.url.includes("/rest/v1/profiles") && c.body);
   assert.ok(post);
   const row = JSON.parse(post.body);
