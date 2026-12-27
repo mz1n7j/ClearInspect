@@ -5,6 +5,7 @@ const assert = require("node:assert");
 process.env.SUPABASE_URL = "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = "svc-test";
 process.env.PII_KEK_B64 = require("crypto").randomBytes(32).toString("base64"); // random per run; never a real key
+process.env.BLIND_INDEX_KEY_B64 = require("crypto").randomBytes(32).toString("base64"); // random per run; never a real key
 process.env.ANTHROPIC_API_KEY = "anthropic-test";
 process.env.RESEND_API_KEY = "re_test";
 process.env.EMAIL_FROM = "noreply@example.test";

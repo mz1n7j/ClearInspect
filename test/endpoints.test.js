@@ -7,6 +7,7 @@ const { flushEvents } = require("../server/events");
 process.env.SUPABASE_URL = process.env.SUPABASE_URL || "http://sb.local";
 process.env.SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "svc";
 if (!process.env.PII_KEK_B64) process.env.PII_KEK_B64 = require("crypto").randomBytes(32).toString("base64"); // random per run; never a real key
+process.env.BLIND_INDEX_KEY_B64 = require("crypto").randomBytes(32).toString("base64"); // random per run; never a real key
 process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "x";
 process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || "sk_test_x";
 process.env.RESEND_API_KEY = process.env.RESEND_API_KEY || "re_test_x";
