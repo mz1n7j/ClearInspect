@@ -54,7 +54,7 @@ function installStorage(store, { puts = [] } = {}) {
   const reply = (j, s = 200) => ({ ok: s < 400, status: s, text: async () => JSON.stringify(j), json: async () => j });
   global.fetch = async (url, opts = {}) => {
     const u = decodeURIComponent(String(url)); const m = opts.method || "GET";
-    if (u.includes("/auth/v1/user")) { const t = String((opts.headers || {}).Authorization || "").replace(/^Bearer /, ""); return t === "owner" ? reply({ id: "u-owner", email: "owner@example.test" }) : reply({}, 401); }
+    if (u.includes("/auth/v1/user")) { const t = String((opts.headers || {}).Authorization || "").replace(/^Bearer /, ""); return t === "owner" ? reply({ id: "u-owner", email: "owner@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" }) : reply({}, 401); }
     if (u.includes("/rest/v1/profiles")) return reply([{ role: "realtor" }]);
     if (u.includes("/rest/v1/inspection_reports")) return reply(store.reports || []);
     let mm = u.match(/\/storage\/v1\/object\/authenticated\/([^/]+)\/(.+)$/);

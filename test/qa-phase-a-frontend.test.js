@@ -79,8 +79,8 @@ test("template.get_photos resolves rpt_ public_id and keeps the ownership check"
     const ok = (j, s = 200) => ({ ok: s < 400, status: s, json: async () => j, text: async () => JSON.stringify(j) });
     if (u.includes("/auth/v1/user")) {
       const t = String((opts.headers || {}).Authorization || "").replace(/^Bearer /, "");
-      if (t === "owner") return ok({ id: "u-owner", email: "owner@example.test" });
-      if (t === "other") return ok({ id: "u-other", email: "other@example.test" });
+      if (t === "owner") return ok({ id: "u-owner", email: "owner@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" });
+      if (t === "other") return ok({ id: "u-other", email: "other@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" });
       return ok({ msg: "bad" }, 401);
     }
     if (u.includes("/rest/v1/profiles")) {
@@ -301,7 +301,7 @@ test("report rows and ingest responses emit id, public_id, and reportPublicId, a
   global.fetch = async (url, opts = {}) => {
     const u = String(url); const m = opts.method || "GET";
     const ok = (j, s = 200) => ({ ok: s < 400, status: s, json: async () => j, text: async () => JSON.stringify(j) });
-    if (u.includes("/auth/v1/user")) return ok({ id: "u-owner", email: "owner@example.test" });
+    if (u.includes("/auth/v1/user")) return ok({ id: "u-owner", email: "owner@example.test", email_confirmed_at: "2026-01-01T00:00:00Z" });
     if (u.includes("/rest/v1/profiles")) return ok([{ role: "realtor", subscription_status: "free_beta", inspection_count: 0 }]);
     if (u.includes("api.anthropic.com")) return ok({ content: [{ type: "text", text: JSON.stringify({ summary: "Roof wear consistent with age.", trustScore: 80 }) }] });
     if (u.includes("/rest/v1/audit_log")) return ok(undefined, 201);
