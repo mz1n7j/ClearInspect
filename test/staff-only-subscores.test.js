@@ -57,7 +57,7 @@ function row(extra = {}) {
 
 const TOKENS = {
   owner: { id: "u-owner", email: "owner@example.test", role: "realtor" },
-  invited: { id: "u-invited", email: "invited@example.test", role: "buyer" },
+  invited: { id: "u-invited", email: "invited@example.test", role: "buyer", email_confirmed_at: "2026-01-01T00:00:00Z" },
   admin: { id: "u-admin", email: "admin@example.test", role: "admin" },
   analyst: { id: "u-analyst", email: "analyst@example.test", role: "dispute_analyst" },
 };
@@ -72,7 +72,7 @@ function install({ reports = [row()] } = {}) {
     if (u.includes("/auth/v1/user")) {
       const t = String((opts.headers && opts.headers.Authorization) || "").replace(/^Bearer /, "");
       const who = TOKENS[t];
-      return who ? ok({ id: who.id, email: who.email }) : ok({}, 401);
+      return who ? ok({ id: who.id, email: who.email, email_confirmed_at: who.email_confirmed_at }) : ok({}, 401);
     }
     if (u.includes("/rest/v1/profiles")) {
       const id = (u.match(/id=eq\.([^&]+)/) || [])[1] || "";
