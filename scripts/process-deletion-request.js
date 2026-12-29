@@ -425,8 +425,39 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
       await audit("deletion_request_close_share", "report_shares", r.id, 1);
     }
   }
-  await closeSet("email_sends", "recipient_email", "id,report_id,recipient_email,subject",
-    () => ({ recipient_email: REMOVED_EMAIL, subject: "[removed]" }), "email_sends_scrubbed", "deletion_request_scrub_email_log");
+  // email_sends rows addressed to the requester. The address can be:
+  //   a) legacy plaintext recipient_email,
+  //   b) recipient_email_enc only (recipient_email null after the at-rest backfill): scan + decrypt
+  //      (AAD email_sends:<id>:recipient_email).
+  // Every matched row has every copy of the address cleared. An unreadable ciphertext cannot be ruled out,
+  // so it is counted in failures (non-zero exit).
+  {
+    const SEND_BASE = "id,report_id,recipient_email,subject";
+    let sends = null; let sendEncCols = true;
+    try { sends = await db.all("email_sends", SEND_BASE + ",recipient_email_enc"); }
+    catch (e) { if (e instanceof CliError && e.code === "DB_READ_FAILED_400") sendEncCols = false; else throw e; }
+    if (sends === null) sends = await db.all("email_sends", SEND_BASE);
+    const seen = new Set();
+    for (const r of sends) {
+      if (seen.has(r.id)) continue;
+      let match = emails.has(lc(r.recipient_email));
+      if (r.recipient_email_enc) {
+        const addr = atRest.readRecipientEmail({ id: r.id, recipient_email_enc: r.recipient_email_enc, recipient_email: null }, "send");
+        if (!addr) { if (!match) S.failures++; } // unreadable ciphertext: surface as failure unless already matched by plaintext
+        else if (emails.has(lc(addr))) match = true;
+      }
+      if (!match) continue;
+      seen.add(r.id);
+      if (held(r.report_id)) continue; // linked report is under legal hold
+      if (dry) { S.email_sends_scrubbed++; continue; }
+      const patch = { recipient_email: REMOVED_EMAIL, subject: "[removed]" };
+      if (sendEncCols) patch.recipient_email_enc = null;
+      const n = await db.patch("email_sends?id=eq." + encodeURIComponent(r.id), patch);
+      if (n !== 1) { S.failures++; continue; }
+      S.email_sends_scrubbed++;
+      await audit("deletion_request_scrub_email_log", "email_sends", r.id, 1);
+    }
+  }
   await closeSet("correction_requests", "submitter_email", "id,report_id,submitter_email,reason",
     (r) => ({ submitter_email: REMOVED_EMAIL, reason: r.reason ? redactDeep(r.reason, [...emails, ...names]) : r.reason }), "correction_requests_scrubbed", "deletion_request_scrub_correction");
 
@@ -451,7 +482,7 @@ async function run(opts, { log = (s) => process.stdout.write(s + "\n"), now = ne
 
 async function main(argv = process.argv.slice(2)) {
   let opts;
-  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.reports_skipped_unreadable_archive ? 5 : S.failures ? 4 : S.audit_failures ? 3 : (S.archives_overdue !== 0 ? 6 : 0); } // exit 5 (unreadable archive) takes precedence
+  try { opts = parseArgs(argv); loadEnvFile(opts.envFile); const S = await run(opts); process.exitCode = S.reports_skipped_unreadable_archive ? 5 : S.failures ? 4 : S.reports_skipped_undecryptable ? 7 : S.audit_failures ? 3 : (S.archives_overdue !== 0 ? 6 : 0); } // exit 5 (unreadable archive) takes precedence; exit 7 = report skipped because its encrypted data was undecryptable
   catch (e) {
     const code = e instanceof CliError ? e.code : "UNEXPECTED_ERROR"; // never echo upstream/error text (could contain PII)
     process.stderr.write(JSON.stringify({ error: code }) + "\n");
