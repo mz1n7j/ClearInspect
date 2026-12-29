@@ -12,7 +12,7 @@ function windowStart(windowMs, now = Date.now()) {
   return new Date(Math.floor(now / windowMs) * windowMs).toISOString();
 }
 
-// IP addresses are personal data: never store a raw IPv4/IPv6 address in api_rate_limits.key.
+// IP addresses and email addresses are personal data: never store a raw IPv4/IPv6 address or email in api_rate_limits.key.
 // Callers build IP keys as clientKey() -> "ip:<addr>" (stored as "<bucket>:ip:<addr>") or pass "ip:<addr>"
 // directly (VAL request_create_ip). The address part is replaced by a keyed HMAC (BLIND_INDEX_KEY_B64),
 // truncated to 32 hex chars and prefixed with "h". Namespace prefixes stay readable, and the mapping is
@@ -22,9 +22,7 @@ function windowStart(windowMs, now = Date.now()) {
 // backend fails closed (never writes a raw IP, never uses an unkeyed hash).
 const IPV4_RX = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g;
 
-function ipDigest(ip) {
-  const norm = String(ip).trim().toLowerCase().replace(/^\[|\]$/g, "");
-  const msg = "rate_limit_ip:" + norm;
+function keyedDigest(msg) {
   if (process.env.BLIND_INDEX_KEY_B64) {
     const k = Buffer.from(process.env.BLIND_INDEX_KEY_B64, "base64");
     if (k.length !== 32) throw new Error("BLIND_INDEX_KEY_B64 must be 32 bytes");
@@ -34,11 +32,37 @@ function ipDigest(ip) {
   throw new Error("BLIND_INDEX_KEY_B64 not configured");
 }
 
+function ipDigest(ip) {
+  const norm = String(ip).trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return keyedDigest("rate_limit_ip:" + norm);
+}
+
+// "user:<email>" or "<prefix>:user:<email>" (api/auth.js rate-limits by submitted email).
+// User-id keys (no "@") are left unchanged.
+function emailKeyMatch(key) {
+  const str = String(key == null ? "" : key);
+  const segments = str.split(":");
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (segments[i] !== "user") continue;
+    const value = segments.slice(i + 1).join(":");
+    if (value.includes("@")) {
+      const prefix = i === 0 ? "" : segments.slice(0, i).join(":") + ":";
+      return [str, prefix, value];
+    }
+  }
+  return null;
+}
+
 const bareIp = (v) => String(v).trim().replace(/^\[|\]$/g, "");
 const isIp = (v) => net.isIP(bareIp(v)) !== 0;
 
 function hashIpsInKey(key) {
   let out = String(key == null ? "" : key);
+  // Email addresses are personal data too. Hash the whole address before looking for IPs inside it.
+  const e = emailKeyMatch(out);
+  if (e && (e[1] === "" || e[1].endsWith(":"))) {
+    return e[1] + "user:" + keyedDigest("rate_limit_email:" + e[2].trim().toLowerCase());
+  }
   // Whole key is an address.
   if (isIp(out)) return ipDigest(out);
   // "<prefix>ip:<addr>" or "ip:<addr>": hash everything after the "ip:" marker when it is an address.
@@ -60,7 +84,12 @@ function hashIpsInKey(key) {
 async function rateLimit({ SB, SK, bucket, key, limit, windowMs }) {
   const useMem = process.env.RATE_LIMIT_BACKEND === "memory";
   let safeKey;
-  try { safeKey = hashIpsInKey(String(key || "").slice(0, 200)); }
+  try {
+    const raw = String(key || "");
+    const e = emailKeyMatch(raw);
+    // Normalize and hash email keys in full, before truncating, so trimming and case folding are consistent.
+    safeKey = e && (e[1] === "" || e[1].endsWith(":")) ? hashIpsInKey(raw) : hashIpsInKey(raw.slice(0, 200));
+  }
   catch (_) {
     safeLog("error", "rate limit key hashing unavailable", { route: bucket, code: "RATE_LIMIT_KEY_HASH_UNAVAILABLE" });
     return { ok: false, unavailable: true };

@@ -233,6 +233,83 @@ test("Postgres rate limiter fails closed for IP keys when BLIND_INDEX_KEY_B64 is
   } finally { process.env.RATE_LIMIT_BACKEND = savedB; process.env.BLIND_INDEX_KEY_B64 = savedK; }
 });
 
+for (const backend of ["memory", "postgres"]) {
+  test("auth rate-limit keys hash emails, case-insensitively, and separate different emails (" + backend + ")", async () => {
+    const saved = process.env.RATE_LIMIT_BACKEND;
+    const savedFetch = global.fetch;
+    try {
+      process.env.RATE_LIMIT_BACKEND = backend;
+      rl.resetMemory();
+      const store = new Map();
+      const queries = [];
+      global.fetch = async (url, opts = {}) => {
+        const u = new URL(String(url));
+        queries.push(u.pathname + decodeURIComponent(u.search));
+        if ((opts.method || "GET") === "POST") {
+          const row = JSON.parse(opts.body);
+          store.set(row.key, row);
+          return { ok: true, status: 201, json: async () => [row], text: async () => JSON.stringify([row]) };
+        }
+        const key = (u.searchParams.get("key") || "").replace(/^eq\./, "");
+        const rows = store.has(key) ? [{ count: store.get(key).count }] : [];
+        return { ok: true, status: 200, json: async () => rows, text: async () => JSON.stringify(rows) };
+      };
+      const call = (email) => rl.rateLimit({ SB: "http://sb.local", SK: "svc", bucket: "auth", key: rl.clientKey(reqWith(IPV4), email), limit: 2, windowMs: 60000 });
+
+      const expected = "h" + crypto.createHmac("sha256", Buffer.from(process.env.BLIND_INDEX_KEY_B64, "base64"))
+        .update("rate_limit_email:alice@example.com").digest("hex").slice(0, 32);
+      assert.strictEqual(rl.hashIpsInKey("auth:user:  Alice@Example.com  "), "auth:user:" + expected);
+      assert.strictEqual(rl.hashIpsInKey("user:alice@example.com"), "user:" + expected);
+      assert.strictEqual(rl.hashIpsInKey("user:aaaaaaaa-0000-4000-8000-000000000001"), "user:aaaaaaaa-0000-4000-8000-000000000001");
+
+      assert.strictEqual((await call("Alice@Example.com")).count, 1);
+      assert.strictEqual((await call("alice@example.com")).count, 2);
+      const third = await call("  ALICE@EXAMPLE.COM ");
+      assert.strictEqual(third.count, 3);
+      assert.strictEqual(third.ok, false);
+      assert.strictEqual((await call("bob@example.com")).count, 1);
+
+      if (backend === "postgres") {
+        assert.strictEqual(store.size, 2);
+        assert.strictEqual(store.get("auth:user:" + expected).count, 3);
+        for (const k of store.keys()) {
+          assert.match(k, /^auth:user:h[0-9a-f]{32}$/);
+        }
+        for (const q of queries) assert.ok(!/alice|bob|example\.com|@/i.test(q), "no raw email sent to the rate-limit table");
+      }
+      assert.ok(!/198\.51/.test(rl.hashIpsInKey("user:198.51.100.42@example.com")));
+    } finally { process.env.RATE_LIMIT_BACKEND = saved; global.fetch = savedFetch; rl.resetMemory(); }
+  });
+}
+
+test("email-keyed rate limit fails closed on Postgres without BLIND_INDEX_KEY_B64; memory falls back to SHA-256", async () => {
+  const savedB = process.env.RATE_LIMIT_BACKEND; const savedK = process.env.BLIND_INDEX_KEY_B64; const savedFetch = global.fetch;
+  try {
+    delete process.env.BLIND_INDEX_KEY_B64;
+    for (const missing of [undefined, "", "invalid"]) {
+      if (missing === undefined) delete process.env.BLIND_INDEX_KEY_B64; else process.env.BLIND_INDEX_KEY_B64 = missing;
+      process.env.RATE_LIMIT_BACKEND = "postgres";
+      const writes = capturePostgres();
+      const r = await rl.rateLimit({ SB: "http://sb.local", SK: "svc", bucket: "auth", key: rl.clientKey(reqWith(IPV4), "alice@example.com"), limit: 5, windowMs: 60000 });
+      assert.strictEqual(r.ok, false); assert.strictEqual(r.unavailable, true);
+      assert.strictEqual(writes.length, 0, "nothing written");
+    }
+    delete process.env.BLIND_INDEX_KEY_B64;
+    process.env.RATE_LIMIT_BACKEND = "memory";
+    rl.resetMemory();
+    const expected = "user:h" + crypto.createHash("sha256").update("rate_limit_email:alice@example.com").digest("hex").slice(0, 32);
+    assert.strictEqual(rl.hashIpsInKey("user: Alice@Example.com "), expected);
+    const call = (email) => rl.rateLimit({ SB: "", SK: "", bucket: "auth", key: "user:" + email, limit: 5, windowMs: 60000 });
+    assert.strictEqual((await call("Alice@Example.com")).count, 1);
+    assert.strictEqual((await call("alice@example.com")).count, 2);
+  } finally {
+    if (savedB === undefined) delete process.env.RATE_LIMIT_BACKEND; else process.env.RATE_LIMIT_BACKEND = savedB;
+    process.env.BLIND_INDEX_KEY_B64 = savedK;
+    global.fetch = savedFetch;
+    rl.resetMemory();
+  }
+});
+
 // ── defense in depth ──
 test("recipient_email_hash is forbidden/stripped by allowlist, authz and views", () => {
   const { LEGACY_REPORT_FORBIDDEN_KEYS, toLegacyReportView } = require("../server/privacy/allowlist");
